@@ -19,6 +19,11 @@ desktop machine). Numbers are requests (or rows) per second.
 | `_find` without an index | 12 | 84-87 | selectors read their fields lazily from stored bytes |
 | `_find` with an index | 8.6k | 9.5k | |
 
+Rechecked on 2026-12-09 after the CouchDB-compatibility work (gzip attachments, per-request
+settings, conflicts for map functions): within run-to-run noise of the numbers above
+(GET one document 95-102k/s, `_jpath` 140-190k/s, JS view build 61k docs/s). Short
+measurements here vary by 10-15% between runs.
+
 ## Designs
 
 - **JSON output** (`JValue::write_json`): the same bytes serde_json would produce, without

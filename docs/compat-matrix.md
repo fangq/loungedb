@@ -81,27 +81,31 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 ## Elixir suite (test/elixir/test) pass rate
 
 `compat/run-elixir.sh` runs CouchDB's own suite (from a CouchDB checkout, `main` as of
-2026-12) against loungedb in Docker. Last run: **483 of 495 tests pass (97.6%)**; 6 more
-are excluded by the suite itself. Replication with CouchDB 3.5.3 both ways: passing
-(`compat/run-interop.sh`).
+2026-12) against loungedb in Docker. Last run: **492 of 500 tests pass (98.4%)**; 6 more
+are excluded by the suite itself. Replication with CouchDB 3.5.3 both ways, by either
+side's replicator: passing (`compat/run-interop.sh`).
 
 Left out on purpose (`compat/skip-loungedb.elixir`): clustering, resharding and partitions;
-CoffeeScript and Erlang views; show, list, update and rewrite functions; JWT and proxy
-auth; `_index_info`; tests that read CouchDB internals (Erlang-encoded sequences, its own
-revision hashes, a dev cluster's `local.ini`).
+CoffeeScript and Erlang views and filters; show, list, update and rewrite functions; JWT
+and proxy auth; `_index_info`; tests that read CouchDB internals (Erlang-encoded sequences,
+its own revision hashes, a dev cluster's `local.ini`).
 
-Known differences, still failing or skipped:
+Still failing:
 
 | Difference | Tests |
 |---|---|
-| Compressible attachments are stored decoded: stubs never say `"encoding": "gzip"` | AttachmentMultipart, AttachmentView, COUCHDB-1923, two replication tests |
 | A view index has no size of its own (it shares the database file) | ViewCompactionTest |
-| A 304 for a document has no `Content-Length: 0` (hyper drops it); `If-None-Match` on HEAD of views | BasicsTest (etag), EtagsHeadTest |
+| A 304 for a document has no `Content-Length: 0` (hyper drops it) | BasicsTest (etag) |
 | `$or` across indexed fields does not pick an index | JSONIndexSelectionTest "with or" |
-| Deleting another user's `_users` document is a 409, CouchDB says 404 | CookieAuthTest |
-| `_users/_changes` as a non-admin user is 403, CouchDB says 401 | UsersDbSecurityTest |
+| `_users/_changes` as a logged-in non-admin is 403, CouchDB says 401 | UsersDbSecurityTest |
+| Session details later in the tests (roles after a `_users` change, `info` for a user) | CookieAuthTest, UsersDbTest |
 | Wrong passwords are not slower than right ones (the cache keeps only good ones) | PasswordCacheTest |
 | doc_ids replication counts | ReplicationTest "replication by doc ids" |
+
+Attachments: compressible types are stored gzip-encoded as CouchDB stores them
+(`[attachments] compression_level`, `compressible_types`); `att_encoding_info`, encoded
+multipart parts and `Content-Encoding: gzip` follow CouchDB; both replicators move them
+encoded.
 
 ## Access control
 
