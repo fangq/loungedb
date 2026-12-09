@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use lounge_db::{Database, Doc, OpenOptions, UpdateOptions};
+use lounge_db::{ChangesStyle, Database, Doc, OpenOptions, OpenRevs, UpdateOptions};
 use lounge_jvalue::JValue;
 use lounge_revtree::Rev;
 use proptest::prelude::*;
@@ -59,18 +59,28 @@ fn edit(db: &Database, id: &str, body: Option<u8>) {
     assert!(r[0].is_ok(), "{r:?}");
 }
 
-/// Sends every stored leaf of `from` to `to`, with its revision path.
+/// Replicates as CouchDB's replicator does: the changes of `from` (every leaf), the revisions
+/// `to` lacks (`revs_diff`), those revisions with their paths (`open_revs`, `revs=true`), then
+/// a replicated write.
 fn sync(from: &Database, to: &Database) {
+    let mut changes = Vec::new();
+    from.changes(0, false, ChangesStyle::AllDocs, &mut |c| {
+        changes.push((c.id, c.revs));
+        true
+    })
+    .unwrap();
     let mut docs = Vec::new();
-    for id in from.doc_ids().unwrap() {
-        for leaf in from.doc_info(&id).unwrap().unwrap().leaves() {
-            let o = OpenOptions {
-                rev: Some(leaf.rev.clone()),
-                revs: true,
-                ..Default::default()
-            };
-            let Ok(body) = from.open_doc(&id, &o) else { continue };
-            docs.push(Doc::from_json(JValue::Object(body)).unwrap());
+    for (id, revs) in changes {
+        let diff = to.revs_diff(&id, &revs).unwrap();
+        if diff.missing.is_empty() {
+            continue;
+        }
+        let o = OpenOptions {
+            revs: true,
+            ..Default::default()
+        };
+        for got in from.open_revs(&id, &OpenRevs::Revs(diff.missing), false, &o).unwrap() {
+            docs.push(Doc::from_json(JValue::Object(got.expect("a listed leaf is stored"))).unwrap());
         }
     }
     let r = to

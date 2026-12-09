@@ -181,6 +181,10 @@ impl Database {
         &self.name
     }
 
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
+    }
+
     pub fn info(&self) -> Result<DbInfo, Error> {
         let r = self.store.read()?;
         Ok(DbInfo {
@@ -381,65 +385,75 @@ impl Database {
                 w.rev.clone()
             }
         };
-        let doc = read_rev(&r, &info, &rev)?.ok_or(Error::NotFound("missing"))?;
-        let mut out = doc.0.to_json();
-        let path = doc.1;
-        if o.revs {
-            let ids: Vec<JValue> = doc
-                .0
-                .revs
-                .ids
+        let (doc, path) = read_rev(&r, &info, &rev)?.ok_or(Error::NotFound("missing"))?;
+        Ok(doc_json(&doc, &path, &info, o))
+    }
+}
+
+/// A stored revision as JSON, with the members `o` asks for, in CouchDB's order.
+pub(crate) fn doc_json(doc: &Doc, path: &RevPath, info: &FullDocInfo, o: &OpenOptions) -> Object {
+    let mut out = doc.to_json();
+    let pos = doc.revs.start;
+    if o.revs {
+        let ids: Vec<JValue> = doc
+            .revs
+            .ids
+            .iter()
+            .map(|i| JValue::Str(lounge_revtree::rev::id_to_str(pos, i).into()))
+            .collect();
+        let mut m = Object::new();
+        m.insert("start".into(), JValue::Int(pos as i64));
+        m.insert("ids".into(), JValue::Array(ids));
+        out.insert("_revisions".into(), JValue::Object(m));
+    }
+    if o.revs_info {
+        let list = path
+            .iter()
+            .enumerate()
+            .map(|(i, (rid, v))| {
+                let status = match v {
+                    RevValue::Leaf(l) if l.deleted => "deleted",
+                    RevValue::Leaf(_) => "available",
+                    RevValue::Missing => "missing",
+                };
+                let mut m = Object::new();
+                m.insert(
+                    "rev".into(),
+                    JValue::Str(Rev::new(pos - i as u64, rid.clone()).to_string().into()),
+                );
+                m.insert("status".into(), JValue::Str(status.into()));
+                JValue::Object(m)
+            })
+            .collect();
+        out.insert("_revs_info".into(), JValue::Array(list));
+    }
+    if o.local_seq {
+        out.insert("_local_seq".into(), JValue::Int(info.seq as i64));
+    }
+    if o.conflicts || o.deleted_conflicts {
+        let leaves = info.leaves();
+        let list = |deleted: bool| -> Vec<JValue> {
+            leaves
                 .iter()
-                .map(|i| JValue::Str(lounge_revtree::rev::id_to_str(rev.pos, i).into()))
-                .collect();
-            let mut m = Object::new();
-            m.insert("start".into(), JValue::Int(rev.pos as i64));
-            m.insert("ids".into(), JValue::Array(ids));
-            out.insert("_revisions".into(), JValue::Object(m));
-        }
-        if o.revs_info {
-            let list = path
-                .iter()
-                .enumerate()
-                .map(|(i, (rid, v))| {
-                    let pos = rev.pos - i as u64;
-                    let status = match v {
-                        RevValue::Leaf(l) if l.deleted => "deleted",
-                        RevValue::Leaf(_) => "available",
-                        RevValue::Missing => "missing",
-                    };
-                    let mut m = Object::new();
-                    m.insert("rev".into(), JValue::Str(Rev::new(pos, rid.clone()).to_string().into()));
-                    m.insert("status".into(), JValue::Str(status.into()));
-                    JValue::Object(m)
-                })
-                .collect();
-            out.insert("_revs_info".into(), JValue::Array(list));
-        }
-        if o.local_seq {
-            out.insert("_local_seq".into(), JValue::Int(info.seq as i64));
-        }
-        let others = || leaves.iter().skip(1);
-        if o.conflicts {
-            let c: Vec<JValue> = others()
-                .filter(|l| !l.deleted)
+                .skip(1)
+                .filter(|l| l.deleted == deleted)
                 .map(|l| JValue::Str(l.rev.to_string().into()))
-                .collect();
+                .collect()
+        };
+        if o.conflicts {
+            let c = list(false);
             if !c.is_empty() {
                 out.insert("_conflicts".into(), JValue::Array(c));
             }
         }
         if o.deleted_conflicts {
-            let c: Vec<JValue> = others()
-                .filter(|l| l.deleted)
-                .map(|l| JValue::Str(l.rev.to_string().into()))
-                .collect();
+            let c = list(true);
             if !c.is_empty() {
                 out.insert("_deleted_conflicts".into(), JValue::Array(c));
             }
         }
-        Ok(out)
     }
+    out
 }
 
 pub(crate) fn load_info(r: &impl Reader, id: &str) -> Result<Option<FullDocInfo>, Error> {

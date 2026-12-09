@@ -5,10 +5,12 @@
 mod db;
 pub mod doc;
 pub mod info;
+mod reads;
 
 pub use db::{Database, DbInfo, OpenOptions, UpdateOptions, DEFAULT_REVS_LIMIT};
 pub use doc::{validate_doc_id, Doc, Revs};
 pub use info::{FullDocInfo, Leaf, RevValue};
+pub use reads::{AllDocs, AllDocsQuery, Change, ChangesStyle, DocRow, OpenRevs, RevsDiff};
 
 /// An error, with the `error` and `reason` CouchDB would report and its HTTP status.
 #[derive(Debug, Clone, thiserror::Error)]

@@ -136,6 +136,16 @@ impl FullDocInfo {
         out
     }
 
+    /// Whether an encoded record's winner is deleted, without decoding the tree.
+    pub fn peek_deleted(b: &[u8]) -> Result<bool, Error> {
+        let mut r = ByteReader { b, at: 0 };
+        if r.byte()? != 1 {
+            return Err(Error::Corrupt("unknown doc info version".into()));
+        }
+        r.varint()?;
+        Ok(r.byte()? != 0)
+    }
+
     pub fn decode(id: &str, b: &[u8]) -> Result<FullDocInfo, Error> {
         let mut r = ByteReader { b, at: 0 };
         if r.byte()? != 1 {

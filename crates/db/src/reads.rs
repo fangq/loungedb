@@ -1,0 +1,392 @@
+//! Listings and the reads replication needs: `_all_docs`, the changes since a sequence,
+//! `open_revs` (`couch_db:open_doc_revs/3`) and `_revs_diff` (`couch_db:get_missing_revs/2`).
+
+use std::ops::Bound;
+
+use lounge_jvalue::Object;
+use lounge_revtree::keytree;
+use lounge_revtree::Rev;
+use lounge_storage::Reader;
+
+use crate::db::{doc_json, load_info, read_rev, BY_ID, BY_SEQ};
+use crate::info::{FullDocInfo, RevValue};
+use crate::{Database, Error, OpenOptions};
+
+/// An `_all_docs` query over document ids (byte order). `start`/`end` are swapped in meaning
+/// when `descending`, as in CouchDB: `start` is where the listing begins.
+#[derive(Clone, Debug)]
+pub struct AllDocsQuery {
+    pub start: Option<String>,
+    pub end: Option<String>,
+    pub inclusive_end: bool,
+    pub descending: bool,
+    pub skip: u64,
+    pub limit: Option<u64>,
+    pub include_docs: bool,
+    /// With `include_docs`, add `_conflicts`.
+    pub conflicts: bool,
+}
+
+impl Default for AllDocsQuery {
+    fn default() -> Self {
+        AllDocsQuery {
+            start: None,
+            end: None,
+            inclusive_end: true,
+            descending: false,
+            skip: 0,
+            limit: None,
+            include_docs: false,
+            conflicts: false,
+        }
+    }
+}
+
+/// One `_all_docs` row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocRow {
+    pub id: String,
+    /// The winning revision; `None` when the id is not known (`"error": "not_found"`).
+    pub rev: Option<Rev>,
+    /// Only listed by `keys` lookups.
+    pub deleted: bool,
+    /// With `include_docs`: the document (`None` for deleted or unknown ids).
+    pub doc: Option<Object>,
+}
+
+/// An `_all_docs` result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AllDocs {
+    pub total_rows: u64,
+    pub offset: u64,
+    pub rows: Vec<DocRow>,
+}
+
+/// Which revisions a change lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChangesStyle {
+    /// The winning revision.
+    #[default]
+    MainOnly,
+    /// Every leaf, winner first.
+    AllDocs,
+}
+
+/// One row of the changes since a sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub seq: u64,
+    pub id: String,
+    pub revs: Vec<Rev>,
+    /// The winner is deleted.
+    pub deleted: bool,
+    pub info: FullDocInfo,
+}
+
+/// Which revisions `open_revs` reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenRevs {
+    /// Every leaf, deleted or not.
+    All,
+    Revs(Vec<Rev>),
+}
+
+/// The missing revisions of a document and the leaves that may be their ancestors.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RevsDiff {
+    pub missing: Vec<Rev>,
+    pub possible_ancestors: Vec<Rev>,
+}
+
+impl Database {
+    /// `_all_docs` over a range of ids. Deleted documents are skipped.
+    pub fn all_docs(&self, q: &AllDocsQuery) -> Result<AllDocs, Error> {
+        let r = self.store().read()?;
+        let total_rows = self.info()?.doc_count;
+        let start = q.start.as_deref().map(str::as_bytes);
+        let end = q.end.as_deref().map(str::as_bytes);
+        let end_bound = |k| {
+            if q.inclusive_end {
+                Bound::Included(k)
+            } else {
+                Bound::Excluded(k)
+            }
+        };
+        let (lo, hi) = if q.descending {
+            (
+                end.map_or(Bound::Unbounded, end_bound),
+                start.map_or(Bound::Unbounded, Bound::Included),
+            )
+        } else {
+            (
+                start.map_or(Bound::Unbounded, Bound::Included),
+                end.map_or(Bound::Unbounded, end_bound),
+            )
+        };
+        // offset: the live documents before the range, in listing order
+        let mut offset = 0u64;
+        let before = if q.descending {
+            (
+                match hi {
+                    Bound::Included(k) => Bound::Excluded(k),
+                    b => b,
+                },
+                Bound::Unbounded,
+            )
+        } else {
+            (
+                Bound::Unbounded,
+                match lo {
+                    Bound::Included(k) => Bound::Excluded(k),
+                    b => b,
+                },
+            )
+        };
+        if (q.descending && hi != Bound::Unbounded) || (!q.descending && lo != Bound::Unbounded) {
+            let mut err = None;
+            r.scan(
+                BY_ID,
+                before.0,
+                before.1,
+                false,
+                &mut |_, v| match FullDocInfo::peek_deleted(v) {
+                    Ok(false) => {
+                        offset += 1;
+                        true
+                    }
+                    Ok(true) => true,
+                    Err(e) => {
+                        err = Some(e);
+                        false
+                    }
+                },
+            )?;
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
+        let mut rows = Vec::new();
+        let mut skip = q.skip;
+        let limit = q.limit.unwrap_or(u64::MAX);
+        let mut err = None;
+        r.scan(BY_ID, lo, hi, q.descending, &mut |k, v| {
+            if rows.len() as u64 >= limit {
+                return false;
+            }
+            match FullDocInfo::peek_deleted(v) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(e) => {
+                    err = Some(e);
+                    return false;
+                }
+            }
+            if skip > 0 {
+                skip -= 1;
+                return true;
+            }
+            let id = String::from_utf8_lossy(k).into_owned();
+            match FullDocInfo::decode(&id, v) {
+                Ok(info) => rows.push(DocRow {
+                    rev: info.winner().map(|w| w.0),
+                    id,
+                    deleted: false,
+                    doc: None,
+                }),
+                Err(e) => {
+                    err = Some(e);
+                    return false;
+                }
+            }
+            true
+        })?;
+        if let Some(e) = err {
+            return Err(e);
+        }
+        // as fabric_view_all_docs reports it: rows before the range, plus skip, at most total
+        let offset = (offset + q.skip).min(total_rows);
+        if q.include_docs {
+            let o = OpenOptions {
+                conflicts: q.conflicts,
+                ..Default::default()
+            };
+            for row in &mut rows {
+                row.doc = Some(self.open_doc(&row.id, &o)?);
+            }
+        }
+        Ok(AllDocs {
+            total_rows,
+            offset,
+            rows,
+        })
+    }
+
+    /// `_all_docs` with `keys`: one row per key, in the order given; deleted documents are
+    /// listed as such, unknown ids without a revision.
+    pub fn all_docs_keys(&self, keys: &[String], include_docs: bool, conflicts: bool) -> Result<AllDocs, Error> {
+        let r = self.store().read()?;
+        let total_rows = self.info()?.doc_count;
+        let mut rows = Vec::with_capacity(keys.len());
+        for id in keys {
+            match load_info(&r, id)? {
+                Some(info) if !info.tree.is_empty() => {
+                    let (rev, deleted) = info.winner().expect("non-empty tree");
+                    let doc = if include_docs && !deleted {
+                        let o = OpenOptions {
+                            conflicts,
+                            ..Default::default()
+                        };
+                        Some(self.open_doc(id, &o)?)
+                    } else {
+                        None
+                    };
+                    rows.push(DocRow {
+                        id: id.clone(),
+                        rev: Some(rev),
+                        deleted,
+                        doc,
+                    });
+                }
+                _ => rows.push(DocRow {
+                    id: id.clone(),
+                    rev: None,
+                    deleted: false,
+                    doc: None,
+                }),
+            }
+        }
+        Ok(AllDocs {
+            total_rows,
+            offset: 0,
+            rows,
+        })
+    }
+
+    /// Calls `f` for each document changed after `since`, in sequence order (or reverse), each
+    /// once at its last change; stops when `f` returns false. Returns the database's update
+    /// sequence at the time of the read.
+    pub fn changes(
+        &self,
+        since: u64,
+        descending: bool,
+        style: ChangesStyle,
+        f: &mut dyn FnMut(Change) -> bool,
+    ) -> Result<u64, Error> {
+        let r = self.store().read()?;
+        let last = r
+            .last(BY_SEQ)?
+            .map_or(0, |(k, _)| u64::from_be_bytes(k.try_into().unwrap_or([0; 8])));
+        let from = (since.saturating_add(1)).to_be_bytes();
+        let mut err = None;
+        r.scan(
+            BY_SEQ,
+            Bound::Included(&from),
+            Bound::Unbounded,
+            descending,
+            &mut |k, v| {
+                let seq = u64::from_be_bytes(k.try_into().unwrap_or([0; 8]));
+                let id = String::from_utf8_lossy(v).into_owned();
+                let info = match load_info(&r, &id) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        err = Some(Error::Corrupt(format!("by_seq lists {id}, by_id does not")));
+                        return false;
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        return false;
+                    }
+                };
+                let leaves = info.leaves();
+                let deleted = leaves.first().is_some_and(|l| l.deleted);
+                let revs = match style {
+                    ChangesStyle::MainOnly => leaves.into_iter().take(1).map(|l| l.rev).collect(),
+                    ChangesStyle::AllDocs => leaves.into_iter().map(|l| l.rev).collect(),
+                };
+                f(Change {
+                    seq,
+                    id,
+                    revs,
+                    deleted,
+                    info,
+                })
+            },
+        )?;
+        if let Some(e) = err {
+            return Err(e);
+        }
+        let info = self.info()?;
+        Ok(info.update_seq.max(last))
+    }
+
+    /// `open_revs`: the revisions asked for (with `latest`, the leaves under each), each as a
+    /// document or as a missing revision. Found revisions come first, as in CouchDB.
+    pub fn open_revs(
+        &self,
+        id: &str,
+        which: &OpenRevs,
+        latest: bool,
+        o: &OpenOptions,
+    ) -> Result<Vec<Result<Object, Rev>>, Error> {
+        let r = self.store().read()?;
+        let Some(info) = load_info(&r, id)? else {
+            return Ok(match which {
+                OpenRevs::All => Vec::new(),
+                OpenRevs::Revs(revs) => revs.iter().cloned().map(Err).collect(),
+            });
+        };
+        let (found, missing) = match which {
+            OpenRevs::All => (keytree::get_all_leafs(&info.tree), Vec::new()),
+            OpenRevs::Revs(revs) => {
+                let keys: Vec<_> = revs.iter().map(|r| (r.pos, r.id.clone())).collect();
+                if latest {
+                    keytree::get_key_leafs(&info.tree, &keys)
+                } else {
+                    keytree::get(&info.tree, &keys)
+                }
+            }
+        };
+        let mut out = Vec::new();
+        for (value, (pos, path)) in found {
+            let rev = Rev::new(pos, path[0].clone());
+            match value {
+                RevValue::Missing => out.push(Err(rev)),
+                RevValue::Leaf(_) => match read_rev(&r, &info, &rev)? {
+                    Some((doc, rpath)) => out.push(Ok(doc_json(&doc, &rpath, &info, o))),
+                    None => out.push(Err(rev)),
+                },
+            }
+        }
+        out.extend(missing.into_iter().map(|(pos, id)| Err(Rev::new(pos, id))));
+        Ok(out)
+    }
+
+    /// `_revs_diff` for one document: which of `revs` are not in its tree, and its leaves
+    /// that sort before the deepest missing one (`possible_ancestors/2`).
+    pub fn revs_diff(&self, id: &str, revs: &[Rev]) -> Result<RevsDiff, Error> {
+        let Some(info) = self.doc_info(id)? else {
+            return Ok(RevsDiff {
+                missing: revs.to_vec(),
+                possible_ancestors: Vec::new(),
+            });
+        };
+        let keys: Vec<_> = revs.iter().map(|r| (r.pos, r.id.clone())).collect();
+        let missing: Vec<Rev> = keytree::find_missing(&info.tree, &keys)
+            .into_iter()
+            .map(|(pos, id)| Rev::new(pos, id))
+            .collect();
+        let possible_ancestors = match missing.iter().map(|r| r.pos).max() {
+            None => Vec::new(),
+            Some(max) => info
+                .leaves()
+                .into_iter()
+                .map(|l| l.rev)
+                .filter(|r| r.pos < max)
+                .collect(),
+        };
+        Ok(RevsDiff {
+            missing,
+            possible_ancestors,
+        })
+    }
+}
