@@ -932,6 +932,9 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                             // the view fold has read the next row before it stops
                             if i + 1 < rows.len() || n == PAGE {
                                 keys_examined += 1;
+                                if !covering {
+                                    docs_examined += 1;
+                                }
                             }
                             break 'pages;
                         }
@@ -978,11 +981,11 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                         return true;
                     }
                     keys_examined += 1;
+                    docs_examined += 1;
                     // design documents are not query results (mango_cursor)
                     if id.starts_with("_design/") {
                         return true;
                     }
-                    docs_examined += 1;
                     // only the members the selector names are read from the stored bytes
                     let mut lookup = |path: &[String]| -> Option<JValue> {
                         match path {

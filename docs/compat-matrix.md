@@ -80,7 +80,28 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 
 ## Elixir suite (test/elixir/test) pass rate
 
-Not run yet; see Phase 7 in docs/plan.md. Replication with CouchDB 3.5.3 both ways: passing (`compat/run-interop.sh`).
+`compat/run-elixir.sh` runs CouchDB's own suite (from a CouchDB checkout, `main` as of
+2026-12) against loungedb in Docker. Last run: **483 of 495 tests pass (97.6%)**; 6 more
+are excluded by the suite itself. Replication with CouchDB 3.5.3 both ways: passing
+(`compat/run-interop.sh`).
+
+Left out on purpose (`compat/skip-loungedb.elixir`): clustering, resharding and partitions;
+CoffeeScript and Erlang views; show, list, update and rewrite functions; JWT and proxy
+auth; `_index_info`; tests that read CouchDB internals (Erlang-encoded sequences, its own
+revision hashes, a dev cluster's `local.ini`).
+
+Known differences, still failing or skipped:
+
+| Difference | Tests |
+|---|---|
+| Compressible attachments are stored decoded: stubs never say `"encoding": "gzip"` | AttachmentMultipart, AttachmentView, COUCHDB-1923, two replication tests |
+| A view index has no size of its own (it shares the database file) | ViewCompactionTest |
+| A 304 for a document has no `Content-Length: 0` (hyper drops it); `If-None-Match` on HEAD of views | BasicsTest (etag), EtagsHeadTest |
+| `$or` across indexed fields does not pick an index | JSONIndexSelectionTest "with or" |
+| Deleting another user's `_users` document is a 409, CouchDB says 404 | CookieAuthTest |
+| `_users/_changes` as a non-admin user is 403, CouchDB says 401 | UsersDbSecurityTest |
+| Wrong passwords are not slower than right ones (the cache keeps only good ones) | PasswordCacheTest |
+| doc_ids replication counts | ReplicationTest "replication by doc ids" |
 
 ## Access control
 
@@ -88,7 +109,10 @@ Not run yet; see Phase 7 in docs/plan.md. Replication with CouchDB 3.5.3 both wa
 |---|---|---|---|
 | Server admins (`[admins]`, plain or `-pbkdf2:` / `-hashed-` hashes) | 6 | done | |
 | `_users` db: pbkdf2-sha256 hashing on save, `couch_users_db` read/write rules, CouchDB's users VDU | 6 | done | `simple`, `pbkdf2` (sha/sha256) and `simple+pbkdf2` verified |
-| `_security` members/admins (names and roles), `default_security = admin_only` | 6 | done | `_users` security is not editable |
+| `_security` members/admins (names and roles), `[couchdb] default_security` (`admin_only`, `everyone`, `admin_local`) | 6 | done | stored in each new database; `_users` security is not editable |
+| `[chttpd_auth] authentication_db` (any database, changed at runtime), `_design/_auth` made as CouchDB makes it | 6 | done | |
+| Admins added at runtime under `/_node/../_config/admins` (hashed) | 6 | done | |
+| `[chttpd_auth_lockout]`, `[couch_httpd_auth] password_regexp` | 6 | done | |
 | `validate_doc_update` in design docs (forbidden/unauthorized) | 6 | done | applied to replicated edits too |
 | `require_valid_user`, `public_fields`, `iterations` | 6 | done | as `Config` fields |
 | JWT, proxy auth | 6 | todo | |
