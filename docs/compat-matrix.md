@@ -65,14 +65,18 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
   gzipped as CouchDB does (`[attachments] compressible_types`). Data and revisions replicate
   exactly; CouchDB gives such attachments it receives from loungedb its own digest (md5 of its
   gzipped bytes). Multi-range requests are answered with the whole attachment.
+- `_find` without an index, and json indexes, read the fields as stored: a selector on a
+  JData array payload (`_ArrayZipData_`) sees the stored reference, not its base64 text.
+- `_find`, views and `_jpath` are otherwise as CouchDB; replication ids are computed from
+  CouchDB's inputs but are not byte-identical to CouchDB's.
 
 ## loungedb extensions (Phase 4)
 
 | Endpoint | Status |
 |---|---|
-| `Accept: application/bjdata` on document reads | todo |
-| `GET /{db}/{doc}/_jpath/{path}` | todo |
-| `GET/PATCH /{db}/{doc}/_region/{path}?r=...` | todo |
+| `Accept: application/bjdata` (and `application/x-bjdata`) on reads and writes | done |
+| `GET /{db}/{doc}/_jpath/{path}` (read lazily from the stored BJData) | done |
+| `GET/PUT /{db}/{doc}/_region/{path}?r=...` (only the tiles touched are decoded) | done |
 
 ## Elixir suite (test/elixir/test) pass rate
 

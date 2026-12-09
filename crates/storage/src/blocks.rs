@@ -140,29 +140,52 @@ impl CountBlocks<'_> {
 
     /// Makes the blocks of a whole table afresh (for a table that had none), in one pass.
     pub fn rebuild(&self, w: &mut WriteTxn) -> Result<()> {
+        self.rebuild_within(w, &[])
+    }
+
+    /// [`CountBlocks::rebuild`] for the keys that start with `within` only.
+    pub fn rebuild_within(&self, w: &mut WriteTxn, within: &[u8]) -> Result<()> {
         let mut old = Vec::new();
-        w.scan(self.blocks, Bound::Unbounded, Bound::Unbounded, false, &mut |k, _| {
-            old.push(k.to_vec());
-            true
-        })?;
+        w.scan(
+            self.blocks,
+            Bound::Included(within),
+            Bound::Unbounded,
+            false,
+            &mut |k, _| {
+                if !k.starts_with(within) {
+                    return false;
+                }
+                old.push(k.to_vec());
+                true
+            },
+        )?;
         for k in old {
             w.delete(self.blocks, &k)?;
         }
         // blocks of max/2, each sequence's first at its prefix
         let fill = (self.max / 2).max(1);
         let mut out: Vec<(Vec<u8>, u64)> = Vec::new();
-        w.scan(self.items, Bound::Unbounded, Bound::Unbounded, false, &mut |k, v| {
-            if !(self.counted)(v) {
-                return true;
-            }
-            let p = self.prefix(k);
-            match out.last_mut() {
-                Some((start, n)) if &start[..self.prefix_len.min(start.len())] == p && *n < fill => *n += 1,
-                Some((start, _)) if &start[..self.prefix_len.min(start.len())] == p => out.push((k.to_vec(), 1)),
-                _ => out.push((p.to_vec(), 1)),
-            }
-            true
-        })?;
+        w.scan(
+            self.items,
+            Bound::Included(within),
+            Bound::Unbounded,
+            false,
+            &mut |k, v| {
+                if !k.starts_with(within) {
+                    return false;
+                }
+                if !(self.counted)(v) {
+                    return true;
+                }
+                let p = self.prefix(k);
+                match out.last_mut() {
+                    Some((start, n)) if &start[..self.prefix_len.min(start.len())] == p && *n < fill => *n += 1,
+                    Some((start, _)) if &start[..self.prefix_len.min(start.len())] == p => out.push((k.to_vec(), 1)),
+                    _ => out.push((p.to_vec(), 1)),
+                }
+                true
+            },
+        )?;
         for (k, n) in out {
             w.put(self.blocks, &k, &n.to_be_bytes())?;
         }
@@ -243,9 +266,13 @@ mod tests {
             }
             w.commit().unwrap();
             check(&s);
-            // and rebuilt in one pass
+            // and rebuilt in one pass, whole or by prefix
             let mut w = s.write().unwrap();
             cb.rebuild(&mut w).unwrap();
+            w.commit().unwrap();
+            check(&s);
+            let mut w = s.write().unwrap();
+            cb.rebuild_within(&mut w, &[1]).unwrap();
             w.commit().unwrap();
             check(&s);
             // removing from nothing is nothing

@@ -55,10 +55,18 @@ function __compile(src) {
   __fns.push(f);
   return __fns.length - 1;
 }
+function __freeze(o) {
+  if (o !== null && typeof o === "object" && !Object.isFrozen(o)) {
+    Object.freeze(o);
+    for (var k in o) __freeze(o[k]);
+  }
+  return o;
+}
 function __map(ids, docjson) {
   var out = [];
+  // one sealed document for every function, as CouchDB's views.js (recursivelySeal)
+  var doc = __freeze(JSON.parse(docjson));
   for (var i = 0; i < ids.length; i++) {
-    var doc = JSON.parse(docjson);
     __emits = [];
     try { __fns[ids[i]](doc); out.push(__emits); }
     catch (e) { out.push({ error: String(e && e.message || e) }); }
@@ -133,7 +141,12 @@ impl Js {
             epoch,
             timeout,
         };
-        js.run(|ctx| ctx.eval::<(), _>(PRELUDE))?;
+        // sloppy mode, as CouchDB's query server runs functions (strict is rquickjs's default)
+        js.run(|ctx| {
+            let mut o = rquickjs::context::EvalOptions::default();
+            o.strict = false;
+            ctx.eval_with_options::<(), _>(PRELUDE, o)
+        })?;
         Ok(js)
     }
 

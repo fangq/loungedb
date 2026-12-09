@@ -375,7 +375,14 @@ impl ViewIndex {
         Ok(())
     }
 
-    fn add_doc(&self, w: &mut WriteTxn, id: &str, emitted: &Emitted, counts: &mut [u64]) -> Result<(), Error> {
+    fn add_doc(
+        &self,
+        w: &mut WriteTxn,
+        id: &str,
+        emitted: &Emitted,
+        counts: &mut [u64],
+        fresh: bool,
+    ) -> Result<(), Error> {
         let mut all = Vec::new();
         let mut n = 0u32;
         for (vi, rows) in emitted.iter().enumerate() {
@@ -389,7 +396,9 @@ impl ViewIndex {
                 let bytes = lounge_bjdata::encode(&row, &lounge_bjdata::WriteOptions::storage())
                     .map_err(|e| Error::BadRequest(e.to_string()))?;
                 w.put(ROWS, &key, &bytes)?;
-                block_add(w, &key)?;
+                if !fresh {
+                    block_add(w, &key)?;
+                }
                 counts[vi] += 1;
                 all.push(key);
             }
@@ -400,6 +409,31 @@ impl ViewIndex {
             w.put(IDS, &ik, &encode_keys(&all))?;
         }
         Ok(())
+    }
+
+    /// What a document emits in each field view, read lazily from its stored fields.
+    fn emit_fields(&self, id: &str, raw: &[u8]) -> Emitted {
+        let ro = lounge_bjdata::ReadOptions::default();
+        let mut lookup = |path: &[String]| -> Option<JValue> {
+            match path {
+                [p] if p == "_id" => Some(JValue::Str(id.into())),
+                _ => {
+                    let steps: Vec<lounge_bjdata::Step> = path.iter().map(|p| lounge_bjdata::Step::Key(p)).collect();
+                    lounge_bjdata::get_path(raw, &steps, &ro).ok().flatten()
+                }
+            }
+        };
+        let mut out = vec![Vec::new(); self.views.len()];
+        for (i, v) in self.views.iter().enumerate() {
+            if let Map::Fields(fields, partial) = &v.map {
+                let vals: Option<Vec<JValue>> = fields.iter().map(|p| lookup(p)).collect();
+                let admitted = partial.as_ref().is_none_or(|s| s.matches_with(&mut lookup));
+                if let (Some(vals), true) = (vals, admitted) {
+                    out[i].push((JValue::Array(vals), JValue::Null));
+                }
+            }
+        }
+        out
     }
 
     /// What a document emits in each view.
@@ -480,6 +514,15 @@ impl ViewIndex {
         } else {
             None
         };
+        // a build from nothing: no document has rows to remove yet (the changes list each
+        // document once)
+        let fresh = meta.seq == 0;
+        // a fresh build counts its rows in blocks at the end, in one pass; until then the
+        // index is marked partial, so an interrupted build starts over
+        let done_tag = meta.collator.clone();
+        if fresh {
+            meta.collator = format!("{done_tag}+partial");
+        }
         loop {
             let mut batch = Vec::new();
             db.changes(meta.seq, false, ChangesStyle::MainOnly, &mut |c| {
@@ -492,6 +535,9 @@ impl ViewIndex {
                 let skip = deleted || (id.starts_with("_design/") && !self.include_design);
                 let emitted = if skip {
                     None
+                } else if js.is_none() {
+                    // field indexes read only their fields, from the stored bytes
+                    db.raw_fields(&id)?.map(|raw| self.emit_fields(&id, &raw))
                 } else {
                     match db.open_doc(&id, &OpenOptions::default()) {
                         Ok(doc) => Some(self.emit(js.as_ref(), &JValue::Object(doc))?),
@@ -503,12 +549,21 @@ impl ViewIndex {
             }
             let mut w = db.write_txn()?;
             for (id, emitted) in &work {
-                self.remove_doc(&mut w, id, &mut meta.counts)?;
+                if !fresh {
+                    self.remove_doc(&mut w, id, &mut meta.counts)?;
+                }
                 if let Some(e) = emitted {
-                    self.add_doc(&mut w, id, e, &mut meta.counts)?;
+                    self.add_doc(&mut w, id, e, &mut meta.counts, fresh)?;
                 }
             }
             meta.seq = last;
+            w.put(META, &self.sig, &meta.encode())?;
+            w.commit()?;
+        }
+        if fresh {
+            let mut w = db.write_txn()?;
+            blocks().rebuild_within(&mut w, &self.sig)?;
+            meta.collator = done_tag;
             w.put(META, &self.sig, &meta.encode())?;
             w.commit()?;
         }

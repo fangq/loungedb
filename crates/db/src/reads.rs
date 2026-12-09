@@ -405,6 +405,22 @@ impl Database {
             .map_err(|e| Error::Corrupt(e.to_string()))
     }
 
+    /// The BJData of the winner's stored fields (see [`Database::scan_docs_raw`]); `None`
+    /// for a missing or deleted document.
+    pub fn raw_fields(&self, id: &str) -> Result<Option<Vec<u8>>, Error> {
+        let r = self.store().read()?;
+        let Some(info) = load_info(&r, id)? else {
+            return Ok(None);
+        };
+        let Some((rev, false)) = info.winner() else {
+            return Ok(None);
+        };
+        let Some(bytes) = r.get(BODIES, &body_key(id, &rev))? else {
+            return Ok(None);
+        };
+        Ok(Some(StoredBody::fields_bytes(&bytes)?.into_owned()))
+    }
+
     /// An attachment of the winner (or of `rev`).
     pub fn attachment(&self, id: &str, rev: Option<&Rev>, name: &str) -> Result<StoredAtt, Error> {
         let doc = self.get_doc(id, rev)?;

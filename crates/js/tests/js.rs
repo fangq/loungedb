@@ -20,10 +20,18 @@ fn map_emits() {
     assert_eq!(r[1].as_ref().unwrap_err(), "bad doc");
     let r = js.map(&[a, b], r#"{"_id":"e","n":1}"#).unwrap();
     assert_eq!(r[1].as_ref().unwrap(), &vec![(json!("e"), json!(null))]);
-    // a document cannot leak between functions: each gets its own copy
-    let m = js.compile("function(doc) { doc.n = 99; emit(doc.n); }").unwrap();
-    let r = js.map(&[m, a], r#"{"n":1}"#).unwrap();
+    // a document cannot leak between functions: it is sealed, as CouchDB seals it
+    let m = js
+        .compile("function(doc) { doc.n = 99; doc.o.x = 5; emit(doc.n, doc.o.x === undefined); }")
+        .unwrap();
+    let r = js.map(&[m, a], r#"{"n":1,"o":{}}"#).unwrap();
+    assert_eq!(r[0].as_ref().unwrap()[0], (json!(1), json!(true)));
     assert_eq!(r[1].as_ref().unwrap()[0].0, json!(1));
+    // sloppy mode, as in CouchDB: an undeclared variable is a global
+    let g = js
+        .compile("function(doc) { total = (doc.n || 0) + 1; emit(total); }")
+        .unwrap();
+    assert_eq!(js.map(&[g], r#"{"n":1}"#).unwrap()[0].as_ref().unwrap()[0].0, json!(2));
     assert!(matches!(js.compile("function(doc { emit(1) }"), Err(Error::Script(_))));
     assert!(matches!(js.compile("42"), Err(Error::Script(_))));
 }
