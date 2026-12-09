@@ -322,3 +322,27 @@ async fn open_revs_json() {
     assert_eq!(v["_conflicts"], json!(["2-b"]));
     assert_eq!(StatusCode::OK, 200);
 }
+
+#[tokio::test]
+async fn basic_auth_with_admins() {
+    let couch = Couch::new(lounge_http::Config {
+        admins: vec![("adm".into(), "pass".into())],
+        ..Default::default()
+    })
+    .unwrap();
+    let t = T { app: router(couch) };
+    // open endpoints
+    assert_eq!(t.get("/").await.0, 200);
+    assert_eq!(t.get("/_up").await.0, 200);
+    let (_, v) = t.get("/_session").await;
+    assert_eq!(v["userCtx"], json!({"name": null, "roles": []}));
+    // everything else needs an admin
+    let (s, v) = t.put("/db", json!(null)).await;
+    assert_eq!((s, v["error"].as_str()), (401, Some("unauthorized")));
+    let good = ("authorization", "Basic YWRtOnBhc3M="); // adm:pass
+    let bad = ("authorization", "Basic YWRtOnh4eA=="); // adm:xxx
+    assert_eq!(t.call("PUT", "/db", None, &[good]).await.0, 201);
+    assert_eq!(t.call("GET", "/db", None, &[bad]).await.0, 401);
+    let (_, v, _) = t.call("GET", "/_session", None, &[good]).await;
+    assert_eq!(v["userCtx"], json!({"name": "adm", "roles": ["_admin"]}));
+}

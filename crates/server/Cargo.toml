@@ -11,6 +11,9 @@ name = "loungedb"
 path = "src/main.rs"
 
 [dependencies]
+lounge-http.workspace = true
+axum.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

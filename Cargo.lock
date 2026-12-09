@@ -678,6 +678,11 @@ version = "0.1.0"
 [[package]]
 name = "loungedb"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "lounge-http",
+ "tokio",
+]
 
 [[package]]
 name = "matchit"

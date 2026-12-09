@@ -54,6 +54,10 @@ async fn handle_inner(couch: Arc<Couch>, request: Request) -> Result<Response, A
         headers: parts.headers,
         body,
     };
+    let user = authenticate(&couch, &req)?;
+    if req.path.len() == 1 && req.path[0] == "_session" {
+        return Ok(session(user.as_deref()));
+    }
     if let [db, feed] = req.path.as_slice() {
         if feed == "_changes" {
             let db = db.clone();
@@ -63,4 +67,65 @@ async fn handle_inner(couch: Arc<Couch>, request: Request) -> Result<Response, A
     tokio::task::spawn_blocking(move || api::dispatch(&couch, req))
         .await
         .map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?
+}
+
+/// The user a request authenticates as (Basic auth against the server admins). With no admins
+/// configured ("admin party") everyone is an admin. Without valid credentials only `/`, `/_up`
+/// and `/_session` answer.
+fn authenticate(couch: &Couch, req: &Req) -> Result<Option<String>, ApiError> {
+    let unauthorized = || ApiError::new(401, "unauthorized", "Authentication required.");
+    if couch.config.admins.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    let user = match req.header("authorization") {
+        Some(h) => {
+            let creds = h
+                .strip_prefix("Basic ")
+                .and_then(|b| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b.trim()).ok())
+                .and_then(|b| String::from_utf8(b).ok())
+                .ok_or_else(|| ApiError::new(401, "unauthorized", "Name or password is incorrect."))?;
+            let (name, pass) = creds.split_once(':').unwrap_or((&creds, ""));
+            if !couch.config.admins.iter().any(|(n, p)| n == name && p == pass) {
+                return Err(ApiError::new(401, "unauthorized", "Name or password is incorrect."));
+            }
+            Some(name.to_string())
+        }
+        None => None,
+    };
+    let open = req.path.is_empty() || (req.path.len() == 1 && matches!(req.path[0].as_str(), "_up" | "_session"));
+    if user.is_none() && !open {
+        return Err(unauthorized());
+    }
+    Ok(user)
+}
+
+/// `GET /_session`: who the request authenticates as.
+fn session(user: Option<&str>) -> Response {
+    use lounge_jvalue::JValue;
+    let (name, roles) = match user {
+        Some(n) => (
+            if n.is_empty() {
+                JValue::Null
+            } else {
+                JValue::Str(n.into())
+            },
+            vec![JValue::Str("_admin".into())],
+        ),
+        None => (JValue::Null, vec![]),
+    };
+    let v = util::obj(vec![
+        ("ok", JValue::Bool(true)),
+        (
+            "userCtx",
+            util::obj(vec![("name", name), ("roles", JValue::Array(roles))]),
+        ),
+        (
+            "info",
+            util::obj(vec![
+                ("authentication_handlers", JValue::Array(vec![util::s("default")])),
+                ("authenticated", util::s("default")),
+            ]),
+        ),
+    ]);
+    util::json(200, &v)
 }
