@@ -40,7 +40,6 @@ pub enum Cond {
     AllMatch(Box<Selector>),
     KeyMapMatch(Box<Selector>),
     BeginsWith(String),
-    Not(Box<Cond>),
     And(Vec<Cond>),
 }
 
@@ -227,17 +226,6 @@ fn parse_cond(op: &str, v: &JValue) -> Result<Cond, Error> {
         "$elemMatch" => Cond::ElemMatch(sub_selector(v, op)?),
         "$allMatch" => Cond::AllMatch(sub_selector(v, op)?),
         "$keyMapMatch" => Cond::KeyMapMatch(sub_selector(v, op)?),
-        "$not" => match v {
-            JValue::Object(o) if is_operator_object(o) => {
-                let cs = o.iter().map(|(k, x)| parse_cond(k, x)).collect::<Result<Vec<_>, _>>()?;
-                Cond::Not(Box::new(if cs.len() == 1 {
-                    cs.into_iter().next().expect("one")
-                } else {
-                    Cond::And(cs)
-                }))
-            }
-            v => Cond::Not(Box::new(Cond::Eq(v.clone()))),
-        },
         _ => return err(format!("Invalid operator: {op}")),
     })
 }
@@ -262,9 +250,6 @@ impl Cond {
     pub fn matches(&self, v: Option<&JValue>) -> bool {
         if let Cond::Exists(b) = self {
             return v.is_some() == *b;
-        }
-        if let Cond::Not(c) = self {
-            return !c.matches(v);
         }
         if let Cond::And(cs) = self {
             return cs.iter().all(|c| c.matches(v));
@@ -302,7 +287,7 @@ impl Cond {
                 JValue::Object(o) => o.keys().any(|k| s.matches(&JValue::Str(k.clone()))),
                 _ => false,
             },
-            Cond::Exists(_) | Cond::Not(_) | Cond::And(_) => unreachable!("handled above"),
+            Cond::Exists(_) | Cond::And(_) => unreachable!("handled above"),
         }
     }
 
@@ -406,5 +391,56 @@ mod tests {
         let s = Selector::parse(&j(r#"{"a":{"$gt":1,"$lt":5},"b":2,"$or":[{"c":1}]}"#)).unwrap();
         let c: Vec<String> = s.conjuncts().iter().map(|(p, _)| p.join(".")).collect();
         assert_eq!(c, ["a", "a", "b"], "$or is not a conjunct");
+    }
+
+    #[test]
+    fn less_common_conditions() {
+        let doc = r#"{"n":7,"s":"x","b":true,"z":null,"a":[1,2],"o":{"k":1},"f":1.5}"#;
+        assert!(Selector::all().matches(&j(doc)));
+        assert!(m(
+            r#"{"z":{"$type":"null"},"b":{"$type":"boolean"},"s":{"$type":"string"}}"#,
+            doc
+        ));
+        assert!(m(
+            r#"{"a":{"$type":"array"},"o":{"$type":"object"},"n":{"$type":"number"}}"#,
+            doc
+        ));
+        assert!(m(r#"{"n":{"$ne":8}}"#, doc));
+        assert!(!m(r#"{"n":{"$ne":7}}"#, doc));
+        assert!(!m(r#"{"f":{"$mod":[2,1]}}"#, doc), "$mod takes integers only");
+        assert!(!m(r#"{"n":{"$all":[7]}}"#, doc));
+        assert!(!m(r#"{"n":{"$elemMatch":{"$gt":1}}}"#, doc));
+        assert!(!m(r#"{"n":{"$keyMapMatch":{"$eq":"k"}}}"#, doc));
+        assert!(!m(r#"{"n":{"$regex":"7"}}"#, doc));
+        // $not among other operators, with one or several conditions, or a plain value
+        assert!(m(r#"{"n":{"$gt":1,"$not":{"$gt":8}}}"#, doc));
+        assert!(m(r#"{"n":{"$gt":1,"$not":{"$gt":8,"$lt":0}}}"#, doc));
+        assert!(!m(r#"{"n":{"$gt":1,"$not":{"$eq":7}}}"#, doc));
+        assert!(m(r#"{"$nor":[{"n":1},{"n":2}]}"#, doc));
+        assert!(m(r#"{"$not":{"n":1}}"#, doc));
+        for bad in [
+            r#"{"$or":[1]}"#,
+            r#"{"n":{"$gt":1,"$not":3}}"#,
+            r#"{"$nor":3}"#,
+            r#"{"$foo":1,"n":1}"#,
+            r#"{"a":{"$regex":1}}"#,
+            r#"{"a":{"$beginsWith":1}}"#,
+            r#"{"a":{"$gt":1,"$not":{"$bogus":1}}}"#,
+        ] {
+            assert!(Selector::parse(&j(bad)).is_err(), "{bad}");
+        }
+        // only comparisons give ranges
+        let s = Selector::parse(&j(
+            r#"{"a":{"$in":[1]},"b":{"$lte":3},"c":{"$lt":3},"d":{"$eq":1},"e":{"$gte":1}}"#,
+        ))
+        .unwrap();
+        let ranges: Vec<bool> = s.conjuncts().iter().map(|(_, c)| c.range().is_some()).collect();
+        assert_eq!(ranges, [false, true, true, true, true]);
+        assert_eq!(
+            get(&j(r#"{"a":[{"b":1}]}"#), &split_field("a.0.b")),
+            Some(&JValue::Int(1))
+        );
+        assert_eq!(get(&j(r#"{"a":[1]}"#), &split_field("a.x")), None);
+        assert_eq!(get(&j(r#"{"a":1}"#), &split_field("a.b")), None);
     }
 }

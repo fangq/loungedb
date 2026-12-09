@@ -26,7 +26,11 @@ pub fn index_of(h: &DbHandle, ddoc: &str) -> Result<ViewIndex, ApiError> {
 fn parse_query(req: &Req, body: &Object) -> Result<(ViewQuery, bool), ApiError> {
     let get = |names: &[&str]| -> Result<Option<JValue>, ApiError> {
         for n in names {
-            if let Some(v) = req.json_param(n)? {
+            // couch_mrview_http: a value that does not parse is a query_parse_error
+            let v = req
+                .json_param(n)
+                .map_err(|e| ApiError::new(400, "query_parse_error", e.reason))?;
+            if let Some(v) = v {
                 return Ok(Some(v));
             }
             if let Some(v) = body.get(*n) {

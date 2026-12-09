@@ -443,7 +443,7 @@ enum Plan {
 
 /// Whether a condition makes a document need the field (so the index has it).
 fn requires_field(c: &Cond) -> bool {
-    !matches!(c, Cond::Exists(false) | Cond::Not(_))
+    !matches!(c, Cond::Exists(false))
 }
 
 fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
@@ -693,6 +693,9 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                 let n = rows.len() as u64;
                 for row in &rows {
                     keys_examined += 1;
+                    if row.id.starts_with("_design/") {
+                        continue;
+                    }
                     let Ok(doc) = h.db.open_doc(&row.id, &o) else { continue };
                     docs_examined += 1;
                     let d = JValue::Object(doc);
@@ -747,6 +750,10 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                 let n = res.rows.len() as u64;
                 for row in &res.rows {
                     if skip_first.take().is_some_and(|id| id == row.id) {
+                        continue;
+                    }
+                    // design documents are not query results (mango_cursor)
+                    if row.id.starts_with("_design/") {
                         continue;
                     }
                     keys_examined += 1;

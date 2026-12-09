@@ -1,0 +1,282 @@
+//! Error paths and less common requests of `_index`, `_find`, `_explain` and views.
+
+use axum::body::Body;
+use axum::http::Request;
+use http_body_util::BodyExt;
+use lounge_http::{router, Couch};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+struct T {
+    app: axum::Router,
+}
+
+impl T {
+    fn new() -> T {
+        T {
+            app: router(Couch::in_memory()),
+        }
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(body.map_or(Body::empty(), |v| Body::from(v.to_string())))
+            .unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn status(&self, method: &str, path: &str, body: Option<Value>) -> u16 {
+        self.call(method, path, body).await.0
+    }
+
+    async fn ok(&self, method: &str, path: &str, body: Option<Value>) -> Value {
+        let (s, v) = self.call(method, path, body).await;
+        assert!((200..300).contains(&s), "{method} {path}: {s} {v}");
+        v
+    }
+}
+
+async fn many(t: &T, n: usize) {
+    t.ok("PUT", "/db", None).await;
+    let docs: Vec<Value> = (0..n)
+        .map(|i| json!({"_id": format!("d{i:05}"), "n": i, "g": i % 10, "s": format!("s{:03}", i % 1000), "nest": {"x": i}}))
+        .collect();
+    t.ok("POST", "/db/_bulk_docs", Some(json!({"docs": docs}))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn index_errors() {
+    let t = T::new();
+    many(&t, 3).await;
+    for bad in [
+        json!({}),
+        json!({"index": {"fields": 3}}),
+        json!({"index": {"fields": [3]}}),
+        json!({"index": {"fields": [{"a": "sideways"}]}}),
+        json!({"index": {"fields": [{"a": "asc", "b": "asc"}]}}),
+    ] {
+        assert_eq!(t.status("POST", "/db/_index", Some(bad.clone())).await, 400, "{bad}");
+    }
+    // into a design document given with its prefix, and one that is not a query one
+    t.ok(
+        "POST",
+        "/db/_index",
+        Some(json!({"index": {"fields": ["n"]}, "ddoc": "_design/q", "name": "byn"})),
+    )
+    .await;
+    t.ok(
+        "PUT",
+        "/db/_design/js",
+        Some(json!({"views": {"v": {"map": "function(d){}"}}})),
+    )
+    .await;
+    let (s, v) = t
+        .call(
+            "POST",
+            "/db/_index",
+            Some(json!({"index": {"fields": ["n"]}, "ddoc": "js"})),
+        )
+        .await;
+    assert_eq!((s, v["error"].as_str()), (400, Some("invalid_design_doc")));
+    // a query design document whose views member is not an object gets one
+    t.ok("PUT", "/db/_design/odd", Some(json!({"language": "query", "views": 3})))
+        .await;
+    t.ok(
+        "POST",
+        "/db/_index",
+        Some(json!({"index": {"fields": ["g"]}, "ddoc": "odd", "name": "byg"})),
+    )
+    .await;
+    // the listing skips what is not an index
+    t.ok(
+        "PUT",
+        "/db/_design/junk",
+        Some(json!({"language": "query", "views": {"a": {}, "b": {"options": {"def": {"fields": 3}}}}})),
+    )
+    .await;
+    let list = t.ok("GET", "/db/_index", None).await;
+    let names: Vec<&str> = list["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["_all_docs", "byg", "byn"]);
+    // deleting: without the prefix, unknown ones, wrong methods
+    assert_eq!(t.status("DELETE", "/db/_index/q/json/byn", None).await, 200);
+    assert_eq!(t.status("DELETE", "/db/_index/_design/q/json/byn", None).await, 404);
+    assert_eq!(t.status("DELETE", "/db/_index/nope/json/x", None).await, 404);
+    assert_eq!(t.status("DELETE", "/db/_index/odd/json/nope", None).await, 404);
+    assert_eq!(t.status("PUT", "/db/_index", None).await, 405);
+    assert_eq!(t.status("GET", "/db/_find", None).await, 405);
+    assert_eq!(t.status("GET", "/db/_explain", None).await, 405);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn find_parameters() {
+    let t = T::new();
+    many(&t, 20).await;
+    for bad in [
+        json!({"selector": {}, "execution_stats": "yes"}),
+        json!({"selector": {}, "fields": "n"}),
+        json!({"selector": {}, "fields": [1]}),
+        json!({"selector": {}, "use_index": 3}),
+        json!({"selector": {}, "use_index": ["a", "b", "c"]}),
+        json!({"selector": {}, "sort": 3}),
+        json!({"selector": {"$and": 3}}),
+        json!({"selector": {"a": {"$foo": 1}}}),
+        json!({"selector": {"a": {"$regex": 1}}}),
+        json!({"selector": {"a": {"$beginsWith": 1}}}),
+    ] {
+        assert_eq!(t.status("POST", "/db/_find", Some(bad.clone())).await, 400, "{bad}");
+    }
+    // use_index as a one-element list
+    t.ok(
+        "POST",
+        "/db/_index",
+        Some(json!({"index": {"fields": ["n"]}, "ddoc": "q", "name": "byn"})),
+    )
+    .await;
+    let v = t
+        .ok(
+            "POST",
+            "/db/_find",
+            Some(json!({"selector": {"n": {"$gt": 15}}, "use_index": ["q"]})),
+        )
+        .await;
+    assert_eq!(v["docs"].as_array().unwrap().len(), 4);
+    // nested fields in a projection
+    let v = t
+        .ok(
+            "POST",
+            "/db/_find",
+            Some(json!({"selector": {"n": 3}, "fields": ["nest.x", "nest.y", "n"]})),
+        )
+        .await;
+    assert_eq!(v["docs"][0], json!({"nest": {"x": 3}, "n": 3}));
+    // _id ranges go to _all_docs
+    for (sel, n) in [
+        (json!({"_id": "d00003"}), 1),
+        (json!({"_id": {"$lt": "d00003"}}), 3),
+        (json!({"_id": {"$lte": "d00003"}}), 4),
+        (json!({"_id": {"$gt": "d00017"}}), 2),
+        (json!({"_id": {"$gte": "d00017", "$lte": "d00018"}}), 2),
+    ] {
+        let v = t.ok("POST", "/db/_find", Some(json!({"selector": sel}))).await;
+        assert_eq!(v["docs"].as_array().unwrap().len(), n, "{sel}");
+        let e = t.ok("POST", "/db/_explain", Some(json!({"selector": sel}))).await;
+        assert_eq!(e["index"]["name"], "_all_docs", "{sel}");
+    }
+    // an inclusive upper bound on an index
+    let e = t
+        .ok("POST", "/db/_explain", Some(json!({"selector": {"n": {"$lte": 5}}})))
+        .await;
+    assert_eq!(e["index"]["name"], "byn");
+    let v = t
+        .ok("POST", "/db/_find", Some(json!({"selector": {"n": {"$lte": 5}}})))
+        .await;
+    assert_eq!(v["docs"].as_array().unwrap().len(), 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn find_pages_through_large_results() {
+    let t = T::new();
+    many(&t, 1200).await;
+    // a full scan in pages: few match
+    let v = t
+        .ok(
+            "POST",
+            "/db/_find",
+            Some(json!({"selector": {"g": 7, "n": {"$gt": 1100}}, "execution_stats": true})),
+        )
+        .await;
+    assert_eq!(v["docs"].as_array().unwrap().len(), 10);
+    assert_eq!(v["execution_stats"]["total_docs_examined"], 1200);
+    // an index in pages, both ways, with a bookmark
+    t.ok(
+        "POST",
+        "/db/_index",
+        Some(json!({"index": {"fields": ["s"]}, "ddoc": "q", "name": "bys"})),
+    )
+    .await;
+    for order in ["asc", "desc"] {
+        let q = json!({"selector": {"s": {"$gt": "s000"}, "g": 3}, "sort": [{"s": order}], "limit": 50});
+        let v = t.ok("POST", "/db/_find", Some(q.clone())).await;
+        assert_eq!(v["docs"].as_array().unwrap().len(), 50, "{order}");
+        let mut q2 = q.clone();
+        q2["bookmark"] = v["bookmark"].clone();
+        let v2 = t.ok("POST", "/db/_find", Some(q2)).await;
+        assert_eq!(v2["docs"].as_array().unwrap().len(), 50, "{order}");
+        assert_ne!(v["docs"][0], v2["docs"][0]);
+    }
+    let v = t
+        .ok(
+            "POST",
+            "/db/_find",
+            Some(json!({"selector": {"s": {"$gt": "s000"}, "n": {"$gte": 1195}}})),
+        )
+        .await;
+    assert_eq!(v["docs"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn view_parameters() {
+    let t = T::new();
+    many(&t, 5).await;
+    t.ok(
+        "PUT",
+        "/db/_design/v",
+        Some(json!({"views": {"byn": {"map": "function(d){ emit(d.n, 1); }", "reduce": "_count"}}})),
+    )
+    .await;
+    for path in [
+        "/db/_design/v/_view/byn?descending=maybe",
+        "/db/_design/v/_view/byn?reduce=maybe",
+        "/db/_design/v/_view/byn?stale=bogus",
+    ] {
+        let (s, v) = t.call("GET", path, None).await;
+        assert_eq!((s, v["error"].as_str()), (400, Some("query_parse_error")), "{path}");
+    }
+    for body in [
+        json!({"startkey_docid": 1}),
+        json!({"keys": 3}),
+        json!({"descending": "x"}),
+    ] {
+        assert_eq!(
+            t.status("POST", "/db/_design/v/_view/byn", Some(body.clone())).await,
+            400,
+            "{body}"
+        );
+    }
+    assert_eq!(t.status("PUT", "/db/_design/v/_view/byn", None).await, 405);
+    assert_eq!(t.status("GET", "/db/_design/v/_view/byn/queries", None).await, 405);
+    assert_eq!(
+        t.status("POST", "/db/_design/v/_view/byn/queries", Some(json!({"queries": 3})))
+            .await,
+        400
+    );
+    assert_eq!(
+        t.status("POST", "/db/_design/v/_view/byn/queries", Some(json!({"queries": [3]})))
+            .await,
+        400
+    );
+    assert_eq!(t.status("POST", "/db/_design/v/_info", None).await, 405);
+    assert_eq!(t.status("GET", "/db/_view_cleanup", None).await, 405);
+    // stale=ok reads the index as it is: not built yet, then built
+    let v = t.ok("GET", "/db/_design/v/_view/byn?stale=ok", None).await;
+    assert_eq!(v["rows"], json!([]));
+    t.ok("GET", "/db/_design/v/_view/byn", None).await;
+    t.ok("PUT", "/db/late", Some(json!({"n": 9}))).await;
+    let v = t.ok("GET", "/db/_design/v/_view/byn?stale=ok", None).await;
+    assert_eq!(v["rows"][0]["value"], 5);
+    let v = t
+        .ok("GET", "/db/_design/v/_view/byn?stale=update_after&reduce=false", None)
+        .await;
+    assert_eq!(v["rows"].as_array().unwrap().len(), 5);
+}
