@@ -155,21 +155,28 @@ pub fn authenticate(couch: &Couch, req: &Req) -> Result<(UserCtx, Via), ApiError
         return Ok((UserCtx::admin(""), Via::Default));
     }
     let mut found = (UserCtx::default(), Via::Default);
-    if let Some(h) = req.header("authorization").filter(|h| h.starts_with("Basic ")) {
+    // the handlers in chttpd's order: cookie, then default (Basic)
+    let cookie = req.header("cookie").and_then(|c| {
+        c.split(';')
+            .filter_map(|kv| kv.trim().strip_prefix("AuthSession="))
+            .find_map(|v| check_cookie(couch, v))
+    });
+    if let Some(k) = cookie {
+        found = (k.user, Via::Cookie);
+    } else if let Some(h) = req.header("authorization").filter(|h| h.starts_with("Basic ")) {
         let creds = STANDARD
             .decode(h["Basic ".len()..].trim())
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .ok_or_else(incorrect)?;
         let (name, pass) = creds.split_once(':').unwrap_or((&creds, ""));
-        found.0 = check_password(couch, name, pass).ok_or_else(incorrect)?.user;
-    } else if let Some(c) = req.header("cookie") {
-        if let Some(k) = c
-            .split(';')
-            .filter_map(|kv| kv.trim().strip_prefix("AuthSession="))
-            .find_map(|v| check_cookie(couch, v))
-        {
-            found = (k.user, Via::Cookie);
+        lockout_check(couch, name)?;
+        match check_password(couch, name, pass) {
+            Some(k) => found.0 = k.user,
+            None => {
+                lockout_count(couch, name);
+                return Err(incorrect());
+            }
         }
     }
     let open = req.path.is_empty() || (req.path.len() == 1 && matches!(req.path[0].as_str(), "_up" | "_session"));
@@ -177,6 +184,50 @@ pub fn authenticate(couch: &Couch, req: &Req) -> Result<(UserCtx, Via), ApiError
         return Err(ApiError::new(401, "unauthorized", "Authentication required."));
     }
     Ok(found)
+}
+
+/// `couch_auth_lockout`: `[chttpd_auth_lockout] mode` (enforce, warn or off), `threshold`
+/// failures (5) within `max_lifetime` ms (300000) lock a name out.
+fn lockout_settings(couch: &Couch) -> (String, u32, u64) {
+    let get = |k: &str| crate::node::setting(couch, "chttpd_auth_lockout", k);
+    (
+        get("mode").unwrap_or_else(|| "enforce".into()),
+        get("threshold").and_then(|v| v.parse().ok()).unwrap_or(5),
+        get("max_lifetime").and_then(|v| v.parse().ok()).unwrap_or(300_000),
+    )
+}
+
+fn lockout_check(couch: &Couch, name: &str) -> Result<(), ApiError> {
+    let (mode, threshold, life) = lockout_settings(couch);
+    if mode != "enforce" {
+        return Ok(());
+    }
+    let mut g = couch.lockouts.lock().unwrap_or_else(|e| e.into_inner());
+    match g.get(name) {
+        Some((_, since)) if since.elapsed().as_millis() as u64 > life => {
+            g.remove(name);
+            Ok(())
+        }
+        Some((n, _)) if *n >= threshold => Err(ApiError::new(
+            403,
+            "forbidden",
+            "Account is temporarily locked due to multiple authentication failures",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn lockout_count(couch: &Couch, name: &str) {
+    if lockout_settings(couch).0 == "off" {
+        return;
+    }
+    let mut g = couch.lockouts.lock().unwrap_or_else(|e| e.into_inner());
+    // bounded: forget the oldest entries
+    if g.len() > 10_000 {
+        g.clear();
+    }
+    let e = g.entry(name.to_string()).or_insert((0, std::time::Instant::now()));
+    e.0 += 1;
 }
 
 fn cookie_header(value: &str, max_age: u64) -> HeaderValue {
@@ -202,6 +253,7 @@ pub fn session(couch: &Couch, req: &Req, via: Via) -> Result<Response, ApiError>
                     (
                         "info",
                         obj(vec![
+                            ("authentication_db", s(couch.users_db())),
                             (
                                 "authentication_handlers",
                                 JValue::Array(vec![s("cookie"), s("default")]),

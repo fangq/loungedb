@@ -30,6 +30,9 @@ pub struct Config {
     pub public_fields: Vec<String>,
     /// `[chttpd] require_valid_user`: refuse anonymous requests (but `/_session`, `/_up`).
     pub require_valid_user: bool,
+    /// `[couchdb] default_security`: `admin_only`, or `everyone`/`admin_local` for new
+    /// databases open to all.
+    pub default_security: String,
     /// `[chttpd] port` and `bind_address`, as the server listens.
     pub port: u16,
     pub bind_address: String,
@@ -50,6 +53,7 @@ impl Default for Config {
             public_fields: Vec::new(),
             require_valid_user: false,
             node_name: crate::node::NODE.to_string(),
+            default_security: "admin_only".into(),
             port: 5984,
             bind_address: "127.0.0.1".into(),
         }
@@ -74,6 +78,8 @@ pub struct Couch {
     /// password), so that pbkdf2 runs once per password (`couch_passwords_cache`).
     pub(crate) pw_cache: Mutex<HashMap<String, (String, [u8; 32])>>,
     pub(crate) uuid_state: crate::uuids::UuidState,
+    /// Authentication failures by name, and since when (`couch_auth_lockout`).
+    pub(crate) lockouts: Mutex<HashMap<String, (u32, std::time::Instant)>>,
     /// The validation functions of each database, with the design revisions they come from.
     pub(crate) vdus: Mutex<HashMap<String, (Vec<(String, String)>, Arc<Vec<(String, lounge_jvalue::Object)>>)>>,
     /// The running replications.
@@ -140,6 +146,7 @@ impl Couch {
             counter: AtomicU64::new(0),
             pw_cache: Mutex::new(HashMap::new()),
             uuid_state: Default::default(),
+            lockouts: Mutex::new(HashMap::new()),
             vdus: Mutex::new(HashMap::new()),
             replicator: lounge_replicator::Scheduler::new(),
             me: std::sync::Weak::new(),
@@ -179,6 +186,14 @@ impl Couch {
     }
 
     /// 32 random hex digits (`[uuids] algorithm = random`).
+    /// `[chttpd_auth] iterations` now: the pbkdf2 rounds for new password hashes.
+    pub fn iterations(&self) -> u64 {
+        crate::node::setting(self, "chttpd_auth", "iterations")
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(self.config.iterations)
+    }
+
     /// The database of users (`[chttpd_auth] authentication_db`, or the older
     /// `[couch_httpd_auth]` one; `_users` by default).
     pub fn users_db(&self) -> String {
@@ -281,6 +296,18 @@ impl Couch {
         let h = Couch::handle(db)?;
         dbs.insert(name.into(), h.clone());
         drop(dbs);
+        // the default security object is the new database's own (couch_db_updater:
+        // default_security_object/1): admin_only, or open with everyone/admin_local
+        let open = matches!(
+            crate::node::setting(self, "couchdb", "default_security").as_deref(),
+            Some("everyone" | "admin_local")
+        );
+        let sec = if open {
+            JValue::Object(Default::default())
+        } else {
+            crate::access::default_security()
+        };
+        h.db.set_security(&sec)?;
         if self.is_users_db(name) {
             self.ensure_auth_ddoc(&h);
         }
@@ -288,6 +315,18 @@ impl Couch {
     }
 
     pub fn delete_db(&self, name: &str) -> Result<(), ApiError> {
+        let r = self.delete_db_inner(name);
+        // the authentication database's watcher starts over when the db it watched goes
+        // (chttpd_auth_cache), making sure the current one has _design/_auth
+        if r.is_ok() && self.is_users_db(name) && name != self.users_db() {
+            if let Ok(h) = self.get_db(&self.users_db()) {
+                self.ensure_auth_ddoc(&h);
+            }
+        }
+        r
+    }
+
+    fn delete_db_inner(&self, name: &str) -> Result<(), ApiError> {
         let mut dbs = self.lock();
         let was_open = dbs.remove(name).is_some();
         match self.path_of(name) {

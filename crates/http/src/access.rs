@@ -67,11 +67,16 @@ pub fn check_db_admin(h: &DbHandle, req: &Req) -> Result<(), ApiError> {
 /// Requests on `_users` that list documents rather than name one: admins only.
 pub fn check_users_listing(couch: &Couch, h: &DbHandle, req: &Req) -> Result<(), ApiError> {
     if couch.is_users_db(h.db.name()) && !is_db_admin(h, req)? {
-        return Err(ApiError::new(
-            403,
-            "forbidden",
-            "Only admins can access _all_docs of system databases.",
-        ));
+        // anonymous: log in first (401); a user: not allowed (403)
+        return Err(if req.user.name.is_none() {
+            ApiError::new(401, "unauthorized", "You are not a db or server admin.")
+        } else {
+            ApiError::new(
+                403,
+                "forbidden",
+                "Only admins can access _all_docs of system databases.",
+            )
+        });
     }
     Ok(())
 }
@@ -156,8 +161,19 @@ pub fn update(
     // couch_users_db:before_doc_update; a rejected document keeps its slot
     let admin = is_db_admin(h, req)?;
     let mut early: Vec<Option<lounge_db::Error>> = Vec::with_capacity(docs.len());
+    let rules = crate::node::setting(couch, "couch_httpd_auth", "password_regexp")
+        .or_else(|| crate::node::setting(couch, "chttpd_auth", "password_regexp"));
     for d in &mut docs {
-        early.push(users::before_update(d, &req.user, admin, !opts.new_edits, couch.config.iterations).err());
+        // couch_users_db:validate_password/1, before the password is hashed
+        let weak = match d.body.get("password").and_then(JValue::as_str) {
+            Some(p) => crate::pwrules::check(rules.as_deref(), p).err(),
+            None => None,
+        };
+        early.push(match weak {
+            Some((403, _, m)) => Some(lounge_db::Error::Forbidden(m)),
+            Some((_, _, m)) => Some(lounge_db::Error::BadRequest(m)),
+            None => users::before_update(d, &req.user, admin, !opts.new_edits, couch.iterations()).err(),
+        });
     }
     if early.iter().all(Option::is_none) {
         return Ok(h.db.update_docs_with(docs, opts, &v)?);

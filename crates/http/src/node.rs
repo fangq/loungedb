@@ -30,7 +30,7 @@ pub fn initial(couch: &Couch) -> Ini {
     };
     set("couchdb", "max_document_size", c.max_document_size.to_string());
     set("couchdb", "uuid", couch.uuid.clone());
-    set("couchdb", "default_security", "admin_only".into());
+    set("couchdb", "default_security", c.default_security.clone());
     if let Some(d) = &c.data_dir {
         set("couchdb", "database_dir", d.display().to_string());
     }
@@ -199,7 +199,7 @@ fn config(couch: &Couch, path: &[&str], req: &Req) -> ApiResult {
             };
             // admins' passwords are kept hashed (couch_passwords via config's sensitive set)
             let v: Box<str> = if *sec == "admins" && !v.starts_with("-pbkdf2") && !v.starts_with("-hashed-") {
-                lounge_auth::password::hash_admin(v.trim(), couch.config.iterations).into()
+                lounge_auth::password::hash_admin(v.trim(), couch.iterations()).into()
             } else {
                 v.trim().into()
             };

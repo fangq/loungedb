@@ -68,6 +68,7 @@ fn apply_ini(
             ("chttpd", "require_valid_user") => config.require_valid_user = bool_of(v),
             ("couchdb", "database_dir") => config.data_dir = Some(PathBuf::from(v)),
             ("couchdb", "node_name") => config.node_name = v.clone(),
+            ("couchdb", "default_security") => config.default_security = v.clone(),
             ("couchdb", "max_document_size") => config.max_document_size = num()? as usize,
             ("chttpd_auth", "iterations") => config.iterations = num()?,
             ("chttpd_auth", "public_fields") => {

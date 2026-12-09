@@ -46,10 +46,15 @@ sed -e '/:excoveralls/d' -e '/:credo,/d' -e 's/{:junit_formatter, "~> 3.4", only
 [ -d "$W/src/cowlib" ] || git -c advice.detachedHead=false clone -q --depth 1 -b 2.22.0 https://github.com/apache/couchdb-cowlib.git "$W/src/cowlib"
 [ -d "$W/src/jiffy" ] || git -c advice.detachedHead=false clone -q --depth 1 -b 2.1.0 https://github.com/apache/couchdb-jiffy.git "$W/src/jiffy"
 
-# the suite addresses /_node/node1@127.0.0.1, the node name of CouchDB's dev cluster
+# the suite addresses /_node/node1@127.0.0.1, the node name of CouchDB's dev cluster, and
+# CouchDB's `make elixir` runs it with default_security=admin_local and iterations=9
 cat >"$W/lounge.ini" <<'EOF'
 [couchdb]
 node_name = node1@127.0.0.1
+default_security = admin_local
+
+[chttpd_auth]
+iterations = 9
 EOF
 
 docker rm -f "$LOUNGE" "$RUNNER" >/dev/null 2>&1 || true
