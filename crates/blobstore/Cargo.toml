@@ -9,6 +9,7 @@ authors.workspace = true
 [dependencies]
 lounge-storage.workspace = true
 sha2 = "0.10"
+zstd = "0.14"
 thiserror.workspace = true
 
 [lints]

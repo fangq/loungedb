@@ -13,6 +13,9 @@ use md5::{Digest, Md5};
 use crate::info::{put_varint, ByteReader};
 use crate::Error;
 
+/// The largest body a stored record may decompress to.
+pub(crate) const MAX_BODY: usize = 1 << 30;
+
 /// `?DEFAULT_ATTACHMENT_CONTENT_TYPE`.
 pub const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 
@@ -208,7 +211,26 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 impl StoredBody {
     /// version 2: varint length and BJData of the fields, varint count, then each
     /// attachment: name, content type, revpos, length, 16-byte digest, 32-byte blob id.
+    /// The stored form: [`StoredBody::encode_plain`], zstd-compressed (version 3) when the
+    /// body is 1 KiB or more and that saves at least a tenth.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let plain = self.encode_plain()?;
+        if plain.len() >= 1024 {
+            if let Ok(z) = zstd::bulk::compress(&plain[1..], 3) {
+                if z.len() * 10 <= (plain.len() - 1) * 9 {
+                    let mut out = Vec::with_capacity(z.len() + 9);
+                    out.push(3u8);
+                    put_varint(&mut out, (plain.len() - 1) as u64);
+                    out.extend(z);
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(plain)
+    }
+
+    /// The uncompressed form (version 2), which revision ids hash.
+    pub fn encode_plain(&self) -> Result<Vec<u8>, Error> {
         let fields = lounge_bjdata::encode(
             &JValue::Object(self.fields.clone()),
             &lounge_bjdata::WriteOptions::storage(),
@@ -237,6 +259,19 @@ impl StoredBody {
             Err(e) => Err(bad(e.to_string())),
         };
         match b.first() {
+            Some(3) => {
+                let mut r = ByteReader { b, at: 1 };
+                let n = r.varint()? as usize;
+                if n > crate::atts::MAX_BODY {
+                    return Err(bad("a compressed body too large".into()));
+                }
+                let mut plain = vec![2u8];
+                plain.extend(zstd::bulk::decompress(&b[r.at..], n).map_err(|e| bad(e.to_string()))?);
+                if plain.len() != n + 1 {
+                    return Err(bad("a compressed body of the wrong size".into()));
+                }
+                StoredBody::decode(&plain)
+            }
             Some(1) => Ok(StoredBody {
                 fields: object(&b[1..])?,
                 atts: Vec::new(),
@@ -304,6 +339,24 @@ mod tests {
         assert!(atts_from_json(&j(r#"{"x": {"data": "!!!"}}"#)).is_err());
         assert!(atts_from_json(&j(r#"{"x": {}}"#)).is_err());
         assert!(atts_from_json(&j(r#"{"x": 1}"#)).is_err());
+    }
+
+    #[test]
+    fn large_bodies_are_compressed() {
+        let mut fields = Object::new();
+        fields.insert("text".into(), JValue::Str("words words words ".repeat(2000).into()));
+        let b = StoredBody {
+            fields,
+            atts: Vec::new(),
+        };
+        let stored = b.encode().unwrap();
+        assert_eq!(stored[0], 3);
+        assert!(stored.len() < 1000, "{}", stored.len());
+        assert_eq!(StoredBody::decode(&stored).unwrap(), b);
+        assert_eq!(b.encode_plain().unwrap()[0], 2);
+        for cut in [1, 2, stored.len() / 2, stored.len() - 1] {
+            assert!(StoredBody::decode(&stored[..cut]).is_err());
+        }
     }
 
     #[test]

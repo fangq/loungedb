@@ -54,6 +54,41 @@ fn manifest(r: &impl Reader, id: &BlobId) -> Result<Option<(u64, Vec<[u8; 32]>)>
     Ok(Some((len, chunks)))
 }
 
+/// A stored chunk starts with how it is stored.
+const RAW: u8 = 0;
+const ZSTD: u8 = 1;
+
+/// Compression at rest: a chunk is stored zstd-compressed when that saves at least a tenth.
+/// Data already compressed (most JData tiles) is recognized from a 4 KiB probe and stored as
+/// it is, at little cost. Readers get the bytes back unchanged either way.
+fn pack(chunk: &[u8]) -> Vec<u8> {
+    let worth = |n: usize, z: usize| z * 10 <= n * 9;
+    let probe = &chunk[..chunk.len().min(4096)];
+    let compressible = probe.len() >= 64 && zstd::bulk::compress(probe, 1).is_ok_and(|z| worth(probe.len(), z.len()));
+    if compressible {
+        if let Ok(z) = zstd::bulk::compress(chunk, 3) {
+            if worth(chunk.len(), z.len()) {
+                let mut out = Vec::with_capacity(z.len() + 1);
+                out.push(ZSTD);
+                out.extend(z);
+                return out;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(chunk.len() + 1);
+    out.push(RAW);
+    out.extend_from_slice(chunk);
+    out
+}
+
+fn unpack(stored: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    match stored.split_first()? {
+        (&RAW, rest) => Some(std::borrow::Cow::Borrowed(rest)),
+        (&ZSTD, rest) => zstd::bulk::decompress(rest, CHUNK).ok().map(std::borrow::Cow::Owned),
+        _ => None,
+    }
+}
+
 /// Stores a blob (a no-op when it is already there) and returns its id.
 pub fn put(w: &mut WriteTxn, data: &[u8]) -> Result<BlobId> {
     let id = BlobId::of(data);
@@ -65,7 +100,7 @@ pub fn put(w: &mut WriteTxn, data: &[u8]) -> Result<BlobId> {
     for chunk in data.chunks(CHUNK) {
         let cid = BlobId::of(chunk);
         if w.get(CHUNKS, &cid.0)?.is_none() {
-            w.put(CHUNKS, &cid.0, chunk)?;
+            w.put(CHUNKS, &cid.0, &pack(chunk))?;
         }
         m.extend_from_slice(&cid.0);
     }
@@ -96,9 +131,10 @@ pub fn get_range(r: &impl Reader, id: &BlobId, start: u64, end: u64) -> Result<V
     }
     let (first, last) = (start / CHUNK as u64, (end - 1) / CHUNK as u64);
     for (i, cid) in chunks.iter().enumerate().take(last as usize + 1).skip(first as usize) {
-        let c = r
+        let packed = r
             .get(CHUNKS, cid)?
             .ok_or_else(|| Error::Corrupt(format!("missing chunk of {}", id.hex())))?;
+        let c = unpack(&packed).ok_or_else(|| Error::Corrupt(format!("bad chunk of {}", id.hex())))?;
         let base = i as u64 * CHUNK as u64;
         let lo = start.saturating_sub(base) as usize;
         let hi = ((end - base) as usize).min(c.len());
@@ -199,6 +235,36 @@ mod tests {
         assert_eq!(get(&r, &a).unwrap(), None);
         assert_eq!(get(&r, &b).unwrap().unwrap(), big);
         assert_eq!(r.len(CHUNKS).unwrap(), 3);
+    }
+
+    #[test]
+    fn compression_at_rest() {
+        let s = Store::in_memory().unwrap();
+        let text = "the same line of text, again and again\n".repeat(30_000).into_bytes(); // 1.2 MB
+        let noise: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        let mut w = s.write().unwrap();
+        let t = put(&mut w, &text).unwrap();
+        let n = put(&mut w, &noise).unwrap();
+        w.commit().unwrap();
+        let r = s.read().unwrap();
+        assert_eq!(get(&r, &t).unwrap().unwrap(), text);
+        assert_eq!(get(&r, &n).unwrap().unwrap(), noise);
+        assert_eq!(
+            get_range(&r, &t, CHUNK as u64 - 3, CHUNK as u64 + 3).unwrap(),
+            &text[CHUNK - 3..CHUNK + 3]
+        );
+        let mut stored = 0;
+        r.scan(CHUNKS, Bound::Unbounded, Bound::Unbounded, false, &mut |_, v| {
+            stored += v.len();
+            true
+        })
+        .unwrap();
+        assert!(
+            stored < noise.len() + 1000 + 100_000,
+            "text compressed, noise kept: {stored}"
+        );
     }
 
     #[test]

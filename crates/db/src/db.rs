@@ -643,7 +643,8 @@ fn prepare_body(
         unreachable!("an object stays an object")
     };
     let body = StoredBody { fields, atts };
-    let bytes = body.encode()?;
+    // revision ids hash the plain form, so they do not depend on the compressor
+    let bytes = body.encode_plain()?;
     Ok((body, bytes))
 }
 

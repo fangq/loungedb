@@ -224,7 +224,15 @@ fn compaction_frees_attachment_data() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("a.redb");
     let db = Database::open("a", &path).unwrap();
-    let big = b64(&"y".repeat(3 << 20));
+    // incompressible, so that compression at rest does not hide what compaction frees
+    let mut x = 1u64;
+    let noise: Vec<u8> = (0..3 << 20)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 56) as u8
+        })
+        .collect();
+    let big = STANDARD.encode(noise);
     let r1 = put(&db, json!({"_id":"d","_attachments":{"big":{"data":big}}})).unwrap();
     // the same data in another document is stored once
     put(&db, json!({"_id":"e","_attachments":{"same":{"data":big}}})).unwrap();
