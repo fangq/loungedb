@@ -601,6 +601,11 @@ dependencies = [
 [[package]]
 name = "lounge-blobstore"
 version = "0.1.0"
+dependencies = [
+ "lounge-storage",
+ "sha2",
+ "thiserror",
+]
 
 [[package]]
 name = "lounge-changes"
