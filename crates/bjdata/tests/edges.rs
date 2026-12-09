@@ -1,7 +1,7 @@
 //! Less common corners of the format, byte by byte: counted containers, typed objects,
 //! dimension lists, `skip`, and the errors around them.
 
-use lounge_bjdata::{decode, decode_all, decode_at, encode, skip, ReadOptions, WriteOptions};
+use lounge_bjdata::{decode, decode_all, decode_at, decode_with, encode, skip, ReadOptions, WriteOptions};
 use lounge_jvalue::{DType, JValue, NdArray, Order};
 use serde_json::json;
 
@@ -253,4 +253,24 @@ fn lazy_paths_agree_with_decoding() {
     assert_eq!(lounge_bjdata::get_path(counted, &[s("c")], &o).unwrap(), None);
     assert!(lounge_bjdata::get_path(b"{U\x01a", &[s("b")], &o).is_err());
     assert!(lounge_bjdata::get_path(b"{#U\x09U\x01a", &[s("b")], &o).is_err());
+}
+
+/// Found by the fuzzer: `[$C#[]` (no dimensions) re-encoded as a string, so a second
+/// encode differed from the first. An empty dimension list now reads as `[1]`, as in jdai.
+#[test]
+fn empty_dimension_list_reads_as_one_element() {
+    let o = ReadOptions::default();
+    let data = b"{U\x03_i9[$C#[$C#U\x00{U\x03_C#[$C#U\x00}";
+    let v = decode_with(data, &o).unwrap();
+    for wo in [WriteOptions::default(), WriteOptions::storage()] {
+        let e1 = encode(&v, &wo).unwrap();
+        let e2 = encode(&decode_with(&e1, &o).unwrap(), &wo).unwrap();
+        assert_eq!(e1, e2);
+    }
+    let JValue::Object(m) = v else { panic!() };
+    assert_eq!(m["_i9"], JValue::Str("{".into()));
+    let JValue::NdArray(a) = decode_with(b"[$U#[]\x07", &o).unwrap() else {
+        panic!()
+    };
+    assert_eq!((a.dims.as_slice(), a.data.as_slice()), (&[1u64][..], &[7u8][..]));
 }

@@ -393,7 +393,11 @@ impl<'a> Reader<'a> {
         Ok((d, if nested { Order::ColMajor } else { Order::RowMajor }))
     }
 
-    fn typed_array(&mut self, t: u8, dims: Vec<u64>, order: Order) -> Result<JValue, Error> {
+    fn typed_array(&mut self, t: u8, mut dims: Vec<u64>, order: Order) -> Result<JValue, Error> {
+        // `#[]` holds one element, as in jdai: read it as `[1]`, which is how it re-encodes
+        if dims.is_empty() {
+            dims.push(1);
+        }
         let dt = dtype_of_marker(t).expect("fixed-size marker");
         let total = dims
             .iter()
