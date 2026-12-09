@@ -11,6 +11,7 @@ pub mod couch;
 mod multipart;
 mod ndarray;
 mod util;
+mod views;
 
 use std::sync::Arc;
 

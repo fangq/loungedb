@@ -1,0 +1,157 @@
+//! Views over HTTP (after CouchDB's view tests in test/elixir).
+
+use axum::body::Body;
+use axum::http::Request;
+use http_body_util::BodyExt;
+use lounge_http::{router, Couch};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+async fn call(app: &axum::Router, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(body.map_or(Body::empty(), |v| Body::from(v.to_string())))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let s = resp.status().as_u16();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+fn enc(v: &Value) -> String {
+    percent_encoding::utf8_percent_encode(&v.to_string(), percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+async fn setup() -> axum::Router {
+    let app = router(Couch::in_memory());
+    call(&app, "PUT", "/db", None).await;
+    let docs: Vec<Value> = (0..20)
+        .map(|i| json!({"_id": format!("{i:02}"), "n": i, "g": i % 4}))
+        .collect();
+    call(&app, "POST", "/db/_bulk_docs", Some(json!({"docs": docs}))).await;
+    let (s, _) = call(
+        &app,
+        "PUT",
+        "/db/_design/app",
+        Some(json!({"views": {
+            "by_n": {"map": "function(doc) { emit(doc.n, doc.g); }"},
+            "by_g": {"map": "function(doc) { emit(doc.g, doc.n); }", "reduce": "_sum"}
+        }})),
+    )
+    .await;
+    assert_eq!(s, 201);
+    app
+}
+
+#[tokio::test]
+async fn view_queries() {
+    let app = setup().await;
+    let (s, v) = call(&app, "GET", "/db/_design/app/_view/by_n", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        (
+            v["total_rows"].as_i64(),
+            v["offset"].as_i64(),
+            v["rows"].as_array().unwrap().len()
+        ),
+        (Some(20), Some(0), 20)
+    );
+    assert_eq!(v["rows"][0], json!({"id": "00", "key": 0, "value": 0}));
+    let (_, v) = call(
+        &app,
+        "GET",
+        &format!(
+            "/db/_design/app/_view/by_n?startkey={}&endkey={}&descending=false&limit=3&skip=1",
+            enc(&json!(5)),
+            enc(&json!(10))
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].clone())
+            .collect::<Vec<_>>(),
+        [json!(6), json!(7), json!(8)]
+    );
+    assert_eq!(v["offset"], 6);
+    let (_, v) = call(
+        &app,
+        "POST",
+        "/db/_design/app/_view/by_n?include_docs=true",
+        Some(json!({"keys": [3, 1]})),
+    )
+    .await;
+    assert_eq!(v["rows"][0]["doc"]["n"], 3);
+    assert_eq!(v["rows"][1]["key"], 1);
+    let (_, v) = call(&app, "GET", "/db/_design/app/_view/by_g?group=true", None).await;
+    assert_eq!(
+        v["rows"],
+        json!([{"key":0,"value":40},{"key":1,"value":45},{"key":2,"value":50},{"key":3,"value":55}])
+    );
+    let (_, v) = call(&app, "GET", "/db/_design/app/_view/by_g", None).await;
+    assert_eq!(v["rows"][0]["value"], 190);
+    let (_, v) = call(
+        &app,
+        "GET",
+        "/db/_design/app/_view/by_g?reduce=false&key=2&update_seq=true",
+        None,
+    )
+    .await;
+    assert_eq!(v["rows"].as_array().unwrap().len(), 5);
+    assert!(v["update_seq"].as_str().unwrap().starts_with("21-"));
+    let (_, v) = call(
+        &app,
+        "POST",
+        "/db/_design/app/_view/by_n/queries",
+        Some(json!({"queries": [{"key": 4}, {"startkey": 18, "limit": 5}]})),
+    )
+    .await;
+    assert_eq!(v["results"][0]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(v["results"][1]["rows"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn staleness_info_and_errors() {
+    let app = setup().await;
+    call(&app, "GET", "/db/_design/app/_view/by_n", None).await;
+    call(&app, "PUT", "/db/late", Some(json!({"n": 100, "g": 0}))).await;
+    let (_, v) = call(&app, "GET", "/db/_design/app/_view/by_n?stale=ok", None).await;
+    assert_eq!(v["total_rows"], 20);
+    let (_, v) = call(&app, "GET", "/db/_design/app/_view/by_n?update=false", None).await;
+    assert_eq!(v["total_rows"], 20);
+    let (_, v) = call(&app, "GET", "/db/_design/app/_view/by_n", None).await;
+    assert_eq!(v["total_rows"], 21);
+    let (s, v) = call(&app, "GET", "/db/_design/app/_info", None).await;
+    assert_eq!((s, v["name"].as_str()), (200, Some("app")));
+    assert_eq!(v["view_index"]["update_seq"], 22);
+    assert_eq!(call(&app, "GET", "/db/_design/app/_view/nope", None).await.0, 404);
+    assert_eq!(call(&app, "GET", "/db/_design/none/_view/x", None).await.0, 404);
+    let (s, v) = call(&app, "GET", "/db/_design/app/_view/by_n?limit=-1", None).await;
+    assert_eq!((s, v["error"].as_str()), (400, Some("query_parse_error")));
+    assert_eq!(
+        call(&app, "GET", "/db/_design/app/_view/by_n?reduce=true", None)
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        call(&app, "GET", "/db/_design/app/_view/by_n?update=sometimes", None)
+            .await
+            .0,
+        400
+    );
+    // a changed design document: the old index can be cleaned up
+    let (_, d) = call(&app, "GET", "/db/_design/app", None).await;
+    let mut d2 = d.clone();
+    d2["views"]["by_n"]["map"] = json!("function(doc) { emit(-doc.n, null); }");
+    call(&app, "PUT", "/db/_design/app", Some(d2)).await;
+    let (_, v) = call(&app, "GET", "/db/_design/app/_view/by_n?limit=1", None).await;
+    assert_eq!(v["rows"][0]["key"], -100);
+    assert_eq!(call(&app, "POST", "/db/_view_cleanup", Some(json!({}))).await.0, 202);
+}

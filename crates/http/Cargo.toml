@@ -11,6 +11,7 @@ lounge-jvalue.workspace = true
 lounge-db.workspace = true
 lounge-bjdata.workspace = true
 lounge-jdata.workspace = true
+lounge-views.workspace = true
 lounge-revtree.workspace = true
 lounge-changes.workspace = true
 axum.workspace = true

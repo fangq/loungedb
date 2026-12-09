@@ -1,0 +1,213 @@
+//! `/{db}/_design/{ddoc}/_view/{view}` (GET, POST, POST `/queries`), `_info`, and
+//! `/{db}/_view_cleanup` (`couch_mrview_http`).
+
+use axum::http::Method;
+use lounge_db::OpenOptions;
+use lounge_jvalue::{JValue, Object};
+use lounge_views::{result_json, Update, ViewIndex, ViewQuery};
+
+use crate::couch::DbHandle;
+use crate::util::{json, obj, ok_with, s, ApiError, ApiResult, Req};
+
+pub fn view_error(e: lounge_views::Error) -> ApiError {
+    let (status, error, reason) = e.parts();
+    ApiError::new(status, error, reason)
+}
+
+/// The views of a design document.
+pub fn index_of(h: &DbHandle, ddoc: &str) -> Result<ViewIndex, ApiError> {
+    let d = h.db.open_doc(ddoc, &OpenOptions::default())?;
+    ViewIndex::from_ddoc(ddoc, &d)
+        .map_err(view_error)?
+        .ok_or_else(|| ApiError::not_found("missing_named_view"))
+}
+
+/// A query from query parameters, then a JSON body (parameters win).
+fn parse_query(req: &Req, body: &Object) -> Result<(ViewQuery, bool), ApiError> {
+    let get = |names: &[&str]| -> Result<Option<JValue>, ApiError> {
+        for n in names {
+            if let Some(v) = req.json_param(n)? {
+                return Ok(Some(v));
+            }
+            if let Some(v) = body.get(*n) {
+                return Ok(Some(v.clone()));
+            }
+        }
+        Ok(None)
+    };
+    // booleans and numbers come as JSON in the query string too
+    let flag = |names: &[&str], d: bool| -> Result<bool, ApiError> {
+        match get(names)? {
+            None => Ok(d),
+            Some(JValue::Bool(b)) => Ok(b),
+            Some(_) => Err(ApiError::new(
+                400,
+                "query_parse_error",
+                format!("Invalid boolean parameter: {}", names[0]),
+            )),
+        }
+    };
+    let uint = |names: &[&str]| -> Result<Option<u64>, ApiError> {
+        match get(names)? {
+            None => Ok(None),
+            Some(JValue::Int(i)) if i >= 0 => Ok(Some(i as u64)),
+            Some(_) => Err(ApiError::new(
+                400,
+                "query_parse_error",
+                format!("Invalid value for positive integer: {}", names[0]),
+            )),
+        }
+    };
+    let text = |names: &[&str]| -> Result<Option<String>, ApiError> {
+        Ok(match get(names)? {
+            Some(JValue::Str(s)) => Some(s.into()),
+            Some(_) => {
+                return Err(ApiError::new(
+                    400,
+                    "query_parse_error",
+                    format!("{} must be a string", names[0]),
+                ))
+            }
+            None => None,
+        })
+    };
+    let mut q = ViewQuery::default();
+    if let Some(k) = get(&["key"])? {
+        q.start_key = Some(k.clone());
+        q.end_key = Some(k);
+    }
+    if let Some(k) = get(&["keys"])? {
+        match k {
+            JValue::Array(a) => q.keys = Some(a),
+            _ => {
+                return Err(ApiError::new(
+                    400,
+                    "query_parse_error",
+                    "`keys` member must be an array.",
+                ))
+            }
+        }
+    }
+    if let Some(k) = get(&["startkey", "start_key"])? {
+        q.start_key = Some(k);
+    }
+    if let Some(k) = get(&["endkey", "end_key"])? {
+        q.end_key = Some(k);
+    }
+    q.start_docid = text(&["startkey_docid", "start_key_doc_id"])?;
+    q.end_docid = text(&["endkey_docid", "end_key_doc_id"])?;
+    q.inclusive_end = flag(&["inclusive_end"], true)?;
+    q.descending = flag(&["descending"], false)?;
+    q.skip = uint(&["skip"])?.unwrap_or(0);
+    q.limit = uint(&["limit"])?;
+    q.include_docs = flag(&["include_docs"], false)?;
+    q.conflicts = flag(&["conflicts"], false)?;
+    q.reduce = match get(&["reduce"])? {
+        None => None,
+        Some(JValue::Bool(b)) => Some(b),
+        Some(_) => {
+            return Err(ApiError::new(
+                400,
+                "query_parse_error",
+                "Invalid boolean parameter: reduce",
+            ))
+        }
+    };
+    q.group = flag(&["group"], false)?;
+    q.group_level = uint(&["group_level"])?;
+    // update=true|false|lazy, and the older stale=ok|update_after (raw strings)
+    let raw = |n: &str| {
+        req.param(n)
+            .map(String::from)
+            .or_else(|| body.get(n).and_then(JValue::as_str).map(String::from))
+    };
+    q.update = match (raw("update").as_deref(), raw("stale").as_deref()) {
+        (Some("false"), _) | (_, Some("ok")) => Update::False,
+        (Some("lazy"), _) | (_, Some("update_after")) => Update::Lazy,
+        (Some("true") | None, None) => Update::True,
+        (Some(u), _) => {
+            return Err(ApiError::new(
+                400,
+                "query_parse_error",
+                format!("Invalid value for `update`: {u}"),
+            ))
+        }
+        (None, Some(st)) => {
+            return Err(ApiError::new(
+                400,
+                "query_parse_error",
+                format!("Invalid value for `stale`: {st}"),
+            ))
+        }
+    };
+    let with_seq = flag(&["update_seq"], false)?;
+    Ok((q, with_seq))
+}
+
+/// `/{db}/_design/{ddoc}/_view/{view}`.
+pub fn view(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
+    let body = match req.method {
+        Method::GET | Method::HEAD => Object::new(),
+        Method::POST if req.body.is_empty() => Object::new(),
+        Method::POST => req.json_object()?,
+        _ => return Err(ApiError::method_not_allowed("GET,POST,HEAD")),
+    };
+    let ix = index_of(h, ddoc)?;
+    let (q, with_seq) = parse_query(req, &body)?;
+    let r = ix.query(&h.db, view, &q).map_err(view_error)?;
+    let mut out = result_json(&r, with_seq);
+    if with_seq {
+        if let JValue::Object(o) = &mut out {
+            if let Some(JValue::Int(n)) = o.get("update_seq").cloned() {
+                o.insert("update_seq".into(), s(lounge_changes::format_seq(n as u64)));
+            }
+        }
+    }
+    Ok(req.reply(200, &out))
+}
+
+/// `POST .../_view/{view}/queries`: several queries, one result each.
+pub fn queries(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
+    if req.method != Method::POST {
+        return Err(ApiError::method_not_allowed("POST"));
+    }
+    let body = req.json_object()?;
+    let Some(JValue::Array(list)) = body.get("queries") else {
+        return Err(ApiError::bad_request("`queries` member must be an array"));
+    };
+    let ix = index_of(h, ddoc)?;
+    let mut results = Vec::with_capacity(list.len());
+    for qv in list {
+        let JValue::Object(qo) = qv else {
+            return Err(ApiError::bad_request("each query must be an object"));
+        };
+        // the query string does not apply to the individual queries
+        let bare = Req {
+            query: Vec::new(),
+            ..req.clone()
+        };
+        let (q, with_seq) = parse_query(&bare, qo)?;
+        results.push(result_json(&ix.query(&h.db, view, &q).map_err(view_error)?, with_seq));
+    }
+    Ok(req.reply(200, &obj(vec![("results", JValue::Array(results))])))
+}
+
+/// `GET /{db}/_design/{ddoc}/_info`.
+pub fn info(h: &DbHandle, ddoc: &str, req: &Req) -> ApiResult {
+    if req.method != Method::GET && req.method != Method::HEAD {
+        return Err(ApiError::method_not_allowed("GET"));
+    }
+    let ix = index_of(h, ddoc)?;
+    let vi = lounge_views::info(&ix, &h.db).map_err(view_error)?;
+    let name = ddoc.strip_prefix("_design/").unwrap_or(ddoc);
+    Ok(json(200, &obj(vec![("name", s(name)), ("view_index", vi)])))
+}
+
+/// `POST /{db}/_view_cleanup`.
+pub fn cleanup(h: &DbHandle, req: &Req) -> ApiResult {
+    if req.method != Method::POST {
+        return Err(ApiError::method_not_allowed("POST"));
+    }
+    lounge_views::cleanup(&h.db).map_err(view_error)?;
+    Ok(json(202, &ok_with(vec![])))
+}

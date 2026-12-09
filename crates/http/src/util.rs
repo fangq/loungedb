@@ -103,6 +103,7 @@ pub fn s(t: impl AsRef<str>) -> JValue {
 }
 
 /// A request, taken apart.
+#[derive(Clone)]
 pub struct Req {
     pub method: Method,
     /// Path segments, percent-decoded.

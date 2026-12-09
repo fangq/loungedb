@@ -725,6 +725,7 @@ dependencies = [
  "lounge-jdata",
  "lounge-jvalue",
  "lounge-revtree",
+ "lounge-views",
  "md-5",
  "memchr",
  "percent-encoding",

@@ -47,10 +47,13 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                     std::thread::spawn(move || h2.db.compact());
                     Ok(json(202, &ok_with(vec![])))
                 }),
-                ["_view_cleanup"] => only(&req, &[Method::POST], || Ok(json(202, &ok_with(vec![])))),
+["_view_cleanup"] => crate::views::cleanup(&h, &req),
                 ["_purge"] => only(&req, &[Method::POST], || purge(&h, &req)),
                 ["_purged_infos"] => only(&req, &[Method::GET], || purged_infos(&h)),
                 ["_design", name] => doc_req(couch, &h, &format!("_design/{name}"), &req),
+                ["_design", name, "_view", v] => crate::views::view(&h, &format!("_design/{name}"), v, &req),
+                ["_design", name, "_view", v, "queries"] => crate::views::queries(&h, &format!("_design/{name}"), v, &req),
+                ["_design", name, "_info"] => crate::views::info(&h, &format!("_design/{name}"), &req),
                 ["_local", name] => doc_req(couch, &h, &format!("_local/{name}"), &req),
                 // an id sent as one encoded segment (_design%2Ffoo) is a document
                 [special, ..]
