@@ -1,0 +1,177 @@
+//! Requests and responses as CouchDB's chttpd shapes them: path segments, query parameters,
+//! JSON bodies, `{"error", "reason"}` errors.
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use lounge_jvalue::{JValue, Object};
+
+/// An error response.
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: u16,
+    pub error: String,
+    pub reason: String,
+}
+
+impl ApiError {
+    pub fn new(status: u16, error: impl Into<String>, reason: impl Into<String>) -> Self {
+        ApiError {
+            status,
+            error: error.into(),
+            reason: reason.into(),
+        }
+    }
+    pub fn bad_request(reason: impl Into<String>) -> Self {
+        ApiError::new(400, "bad_request", reason)
+    }
+    pub fn not_found(reason: impl Into<String>) -> Self {
+        ApiError::new(404, "not_found", reason)
+    }
+    pub fn method_not_allowed(allowed: &str) -> Self {
+        ApiError::new(405, "method_not_allowed", format!("Only {allowed} allowed"))
+    }
+}
+
+impl From<lounge_db::Error> for ApiError {
+    fn from(e: lounge_db::Error) -> Self {
+        ApiError::new(e.status(), e.error(), e.reason())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut o = Object::new();
+        o.insert("error".into(), JValue::Str(self.error.into()));
+        o.insert("reason".into(), JValue::Str(self.reason.into()));
+        json(self.status, &JValue::Object(o))
+    }
+}
+
+pub type ApiResult = Result<Response, ApiError>;
+
+/// A JSON response (compact, newline-terminated, as CouchDB writes them).
+pub fn json(status: u16, v: &JValue) -> Response {
+    let mut body = serde_json::to_vec(&serde_json::Value::from(v)).expect("JSON values serialize");
+    body.push(b'\n');
+    let mut r = Response::new(Body::from(body));
+    *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("must-revalidate"));
+    r
+}
+
+/// `{"ok": true}` plus members.
+pub fn ok_with(members: Vec<(&str, JValue)>) -> JValue {
+    let mut o = Object::new();
+    o.insert("ok".into(), JValue::Bool(true));
+    for (k, v) in members {
+        o.insert(k.into(), v);
+    }
+    JValue::Object(o)
+}
+
+pub fn obj(members: Vec<(&str, JValue)>) -> JValue {
+    JValue::Object(members.into_iter().map(|(k, v)| (k.into(), v)).collect())
+}
+
+pub fn s(t: impl AsRef<str>) -> JValue {
+    JValue::Str(t.as_ref().into())
+}
+
+/// A request, taken apart.
+pub struct Req {
+    pub method: Method,
+    /// Path segments, percent-decoded.
+    pub path: Vec<String>,
+    pub query: Vec<(String, String)>,
+    pub headers: HeaderMap,
+    pub body: axum::body::Bytes,
+}
+
+impl Req {
+    /// The last value of a query parameter.
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// A boolean query parameter (`true`/`false`).
+    pub fn flag(&self, name: &str) -> Result<Option<bool>, ApiError> {
+        match self.param(name) {
+            None => Ok(None),
+            Some("true") => Ok(Some(true)),
+            Some("false") => Ok(Some(false)),
+            Some(v) => Err(ApiError::bad_request(format!(
+                "Invalid boolean parameter: \"{name}\"=\"{v}\""
+            ))),
+        }
+    }
+
+    pub fn flag_or(&self, name: &str, default: bool) -> Result<bool, ApiError> {
+        Ok(self.flag(name)?.unwrap_or(default))
+    }
+
+    /// A non-negative integer query parameter.
+    pub fn uint(&self, name: &str) -> Result<Option<u64>, ApiError> {
+        match self.param(name) {
+            None => Ok(None),
+            Some(v) => v
+                .parse()
+                .map(Some)
+                .map_err(|_| ApiError::bad_request(format!("Invalid value for unsigned integer: \"{v}\""))),
+        }
+    }
+
+    /// A JSON-valued query parameter (`startkey`, `keys`, ...).
+    pub fn json_param(&self, name: &str) -> Result<Option<JValue>, ApiError> {
+        match self.param(name) {
+            None => Ok(None),
+            Some(v) => serde_json::from_str::<serde_json::Value>(v)
+                .map(|j| Some(j.into()))
+                .map_err(|_| ApiError::bad_request(format!("Invalid JSON for parameter {name}"))),
+        }
+    }
+
+    /// The body as JSON; `bad_request` when it is not.
+    pub fn json_body(&self) -> Result<JValue, ApiError> {
+        if self.body.is_empty() {
+            return Err(ApiError::bad_request("Request body must be a JSON object"));
+        }
+        serde_json::from_slice::<serde_json::Value>(&self.body)
+            .map(JValue::from)
+            .map_err(|_| ApiError::bad_request("invalid UTF-8 JSON"))
+    }
+
+    /// The body as a JSON object.
+    pub fn json_object(&self) -> Result<Object, ApiError> {
+        match self.json_body()? {
+            JValue::Object(o) => Ok(o),
+            _ => Err(ApiError::bad_request("Request body must be a JSON object")),
+        }
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+}
+
+/// Splits a raw path into percent-decoded segments (an empty path gives none).
+pub fn split_path(raw: &str) -> Vec<String> {
+    raw.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned())
+        .collect()
+}
+
+/// Adds an ETag header (a quoted revision).
+pub fn with_etag(mut r: Response, rev: &str) -> Response {
+    if let Ok(v) = HeaderValue::from_str(&format!("\"{rev}\"")) {
+        r.headers_mut().insert(header::ETAG, v);
+    }
+    r
+}

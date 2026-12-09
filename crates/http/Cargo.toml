@@ -7,6 +7,22 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+lounge-jvalue.workspace = true
+lounge-db.workspace = true
+lounge-revtree.workspace = true
+lounge-changes.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+form_urlencoded = "1"
+percent-encoding = "2"
+base64 = "0.22"
+md-5 = "0.10"
+futures-util = "0.3"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
 
 [lints]
 workspace = true

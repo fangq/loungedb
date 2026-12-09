@@ -1,0 +1,324 @@
+//! The HTTP API, called in-process. Flows follow CouchDB's test/elixir suites (basics_test,
+//! bulk_docs_test, all_docs_test, local_docs_test, security_validation_test).
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use lounge_http::{router, Couch};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+struct T {
+    app: axum::Router,
+}
+
+impl T {
+    fn new() -> T {
+        T {
+            app: router(Couch::in_memory()),
+        }
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (u16, Value, axum::http::HeaderMap) {
+        let mut b = Request::builder().method(method).uri(path);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let req = b
+            .body(body.map_or(Body::empty(), |v| Body::from(v.to_string())))
+            .unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, v, headers)
+    }
+
+    async fn get(&self, path: &str) -> (u16, Value) {
+        let (s, v, _) = self.call("GET", path, None, &[]).await;
+        (s, v)
+    }
+    async fn put(&self, path: &str, body: Value) -> (u16, Value) {
+        let (s, v, _) = self.call("PUT", path, Some(body), &[]).await;
+        (s, v)
+    }
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let (s, v, _) = self.call("POST", path, Some(body), &[]).await;
+        (s, v)
+    }
+    async fn delete(&self, path: &str) -> (u16, Value) {
+        let (s, v, _) = self.call("DELETE", path, None, &[]).await;
+        (s, v)
+    }
+}
+
+#[tokio::test]
+async fn server_endpoints() {
+    let t = T::new();
+    let (s, v) = t.get("/").await;
+    assert_eq!((s, v["couchdb"].as_str()), (200, Some("Welcome")));
+    assert_eq!(v["uuid"].as_str().unwrap().len(), 32);
+    assert_eq!(t.get("/_up").await, (200, json!({"status":"ok"})));
+    let (_, u) = t.get("/_uuids?count=3").await;
+    let list = u["uuids"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_ne!(list[0], list[1]);
+    assert_eq!(t.get("/_all_dbs").await, (200, json!([])));
+    let (_, _, h) = t.call("POST", "/", None, &[]).await;
+    assert!(h.get("content-type").is_some());
+}
+
+#[tokio::test]
+async fn databases() {
+    let t = T::new();
+    assert_eq!(t.put("/db", json!(null)).await.0, 201);
+    let (s, v) = t.put("/db", json!(null)).await;
+    assert_eq!((s, v["error"].as_str()), (412, Some("file_exists")));
+    let (s, v) = t.put("/Bad", json!(null)).await;
+    assert_eq!((s, v["error"].as_str()), (400, Some("illegal_database_name")));
+    assert_eq!(t.put("/_users", json!(null)).await.0, 201);
+    assert_eq!(t.get("/_all_dbs").await.1, json!(["_users", "db"]));
+    let (s, v) = t.get("/db").await;
+    assert_eq!(s, 200);
+    assert_eq!(v["db_name"], "db");
+    assert_eq!(v["doc_count"], 0);
+    assert!(v["update_seq"].as_str().unwrap().starts_with("0-"));
+    let (s, _, _) = t.call("HEAD", "/db", None, &[]).await;
+    assert_eq!(s, 200);
+    let (s, v) = t.get("/nope").await;
+    assert_eq!(
+        (s, v["error"].as_str(), v["reason"].as_str()),
+        (404, Some("not_found"), Some("Database does not exist."))
+    );
+    assert_eq!(t.delete("/db").await.0, 200);
+    assert_eq!(t.get("/db").await.0, 404);
+    assert_eq!(t.delete("/db").await.0, 404);
+}
+
+#[tokio::test]
+async fn documents() {
+    let t = T::new();
+    t.put("/db", json!(null)).await;
+    // basics_test: create, read, update, conflict, delete
+    let (s, v, h) = t.call("PUT", "/db/0", Some(json!({"a":1,"b":1})), &[]).await;
+    assert_eq!(s, 201);
+    let rev1 = v["rev"].as_str().unwrap().to_string();
+    assert_eq!(v, json!({"ok":true,"id":"0","rev":rev1}));
+    assert_eq!(h.get("etag").unwrap(), &format!("\"{rev1}\""));
+    let (s, d) = t.get("/db/0").await;
+    assert_eq!((s, d), (200, json!({"_id":"0","_rev":rev1,"a":1,"b":1})));
+    let (s, v) = t.put("/db/0", json!({"a":2})).await;
+    assert_eq!((s, v["error"].as_str()), (409, Some("conflict")));
+    assert_eq!(v["reason"], "Document update conflict.");
+    let (s, v) = t.put(&format!("/db/0?rev={rev1}"), json!({"a":2})).await;
+    assert_eq!(s, 201);
+    let rev2 = v["rev"].as_str().unwrap().to_string();
+    assert!(rev2.starts_with("2-"));
+    // the old revision, and revs/revs_info
+    assert_eq!(t.get(&format!("/db/0?rev={rev1}")).await.1["a"], 1);
+    let (_, d) = t.get("/db/0?revs=true&revs_info=true").await;
+    assert_eq!(d["_revisions"]["start"], 2);
+    assert_eq!(d["_revs_info"][1]["status"], "available");
+    // If-Match works like ?rev=
+    let (s, _, _) = t
+        .call(
+            "PUT",
+            "/db/0",
+            Some(json!({"a":3})),
+            &[("if-match", &format!("\"{rev2}\""))],
+        )
+        .await;
+    assert_eq!(s, 201);
+    // POST /db assigns an id
+    let (s, v) = t.post("/db", json!({"x":1})).await;
+    assert_eq!(s, 201);
+    assert_eq!(v["id"].as_str().unwrap().len(), 32);
+    // DELETE needs a rev
+    let (_, d) = t.get("/db/0").await;
+    let rev3 = d["_rev"].as_str().unwrap();
+    assert_eq!(t.delete("/db/0").await.0, 409);
+    let (s, v) = t.delete(&format!("/db/0?rev={rev3}")).await;
+    assert_eq!((s, v["ok"].as_bool()), (200, Some(true)));
+    let (s, v) = t.get("/db/0").await;
+    assert_eq!((s, v), (404, json!({"error":"not_found","reason":"deleted"})));
+    assert_eq!(t.get("/db/never").await.1["reason"], "missing");
+    // bad input
+    assert_eq!(t.put("/db/x", json!([1])).await.1["error"], "bad_request");
+    assert_eq!(t.put("/db/x", json!({"_foo":1})).await.1["error"], "doc_validation");
+    assert_eq!(t.put("/db/_bad", json!({})).await.0, 404, "unknown _ endpoints");
+    assert_eq!(t.get("/db/x?rev=junk").await.0, 400);
+    // design documents
+    let (s, v) = t.put("/db/_design/foo", json!({"views":{}})).await;
+    assert_eq!((s, v["id"].as_str()), (201, Some("_design/foo")));
+    assert_eq!(t.get("/db/_design/foo").await.1["_id"], "_design/foo");
+    let (_, info) = t.get("/db").await;
+    assert_eq!(
+        (info["doc_count"].as_i64(), info["doc_del_count"].as_i64()),
+        (Some(2), Some(1))
+    );
+}
+
+#[tokio::test]
+async fn bulk_docs_and_all_docs() {
+    let t = T::new();
+    t.put("/db", json!(null)).await;
+    let docs: Vec<Value> = (0..5).map(|i| json!({"_id": i.to_string(), "n": i})).collect();
+    let (s, v) = t.post("/db/_bulk_docs", json!({"docs": docs})).await;
+    assert_eq!(s, 201);
+    assert_eq!(v.as_array().unwrap().len(), 5);
+    assert!(v.as_array().unwrap().iter().all(|r| r["ok"] == true));
+    // a conflict in the batch
+    let (_, v) = t
+        .post("/db/_bulk_docs", json!({"docs": [{"_id":"0"}, {"_id":"new"}]}))
+        .await;
+    assert_eq!(
+        v[0],
+        json!({"id":"0","error":"conflict","reason":"Document update conflict."})
+    );
+    assert_eq!(v[1]["ok"], true);
+    // new_edits=false: only errors are listed
+    let (s, v) = t
+        .post(
+            "/db/_bulk_docs",
+            json!({"new_edits": false, "docs": [{"_id":"r","_rev":"1-abc","x":1}]}),
+        )
+        .await;
+    assert_eq!((s, v), (201, json!([])));
+    assert_eq!(t.get("/db/r").await.1["_rev"], "1-abc");
+    assert_eq!(t.post("/db/_bulk_docs", json!({"doc": []})).await.0, 400);
+
+    let (_, v) = t.get("/db/_all_docs").await;
+    assert_eq!(v["total_rows"], 7);
+    assert_eq!(v["rows"][0]["id"], "0");
+    assert_eq!(v["rows"][0]["key"], "0");
+    assert!(v["rows"][0]["value"]["rev"].as_str().unwrap().starts_with("1-"));
+    let (_, v) = t.get("/db/_all_docs?startkey=%222%22").await;
+    assert_eq!(v["offset"], 2);
+    let (_, v) = t
+        .get("/db/_all_docs?startkey=%223%22&endkey=%221%22&descending=true")
+        .await;
+    assert_eq!(
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].clone())
+            .collect::<Vec<_>>(),
+        [json!("3"), json!("2"), json!("1")]
+    );
+    let (_, v) = t.get("/db/_all_docs?limit=2&skip=1&include_docs=true").await;
+    assert_eq!(v["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(v["rows"][0]["doc"]["n"], 1);
+    let (_, v) = t.post("/db/_all_docs", json!({"keys": ["4", "nope"]})).await;
+    assert_eq!(v["rows"][1], json!({"key":"nope","error":"not_found"}));
+    assert_eq!(v["rows"][0]["id"], "4");
+    let (_, v) = t.get("/db/_all_docs?keys=%5B%223%22%5D").await;
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+    // all_docs_test: raw collation, so this range is empty
+    let (_, v) = t
+        .get("/db/_all_docs?startkey=%22org.couchdb.user:%22&endkey=%22org.couchdb.user;%22")
+        .await;
+    assert!(v["rows"].as_array().unwrap().is_empty());
+    assert_eq!(t.get("/db/_all_docs?limit=x").await.0, 400);
+    assert_eq!(t.get("/db/_all_docs?descending=maybe").await.0, 400);
+    // _design_docs
+    t.put("/db/_design/a", json!({})).await;
+    let (_, v) = t.get("/db/_design_docs").await;
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(v["rows"][0]["id"], "_design/a");
+}
+
+#[tokio::test]
+async fn local_docs_and_settings() {
+    let t = T::new();
+    t.put("/db", json!(null)).await;
+    // local_docs_test: the URL id wins over the body's
+    assert_eq!(t.put("/db/_local/foo", json!({"_id":"foo","bar":"baz"})).await.0, 201);
+    assert_eq!(t.put("/db/_local/foo2", json!({"_id":"foo","bar":"baz2"})).await.0, 201);
+    let (_, v) = t.get("/db/_local/foo2").await;
+    assert_eq!(v, json!({"_id":"_local/foo2","_rev":"0-1","bar":"baz2"}));
+    assert_eq!(t.get("/db/_local_docs").await.1["rows"].as_array().unwrap().len(), 2);
+    let (_, v) = t
+        .post(
+            "/db/_local_docs",
+            json!({"keys":["_local/foo","_local/foo2"],"limit":1}),
+        )
+        .await;
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+    let (_, v) = t
+        .post(
+            "/db/_local_docs?limit=0",
+            json!({"keys":["_local/foo","_local/foo2"],"limit":2}),
+        )
+        .await;
+    assert!(v["rows"].as_array().unwrap().is_empty(), "the query string wins");
+    assert_eq!(t.get("/db/_all_docs").await.1["total_rows"], 0);
+    let (s, v) = t.delete("/db/_local/foo?rev=0-1").await;
+    assert_eq!((s, v["rev"].as_str()), (200, Some("0-0")));
+    assert_eq!(t.get("/db/_local/foo").await.0, 404);
+    // _security: admin_only by default
+    assert_eq!(
+        t.get("/db/_security").await.1,
+        json!({"members":{"roles":["_admin"]},"admins":{"roles":["_admin"]}})
+    );
+    assert_eq!(t.put("/db/_security", json!({"members":{"names":["u"]}})).await.0, 200);
+    assert_eq!(t.get("/db/_security").await.1, json!({"members":{"names":["u"]}}));
+    assert_eq!(t.put("/db/_security", json!({"members":[]})).await.0, 400);
+    // _revs_limit
+    assert_eq!(t.get("/db/_revs_limit").await.1, json!(1000));
+    assert_eq!(t.put("/db/_revs_limit", json!(5)).await.0, 200);
+    assert_eq!(t.get("/db/_revs_limit").await.1, json!(5));
+    assert_eq!(t.put("/db/_revs_limit", json!("x")).await.0, 400);
+    // _ensure_full_commit, _compact
+    assert_eq!(t.post("/db/_ensure_full_commit", json!({})).await.0, 201);
+    assert_eq!(t.post("/db/_compact", json!({})).await.0, 202);
+    assert_eq!(t.get("/db/_compact").await.0, 405);
+}
+
+#[tokio::test]
+async fn purge() {
+    let t = T::new();
+    t.put("/db", json!(null)).await;
+    let (_, v) = t.put("/db/a", json!({})).await;
+    let rev = v["rev"].as_str().unwrap().to_string();
+    let (s, v) = t.post("/db/_purge", json!({"a": [rev.clone()], "b": ["1-x"]})).await;
+    assert_eq!(s, 201);
+    assert_eq!(v["purged"], json!({"a":[rev], "b":[]}));
+    assert_eq!(t.get("/db/a").await.0, 404);
+    let (_, v) = t.get("/db/_purged_infos").await;
+    assert_eq!(v["purged_infos"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn open_revs_json() {
+    let t = T::new();
+    t.put("/db", json!(null)).await;
+    t.post(
+        "/db/_bulk_docs",
+        json!({"new_edits":false,"docs":[
+        {"_id":"d","_revisions":{"start":2,"ids":["b","a"]},"v":"b"},
+        {"_id":"d","_revisions":{"start":2,"ids":["c","a"]},"v":"c"}]}),
+    )
+    .await;
+    let (s, v) = t.get("/db/d?open_revs=all&revs=true").await;
+    assert_eq!(s, 200);
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert!(v[0]["ok"]["_revisions"].is_object());
+    let (_, v) = t.get("/db/d?open_revs=%5B%222-b%22,%229-x%22%5D").await;
+    assert_eq!(v[0]["ok"]["v"], "b");
+    assert_eq!(v[1], json!({"missing":"9-x"}));
+    let (_, v) = t.get("/db/d?conflicts=true").await;
+    assert_eq!(v["_conflicts"], json!(["2-b"]));
+    assert_eq!(StatusCode::OK, 200);
+}

@@ -1,0 +1,252 @@
+//! The server state: configuration, the open databases, and database names and files.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lounge_changes::Notifier;
+use lounge_db::Database;
+use md5::{Digest, Md5};
+
+use crate::ApiError;
+
+/// Server settings (CouchDB's ini sections, the parts used so far).
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Where database files live; `None` keeps everything in memory (tests).
+    pub data_dir: Option<PathBuf>,
+    /// Server admins (`[admins]`). Empty: no authentication ("admin party").
+    pub admins: Vec<(String, String)>,
+    /// `[couchdb] max_document_size`, bytes of JSON.
+    pub max_document_size: usize,
+    /// `[chttpd] max_http_request_size`.
+    pub max_http_request_size: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            data_dir: None,
+            admins: Vec::new(),
+            max_document_size: 8_000_000,
+            max_http_request_size: 256 << 20,
+        }
+    }
+}
+
+/// An open database and its change notifier.
+pub struct DbHandle {
+    pub db: Database,
+    pub notifier: Notifier,
+}
+
+/// The server.
+pub struct Couch {
+    pub config: Config,
+    pub uuid: String,
+    dbs: Mutex<HashMap<String, Arc<DbHandle>>>,
+    counter: AtomicU64,
+}
+
+/// `couch_db:validate_dbname/1`: a letter first, then a-z 0-9 _ $ ( ) + - /; or one of the
+/// system databases.
+pub fn validate_db_name(name: &str) -> Result<(), ApiError> {
+    const SYSTEM: [&str; 3] = ["_users", "_replicator", "_global_changes"];
+    let ok = SYSTEM.contains(&name)
+        || (name.as_bytes().first().is_some_and(|c| c.is_ascii_lowercase())
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_$()+-/".contains(&c)));
+    if ok && name.len() <= 238 {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            400,
+            "illegal_database_name",
+            format!(
+                "Name: '{name}'. Only lowercase characters (a-z), digits (0-9), and any of the characters _, $, (, ), +, -, and / are allowed. Must begin with a letter."
+            ),
+        ))
+    }
+}
+
+/// A database name as a file name: characters other than a-z 0-9 _ - as %XX.
+fn file_name(db: &str) -> String {
+    let mut out = String::with_capacity(db.len() + 5);
+    for c in db.bytes() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-' {
+            out.push(c as char);
+        } else {
+            out.push_str(&format!("%{c:02X}"));
+        }
+    }
+    out.push_str(".redb");
+    out
+}
+
+fn db_name_of(file: &str) -> Option<String> {
+    let stem = file.strip_suffix(".redb")?;
+    let bytes = percent_encoding::percent_decode_str(stem).collect::<Vec<u8>>();
+    String::from_utf8(bytes).ok()
+}
+
+impl Couch {
+    pub fn new(config: Config) -> std::io::Result<Arc<Couch>> {
+        if let Some(dir) = &config.data_dir {
+            std::fs::create_dir_all(dir)?;
+        }
+        let couch = Couch {
+            config,
+            uuid: String::new(),
+            dbs: Mutex::new(HashMap::new()),
+            counter: AtomicU64::new(0),
+        };
+        let uuid = match &couch.config.data_dir {
+            Some(dir) => {
+                let p = dir.join(".server_uuid");
+                match std::fs::read_to_string(&p) {
+                    Ok(u) if u.trim().len() == 32 => u.trim().to_string(),
+                    _ => {
+                        let u = couch.new_uuid();
+                        std::fs::write(&p, &u)?;
+                        u
+                    }
+                }
+            }
+            None => couch.new_uuid(),
+        };
+        Ok(Arc::new(Couch { uuid, ..couch }))
+    }
+
+    /// A server with everything in memory, for tests.
+    pub fn in_memory() -> Arc<Couch> {
+        Couch::new(Config::default()).expect("no files involved")
+    }
+
+    /// A random-looking 32-hex-digit id.
+    pub fn new_uuid(&self) -> String {
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        let seed = {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(n);
+            h.finish()
+        };
+        let mut h = Md5::new();
+        h.update(t.to_le_bytes());
+        h.update(n.to_le_bytes());
+        h.update(seed.to_le_bytes());
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn path_of(&self, name: &str) -> Option<PathBuf> {
+        self.config.data_dir.as_ref().map(|d| d.join(file_name(name)))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<DbHandle>>> {
+        self.dbs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn handle(db: Database) -> Result<Arc<DbHandle>, ApiError> {
+        let seq = db.info()?.update_seq;
+        Ok(Arc::new(DbHandle {
+            db,
+            notifier: Notifier::new(seq),
+        }))
+    }
+
+    /// An existing database (opened on first use), or `not_found`.
+    pub fn get_db(&self, name: &str) -> Result<Arc<DbHandle>, ApiError> {
+        let mut dbs = self.lock();
+        if let Some(h) = dbs.get(name) {
+            return Ok(h.clone());
+        }
+        match self.path_of(name) {
+            Some(p) if p.is_file() => {
+                let h = Couch::handle(Database::open(name, &p)?)?;
+                dbs.insert(name.into(), h.clone());
+                Ok(h)
+            }
+            _ => Err(ApiError::new(404, "not_found", "Database does not exist.")),
+        }
+    }
+
+    /// Creates a database; `file_exists` when it already does.
+    pub fn create_db(&self, name: &str) -> Result<Arc<DbHandle>, ApiError> {
+        validate_db_name(name)?;
+        let mut dbs = self.lock();
+        let exists = dbs.contains_key(name) || self.path_of(name).is_some_and(|p| p.exists());
+        if exists {
+            return Err(ApiError::new(
+                412,
+                "file_exists",
+                "The database could not be created, the file already exists.",
+            ));
+        }
+        let db = match self.path_of(name) {
+            Some(p) => Database::open(name, &p)?,
+            None => Database::in_memory(name)?,
+        };
+        let h = Couch::handle(db)?;
+        dbs.insert(name.into(), h.clone());
+        Ok(h)
+    }
+
+    pub fn delete_db(&self, name: &str) -> Result<(), ApiError> {
+        let mut dbs = self.lock();
+        let was_open = dbs.remove(name).is_some();
+        match self.path_of(name) {
+            Some(p) if p.exists() => {
+                std::fs::remove_file(&p).map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?;
+                Ok(())
+            }
+            _ if was_open && self.config.data_dir.is_none() => Ok(()),
+            _ => Err(ApiError::new(404, "not_found", "Database does not exist.")),
+        }
+    }
+
+    /// Every database name, sorted.
+    pub fn all_dbs(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.lock().keys().cloned().collect();
+        if let Some(dir) = &self.config.data_dir {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                names.extend(
+                    rd.flatten()
+                        .filter_map(|e| db_name_of(&e.file_name().to_string_lossy())),
+                );
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// The size of a database's file (0 in memory).
+    pub fn file_size(&self, name: &str) -> u64 {
+        self.path_of(name)
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_files() {
+        for ok in ["a", "abc", "a1_$()+-/x", "_users", "_replicator"] {
+            assert!(validate_db_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "A", "1a", "_foo", "a b", "a.b", "aé"] {
+            assert!(validate_db_name(bad).is_err(), "{bad}");
+        }
+        for n in ["a", "a/b", "x$(y)+z-_", "_users"] {
+            assert_eq!(db_name_of(&file_name(n)).as_deref(), Some(n));
+        }
+        assert_eq!(file_name("a/b"), "a%2Fb.redb");
+    }
+}

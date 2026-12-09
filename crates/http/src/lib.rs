@@ -1,1 +1,59 @@
-//! lounge-http: see docs/plan.md. (stub)
+//! lounge-http: CouchDB's HTTP API (chttpd) over lounge-db, with axum.
+//!
+//! [`router`] gives the axum `Router` for a [`Couch`] server. Requests are taken apart by
+//! path segment as chttpd does and answered on tokio's blocking pool (the storage is
+//! synchronous).
+
+mod api;
+pub mod couch;
+mod util;
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+
+pub use couch::{Config, Couch, DbHandle};
+pub use util::ApiError;
+use util::{split_path, Req};
+
+/// The axum router of a server.
+pub fn router(couch: Arc<Couch>) -> Router {
+    Router::new().fallback(handle).with_state(couch)
+}
+
+async fn handle(State(couch): State<Arc<Couch>>, request: Request) -> Response {
+    match handle_inner(couch, request).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn handle_inner(couch: Arc<Couch>, request: Request) -> Result<Response, ApiError> {
+    let (parts, body) = request.into_parts();
+    let limit = couch.config.max_http_request_size;
+    let body = axum::body::to_bytes(Body::new(body), limit)
+        .await
+        .map_err(|_| ApiError::new(413, "too_large", "the request entity is too large"))?;
+    let query = parts
+        .uri
+        .query()
+        .map(|q| {
+            form_urlencoded::parse(q.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let req = Req {
+        method: parts.method,
+        path: split_path(parts.uri.path()),
+        query,
+        headers: parts.headers,
+        body,
+    };
+    tokio::task::spawn_blocking(move || api::dispatch(&couch, req))
+        .await
+        .map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?
+}
