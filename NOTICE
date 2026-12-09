@@ -11,3 +11,7 @@ couch_key_tree_tests.erl and couch_key_tree_prop_tests.erl.
 
 crates/bjdata is a port of the BJData reader and writer of jdai
 (https://github.com/NeuroJSON/jdai), by the same author.
+
+crates/collate uses ICU4X (https://github.com/unicode-org/icu4x) and its CLDR collation data,
+Copyright © 2020-2024 Unicode, Inc., under the Unicode License v3
+(https://www.unicode.org/license.txt).

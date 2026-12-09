@@ -7,6 +7,13 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+lounge-jvalue.workspace = true
+# pinned: stored sort keys are only valid for one collator version (see COLLATOR_VERSION)
+icu_collator = "~2.4"
+
+[dev-dependencies]
+serde_json.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

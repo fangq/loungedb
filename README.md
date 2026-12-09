@@ -14,7 +14,8 @@ Status: early. See [docs/plan.md](docs/plan.md) for the phased plan and
 | `lounge-jvalue` | document model (JSON + typed N-D arrays) | usable |
 | `lounge-bjdata` | BJData Draft 4 reader/writer (port of jdai) | usable; no SoA yet |
 | `lounge-revtree` | revision trees (port of `couch_key_tree`), revs, winner | complete |
-| `lounge-collate` and the rest | | stubs |
+| `lounge-collate` | CouchDB collation (ICU/UCA and raw), byte-sortable keys | complete |
+| the rest | | stubs |
 
 ```sh
 make hooks                        # once: check formatting before each commit
