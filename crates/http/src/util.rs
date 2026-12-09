@@ -52,7 +52,8 @@ pub type ApiResult = Result<Response, ApiError>;
 
 /// A JSON response (compact, newline-terminated, as CouchDB writes them).
 pub fn json(status: u16, v: &JValue) -> Response {
-    let mut body = serde_json::to_vec(&serde_json::Value::from(v)).expect("JSON values serialize");
+    let mut body = Vec::with_capacity(256);
+    v.write_json(&mut body);
     body.push(b'\n');
     let mut r = Response::new(Body::from(body));
     *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

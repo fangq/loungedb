@@ -25,6 +25,15 @@ use crate::Error;
 pub const ROWS: Table = Table("view_rows");
 pub const IDS: Table = Table("view_ids");
 pub const META: Table = Table("view_meta");
+/// Row counts by block of keys, for offsets: key = the first row key a block covers (the
+/// first block of a view starts at the view's prefix), value = its rows (u64 BE).
+pub const BLOCKS: Table = Table("view_blocks");
+
+/// A block splits in two above this many rows.
+const BLOCK_MAX: u64 = 512;
+
+/// Stored with the collator version: indexes made before count blocks are rebuilt.
+const LAYOUT: &str = "+blocks1";
 
 /// Documents mapped per write transaction while indexing.
 const BATCH: usize = 500;
@@ -341,6 +350,7 @@ impl ViewIndex {
         let mut w = db.write_txn()?;
         Self::delete_prefix(&mut w, ROWS, &self.sig)?;
         Self::delete_prefix(&mut w, IDS, &self.sig)?;
+        Self::delete_prefix(&mut w, BLOCKS, &self.sig)?;
         w.delete(META, &self.sig)?;
         w.commit()?;
         Ok(())
@@ -353,6 +363,7 @@ impl ViewIndex {
         if let Some(b) = w.get(IDS, &ik)? {
             for k in decode_keys(&b) {
                 if w.delete(ROWS, &k)? {
+                    block_remove(w, &k)?;
                     let v = u16::from_be_bytes([k[16], k[17]]) as usize;
                     if let Some(c) = counts.get_mut(v) {
                         *c = c.saturating_sub(1);
@@ -378,6 +389,7 @@ impl ViewIndex {
                 let bytes = lounge_bjdata::encode(&row, &lounge_bjdata::WriteOptions::storage())
                     .map_err(|e| Error::BadRequest(e.to_string()))?;
                 w.put(ROWS, &key, &bytes)?;
+                block_add(w, &key)?;
                 counts[vi] += 1;
                 all.push(key);
             }
@@ -391,14 +403,17 @@ impl ViewIndex {
     }
 
     /// What a document emits in each view.
-    fn emit(&self, js: Option<&(Js, Vec<Option<lounge_js::FnId>>)>, doc: &Object) -> Result<Emitted, Error> {
+    fn emit(&self, js: Option<&(Js, Vec<Option<lounge_js::FnId>>)>, doc_v: &JValue) -> Result<Emitted, Error> {
+        let JValue::Object(doc) = doc_v else {
+            return Ok(vec![Vec::new(); self.views.len()]);
+        };
         let mut out = vec![Vec::new(); self.views.len()];
         let mut js_views = Vec::new();
         for (i, v) in self.views.iter().enumerate() {
             match &v.map {
                 Map::Fields(fields, partial) => {
                     let vals: Option<Vec<JValue>> = fields.iter().map(|p| field_value(doc, p).cloned()).collect();
-                    let admitted = partial.as_ref().is_none_or(|s| s.matches(&JValue::Object(doc.clone())));
+                    let admitted = partial.as_ref().is_none_or(|s| s.matches(doc_v));
                     if let (Some(vals), true) = (vals, admitted) {
                         out[i].push((JValue::Array(vals), JValue::Null));
                     }
@@ -407,7 +422,7 @@ impl ViewIndex {
             }
         }
         if let (Some((js, ids)), false) = (js, js_views.is_empty()) {
-            let text = serde_json::Value::from(&JValue::Object(doc.clone())).to_string();
+            let text = doc_v.to_json_string();
             let fns: Vec<lounge_js::FnId> = js_views.iter().map(|&i| ids[i].expect("compiled")).collect();
             for (i, r) in js_views.iter().zip(js.map(&fns, &text)?) {
                 // a function that throws leaves the document out of its view
@@ -425,9 +440,9 @@ impl ViewIndex {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut meta = self.meta(db)?;
         let collator = if self.collation == Collation::Raw {
-            "raw".to_string()
+            format!("raw{LAYOUT}")
         } else {
-            COLLATOR_VERSION.to_string()
+            format!("{COLLATOR_VERSION}{LAYOUT}")
         };
         if meta.collator != collator || meta.counts.len() != self.views.len() {
             if meta.collator != collator && !meta.collator.is_empty() {
@@ -479,7 +494,7 @@ impl ViewIndex {
                     None
                 } else {
                     match db.open_doc(&id, &OpenOptions::default()) {
-                        Ok(doc) => Some(self.emit(js.as_ref(), &doc)?),
+                        Ok(doc) => Some(self.emit(js.as_ref(), &JValue::Object(doc))?),
                         Err(lounge_db::Error::NotFound(_)) => None,
                         Err(e) => return Err(e.into()),
                     }
@@ -499,6 +514,112 @@ impl ViewIndex {
         }
         Ok(meta.seq)
     }
+}
+
+/// The view prefix (signature and view number) of a row key.
+const PREFIX_LEN: usize = 18;
+
+/// The block a row key falls in: its start and row count.
+fn block_of(r: &impl Reader, key: &[u8]) -> Result<Option<(Vec<u8>, u64)>, Error> {
+    let prefix = &key[..PREFIX_LEN];
+    let mut found = None;
+    r.scan(
+        BLOCKS,
+        Bound::Included(prefix),
+        Bound::Included(key),
+        true,
+        &mut |k, v| {
+            found = Some((k.to_vec(), u64_of(v)));
+            false
+        },
+    )?;
+    Ok(found)
+}
+
+fn u64_of(v: &[u8]) -> u64 {
+    v.try_into().map_or(0, u64::from_be_bytes)
+}
+
+/// Counts a new row in its block, splitting the block when it grows too big.
+fn block_add(w: &mut WriteTxn, key: &[u8]) -> Result<(), Error> {
+    let (start, n) = block_of(w, key)?.unwrap_or_else(|| (key[..PREFIX_LEN].to_vec(), 0));
+    let n = n + 1;
+    if n <= BLOCK_MAX {
+        w.put(BLOCKS, &start, &n.to_be_bytes())?;
+        return Ok(());
+    }
+    // the second half starts at the row after the first half
+    let half = n / 2;
+    let mut end = key[..PREFIX_LEN].to_vec();
+    end.push(0xFF);
+    let (mut seen, mut mid) = (0u64, None);
+    w.scan(
+        ROWS,
+        Bound::Included(&start),
+        Bound::Excluded(&end),
+        false,
+        &mut |k, _| {
+            if seen == half {
+                mid = Some(k.to_vec());
+                return false;
+            }
+            seen += 1;
+            true
+        },
+    )?;
+    match mid {
+        Some(m) => {
+            w.put(BLOCKS, &start, &half.to_be_bytes())?;
+            w.put(BLOCKS, &m, &(n - half).to_be_bytes())?;
+        }
+        None => w.put(BLOCKS, &start, &n.to_be_bytes())?,
+    }
+    Ok(())
+}
+
+/// Uncounts a removed row; an emptied block goes (but a view's first).
+fn block_remove(w: &mut WriteTxn, key: &[u8]) -> Result<(), Error> {
+    let Some((start, n)) = block_of(w, key)? else {
+        return Ok(());
+    };
+    let n = n.saturating_sub(1);
+    if n == 0 && start.len() > PREFIX_LEN {
+        w.delete(BLOCKS, &start)?;
+    } else {
+        w.put(BLOCKS, &start, &n.to_be_bytes())?;
+    }
+    Ok(())
+}
+
+/// How many rows of a view sort before `key` (or up to it, when `inclusive`), using the
+/// count blocks: the blocks before its block, then the rows of its block. `None` when the
+/// view has no blocks (an empty view).
+pub(crate) fn rank(r: &impl Reader, key: &[u8], inclusive: bool) -> Result<Option<u64>, Error> {
+    let prefix = &key[..PREFIX_LEN];
+    let Some((start, _)) = block_of(r, key)? else {
+        return Ok(None);
+    };
+    let mut n = 0u64;
+    r.scan(
+        BLOCKS,
+        Bound::Included(prefix),
+        Bound::Excluded(&start),
+        false,
+        &mut |_, v| {
+            n += u64_of(v);
+            true
+        },
+    )?;
+    let hi = if inclusive {
+        Bound::Included(key)
+    } else {
+        Bound::Excluded(key)
+    };
+    r.scan(ROWS, Bound::Included(&start), hi, false, &mut |_, _| {
+        n += 1;
+        true
+    })?;
+    Ok(Some(n))
 }
 
 /// Which index signatures a database's design documents use (for `_view_cleanup`).
@@ -538,6 +659,7 @@ pub fn cleanup(db: &Database) -> Result<usize, Error> {
     for sig in &dead {
         ViewIndex::delete_prefix(&mut w, ROWS, sig)?;
         ViewIndex::delete_prefix(&mut w, IDS, sig)?;
+        ViewIndex::delete_prefix(&mut w, BLOCKS, sig)?;
         w.delete(META, sig)?;
     }
     w.commit()?;

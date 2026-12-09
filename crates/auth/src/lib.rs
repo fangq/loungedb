@@ -196,7 +196,7 @@ pub fn doc_json(doc: &Doc) -> JValue {
 }
 
 fn text(v: &JValue) -> String {
-    serde_json::Value::from(v).to_string()
+    v.to_json_string()
 }
 
 /// The design documents' validation functions, for one request: CouchDB's

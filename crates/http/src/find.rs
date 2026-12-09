@@ -722,57 +722,53 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
             }
         }
         Plan::AllDocs { start, end, descending } => {
-            let mut q = AllDocsQuery {
-                include_docs: true,
-                conflicts: f.conflicts,
-                descending: *descending,
-                limit: Some(PAGE),
-                ..Default::default()
-            };
-            // ascending: start is the low end; descending: the high end
-            if *descending {
-                q.start = end.as_ref().map(|(e, _)| e.clone());
-                q.end = start.clone();
+            // in listing order: descending lists from the high end
+            let (mut first, last) = if *descending {
+                (end.as_ref().map(|(e, _)| e.clone()), start.clone().map(|s| (s, true)))
             } else {
-                q.start = start.clone();
-                q.end = end.as_ref().map(|(e, _)| e.clone());
-                q.inclusive_end = end.as_ref().is_none_or(|(_, inc)| *inc);
-            }
+                (start.clone(), end.clone())
+            };
             let mut skip_first = None;
             if let Some(JValue::Array(b)) = &f.bookmark {
                 if let [JValue::Str(id)] = b.as_slice() {
-                    q.start = Some(id.to_string());
+                    first = Some(id.to_string());
                     skip_first = Some(id.to_string());
                 }
             }
-            'scan: loop {
-                let res = h.db.all_docs(&q)?;
-                let n = res.rows.len() as u64;
-                for row in &res.rows {
-                    if skip_first.take().is_some_and(|id| id == row.id) {
-                        continue;
+            // the stored fields are matched as they are; only matches are rendered
+            let mut failed = None;
+            h.db.scan_docs(
+                first.as_deref(),
+                last.as_ref().map(|(e, inc)| (e.as_str(), *inc)),
+                *descending,
+                &mut |id, rev, mut fields| {
+                    if skip_first.take().is_some_and(|x| x == id) {
+                        return true;
                     }
                     // design documents are not query results (mango_cursor)
-                    if row.id.starts_with("_design/") {
-                        continue;
+                    if id.starts_with("_design/") {
+                        return true;
                     }
                     keys_examined += 1;
-                    let Some(doc) = &row.doc else { continue };
                     docs_examined += 1;
-                    let d = JValue::Object(doc.clone());
-                    if f.selector.matches(&d) {
-                        matched.push((JValue::Array(vec![s(&row.id)]), d));
-                        if matched.len() as u64 >= want {
-                            break 'scan;
+                    fields.insert("_id".into(), s(&id));
+                    fields.insert("_rev".into(), s(rev.to_string()));
+                    if !f.selector.matches(&JValue::Object(fields)) {
+                        return true;
+                    }
+                    match h.db.open_doc(&id, &o) {
+                        Ok(doc) => matched.push((JValue::Array(vec![s(&id)]), JValue::Object(doc))),
+                        Err(lounge_db::Error::NotFound(_)) => {}
+                        Err(e) => {
+                            failed = Some(e);
+                            return false;
                         }
                     }
-                }
-                if n < PAGE {
-                    break;
-                }
-                let last = res.rows.last().expect("a full page").id.clone();
-                q.start = Some(last.clone());
-                skip_first = Some(last);
+                    (matched.len() as u64) < want
+                },
+            )?;
+            if let Some(e) = failed {
+                return Err(e.into());
             }
         }
     }

@@ -1,7 +1,9 @@
 //! View queries (`couch_mrview_http` parameters): key ranges by collation, descending,
 //! skip/limit, include_docs, and reduce with group or group_level.
 
+use std::collections::HashMap;
 use std::ops::Bound;
+use std::sync::{Mutex, OnceLock};
 
 use lounge_collate::{compare_with, write_sort_key};
 use lounge_db::{Database, OpenOptions};
@@ -9,7 +11,7 @@ use lounge_jvalue::{JValue, Object};
 use lounge_revtree::Rev;
 use lounge_storage::Reader;
 
-use crate::index::{decode_row, push_doc_id, reduce_with, ViewIndex, ROWS};
+use crate::index::{decode_row, push_doc_id, reduce_with, Meta, ViewIndex, ROWS};
 use crate::Error;
 
 /// When to bring the index up to date (`update`).
@@ -162,6 +164,7 @@ impl ViewIndex {
         r: &impl Reader,
         prefix: &[u8],
         q: &ViewQuery,
+        skip: &mut u64,
         f: &mut dyn FnMut(JValue, String, JValue) -> bool,
     ) -> Result<(), Error> {
         let (lo, hi) = self.bounds(prefix, q);
@@ -171,11 +174,18 @@ impl ViewIndex {
             lo.as_ref().map(Vec::as_slice),
             hi.as_ref().map(Vec::as_slice),
             q.descending,
-            &mut |_, v| match decode_row(v) {
-                Ok((k, id, val)) => f(k, id, val),
-                Err(e) => {
-                    err = Some(e);
-                    false
+            // skipped rows are not decoded
+            &mut |_, v| {
+                if *skip > 0 {
+                    *skip -= 1;
+                    return true;
+                }
+                match decode_row(v) {
+                    Ok((k, id, val)) => f(k, id, val),
+                    Err(e) => {
+                        err = Some(e);
+                        false
+                    }
                 }
             },
         )?;
@@ -232,11 +242,7 @@ impl ViewIndex {
                     if rows.len() as u64 >= limit {
                         break;
                     }
-                    self.scan(&r, &prefix, rq, &mut |key, id, value| {
-                        if skip > 0 {
-                            skip -= 1;
-                            return true;
-                        }
+                    self.scan(&r, &prefix, rq, &mut skip, &mut |key, id, value| {
                         rows.push(Row {
                             id,
                             key,
@@ -268,6 +274,31 @@ impl ViewIndex {
                 }
             }
             Some(red) => {
+                // the same query on an unchanged index has the same answer
+                let meta = self.read_meta(&r)?;
+                let fingerprint = format!(
+                    "{vi}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{:?}|{:?}",
+                    q.keys,
+                    q.start_key,
+                    q.start_docid,
+                    q.end_key,
+                    q.end_docid,
+                    q.inclusive_end,
+                    q.descending,
+                    q.skip,
+                    q.limit,
+                    q.group,
+                    q.group_level,
+                    q.raw_bounds
+                );
+                let cache_key = (db.name().to_string(), self.sig);
+                if let Some(rows) = reduce_cache_get(&cache_key, &meta, &fingerprint) {
+                    drop(r);
+                    if q.update == Update::Lazy {
+                        let _ = self.update(db);
+                    }
+                    return Ok(ViewResult::Reduce { rows, update_seq: seq });
+                }
                 let level = if q.group {
                     None
                 } else {
@@ -278,7 +309,7 @@ impl ViewIndex {
                 for rq in &ranges {
                     // groups never span two keys of `keys`
                     let range_start = groups.len();
-                    self.scan(&r, &prefix, rq, &mut |key, _id, value| {
+                    self.scan(&r, &prefix, rq, &mut 0, &mut |key, _id, value| {
                         let gk = group_key(&key, level);
                         let same = groups.len() > range_start
                             && groups
@@ -304,6 +335,7 @@ impl ViewIndex {
                 {
                     rows.push((k, reduce_with(&red, &mut js, self, &ks, &vs)?));
                 }
+                reduce_cache_put(cache_key, &meta, fingerprint, &rows);
                 ViewResult::Reduce { rows, update_seq: seq }
             }
         };
@@ -314,38 +346,36 @@ impl ViewIndex {
         Ok(out)
     }
 
-    /// Rows before the query's range, in its order (CouchDB's offset).
+    /// Rows before the query's range, in its order (CouchDB's offset), from the count
+    /// blocks.
     fn offset(&self, r: &impl Reader, prefix: &[u8], q: &ViewQuery) -> Result<u64, Error> {
         if q.start_key.is_none() {
             return Ok(0);
         }
         let (lo, hi) = self.bounds(prefix, q);
-        let mut all_hi = prefix.to_vec();
-        all_hi.push(0xFF);
-        let flip = |b: Bound<Vec<u8>>| match b {
-            Bound::Included(v) => Bound::Excluded(v),
-            Bound::Excluded(v) => Bound::Included(v),
-            Bound::Unbounded => Bound::Unbounded,
-        };
-        // ascending: everything below lo; descending: everything above hi
-        let (a, b) = if q.descending {
-            (flip(hi), Bound::Excluded(all_hi))
+        let rank =
+            |k: &[u8], inclusive: bool| -> Result<u64, Error> { Ok(crate::index::rank(r, k, inclusive)?.unwrap_or(0)) };
+        Ok(if q.descending {
+            // the rows above the range's top
+            let total = self.read_meta(r)?.counts.get(vi_of(prefix)).copied().unwrap_or(0);
+            match &hi {
+                Bound::Unbounded => 0,
+                Bound::Included(k) => total.saturating_sub(rank(k, true)?),
+                Bound::Excluded(k) => total.saturating_sub(rank(k, false)?),
+            }
         } else {
-            (Bound::Included(prefix.to_vec()), flip(lo))
-        };
-        let mut n = 0;
-        r.scan(
-            ROWS,
-            a.as_ref().map(Vec::as_slice),
-            b.as_ref().map(Vec::as_slice),
-            false,
-            &mut |_, _| {
-                n += 1;
-                true
-            },
-        )?;
-        Ok(n)
+            // the rows below the range's bottom
+            match &lo {
+                Bound::Unbounded => 0,
+                Bound::Included(k) => rank(k, false)?,
+                Bound::Excluded(k) => rank(k, true)?,
+            }
+        })
     }
+}
+
+fn vi_of(prefix: &[u8]) -> usize {
+    u16::from_be_bytes([prefix[16], prefix[17]]) as usize
 }
 
 fn group_key(key: &JValue, level: Option<u64>) -> JValue {
@@ -429,4 +459,55 @@ pub fn result_json(r: &ViewResult, with_seq: bool) -> JValue {
         }
     }
     JValue::Object(o)
+}
+
+/// Reduce results by (database, index signature), valid while the index stays at the same
+/// sequence and purge sequence; by query.
+struct CachedReduces {
+    seq: u64,
+    purge_seq: u64,
+    by_query: HashMap<String, Vec<(JValue, JValue)>>,
+}
+
+type ReduceCache = Mutex<HashMap<(String, [u8; 16]), CachedReduces>>;
+
+fn reduce_cache() -> &'static ReduceCache {
+    static C: OnceLock<ReduceCache> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn reduce_cache_get(key: &(String, [u8; 16]), meta: &Meta, q: &str) -> Option<Vec<(JValue, JValue)>> {
+    let c = reduce_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let e = c.get(key)?;
+    if e.seq != meta.seq || e.purge_seq != meta.purge_seq {
+        return None;
+    }
+    e.by_query.get(q).cloned()
+}
+
+fn reduce_cache_put(key: (String, [u8; 16]), meta: &Meta, q: String, rows: &[(JValue, JValue)]) {
+    // only small answers are worth keeping
+    if rows.len() > 10_000 {
+        return;
+    }
+    let mut c = reduce_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if c.len() > 1000 {
+        c.clear();
+    }
+    let e = c.entry(key).or_insert_with(|| CachedReduces {
+        seq: meta.seq,
+        purge_seq: meta.purge_seq,
+        by_query: HashMap::new(),
+    });
+    if e.seq != meta.seq || e.purge_seq != meta.purge_seq {
+        *e = CachedReduces {
+            seq: meta.seq,
+            purge_seq: meta.purge_seq,
+            by_query: HashMap::new(),
+        };
+    }
+    if e.by_query.len() > 256 {
+        e.by_query.clear();
+    }
+    e.by_query.insert(q, rows.to_vec());
 }

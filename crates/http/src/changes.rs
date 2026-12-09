@@ -315,7 +315,7 @@ fn js_error(e: lounge_js::Error) -> ApiError {
 }
 
 fn to_json(v: &JValue) -> String {
-    serde_json::to_string(&serde_json::Value::from(v)).expect("JSON values serialize")
+    v.to_json_string()
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {

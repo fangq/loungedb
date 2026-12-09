@@ -8,8 +8,8 @@ use lounge_revtree::keytree;
 use lounge_revtree::Rev;
 use lounge_storage::Reader;
 
-use crate::atts::{AttData, StoredAtt};
-use crate::db::{doc_json, load_info, read_rev, BY_ID, BY_SEQ};
+use crate::atts::{AttData, StoredAtt, StoredBody};
+use crate::db::{body_key, doc_json, load_info, read_rev, BODIES, BY_ID, BY_SEQ};
 use crate::info::{FullDocInfo, RevValue};
 use crate::{Database, Doc, Error, OpenOptions};
 
@@ -224,6 +224,61 @@ impl Database {
             offset,
             rows,
         })
+    }
+
+    /// The live documents of an id range, in id order (or reverse), in one read: for each, its
+    /// id, winning revision and stored fields, as stored (JData payloads stay references,
+    /// nothing is added): for filtering many documents before rendering the few wanted.
+    /// Stops when `f` returns false.
+    pub fn scan_docs(
+        &self,
+        start: Option<&str>,
+        end: Option<(&str, bool)>,
+        descending: bool,
+        f: &mut dyn FnMut(String, Rev, Object) -> bool,
+    ) -> Result<(), Error> {
+        let r = self.store().read()?;
+        fn lo_hi(k: Option<&str>, inc: bool) -> Bound<&[u8]> {
+            match k {
+                None => Bound::Unbounded,
+                Some(k) if inc => Bound::Included(k.as_bytes()),
+                Some(k) => Bound::Excluded(k.as_bytes()),
+            }
+        }
+        let (lo, hi) = if descending {
+            (lo_hi(end.map(|e| e.0), end.is_none_or(|e| e.1)), lo_hi(start, true))
+        } else {
+            (lo_hi(start, true), lo_hi(end.map(|e| e.0), end.is_none_or(|e| e.1)))
+        };
+        let mut err = None;
+        r.scan(BY_ID, lo, hi, descending, &mut |k, v| {
+            match FullDocInfo::peek_deleted(v) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(e) => {
+                    err = Some(e);
+                    return false;
+                }
+            }
+            let id = String::from_utf8_lossy(k).into_owned();
+            let step = || -> Result<Option<(Rev, Object)>, Error> {
+                let info = FullDocInfo::decode(&id, v)?;
+                let Some((rev, _)) = info.winner() else { return Ok(None) };
+                let Some(bytes) = r.get(BODIES, &body_key(&id, &rev))? else {
+                    return Ok(None);
+                };
+                Ok(Some((rev, StoredBody::decode(&bytes)?.fields)))
+            };
+            match step() {
+                Ok(Some((rev, fields))) => f(id, rev, fields),
+                Ok(None) => true,
+                Err(e) => {
+                    err = Some(e);
+                    false
+                }
+            }
+        })?;
+        err.map_or(Ok(()), Err)
     }
 
     /// `_all_docs` with `keys`: one row per key, in the order given; deleted documents are

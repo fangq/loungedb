@@ -515,7 +515,11 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
 }
 
 fn to_bytes(v: &JValue) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::Value::from(v)).expect("JSON values serialize")
+    {
+        let mut out = Vec::new();
+        v.write_json(&mut out);
+        out
+    }
 }
 
 /// A response with a body of a given type.

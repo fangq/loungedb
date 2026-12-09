@@ -269,6 +269,126 @@ impl From<serde_json::Value> for JValue {
 
 /// JSON form of a value. N-D arrays become nested lists (complex arrays: `null` until the JData
 /// encoder exists, Phase 4); extensions have no JSON form and become `null`.
+impl JValue {
+    /// Appends the value as JSON text: the same bytes as going through `serde_json::Value`
+    /// (`serde_json::to_vec(&serde_json::Value::from(v))`), without building that copy.
+    pub fn write_json(&self, out: &mut Vec<u8>) {
+        match self {
+            JValue::Null | JValue::Ext { .. } => out.extend_from_slice(b"null"),
+            JValue::Bool(true) => out.extend_from_slice(b"true"),
+            JValue::Bool(false) => out.extend_from_slice(b"false"),
+            JValue::Int(i) => {
+                let mut b = itoa_buf();
+                out.extend_from_slice(fmt_int(&mut b, *i as i128));
+            }
+            JValue::UInt(u) => {
+                let mut b = itoa_buf();
+                out.extend_from_slice(fmt_int(&mut b, *u as i128));
+            }
+            JValue::Float(f) => {
+                // non-finite floats are written as null, as serde_json does
+                serde_json::to_writer(&mut *out, f).expect("writing to a Vec");
+            }
+            JValue::BigNum(t) => match serde_json::from_str::<serde_json::Number>(t) {
+                Ok(n) => out.extend_from_slice(n.to_string().as_bytes()),
+                Err(_) => out.extend_from_slice(b"null"),
+            },
+            JValue::Str(s) => write_json_str(s, out),
+            JValue::Array(a) => {
+                out.push(b'[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    x.write_json(out);
+                }
+                out.push(b']');
+            }
+            JValue::Object(o) => {
+                out.push(b'{');
+                for (i, (k, v)) in o.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    write_json_str(k, out);
+                    out.push(b':');
+                    v.write_json(out);
+                }
+                out.push(b'}');
+            }
+            JValue::NdArray(a) => match a.to_nested() {
+                Some(v) => v.write_json(out),
+                None => out.extend_from_slice(b"null"),
+            },
+        }
+    }
+
+    /// The value as JSON text ([`JValue::write_json`]).
+    pub fn to_json_string(&self) -> String {
+        let mut out = Vec::new();
+        self.write_json(&mut out);
+        String::from_utf8(out).expect("JSON text is UTF-8")
+    }
+}
+
+fn itoa_buf() -> [u8; 40] {
+    [0u8; 40]
+}
+
+fn fmt_int(b: &mut [u8; 40], v: i128) -> &[u8] {
+    let neg = v < 0;
+    let mut n = v.unsigned_abs();
+    let mut i = b.len();
+    loop {
+        i -= 1;
+        b[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        b[i] = b'-';
+    }
+    &b[i..]
+}
+
+/// A JSON string as serde_json escapes it: `"`, `\\` and control characters (`\b \f \n \r \t`,
+/// others as `\u00XX`); everything else as is.
+fn write_json_str(s: &str, out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(s.len() + 2);
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &c) in bytes.iter().enumerate() {
+        let esc: &[u8] = match c {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            0..=0x1f => {
+                out.extend_from_slice(&bytes[start..i]);
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[(c >> 4) as usize]);
+                out.push(HEX[(c & 15) as usize]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.extend_from_slice(&bytes[start..i]);
+        out.extend_from_slice(esc);
+        start = i + 1;
+    }
+    out.extend_from_slice(&bytes[start..]);
+    out.push(b'"');
+}
+
 impl From<&JValue> for serde_json::Value {
     fn from(v: &JValue) -> Self {
         use serde_json::Value as V;
@@ -292,6 +412,37 @@ impl From<&JValue> for serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_text_matches_serde_json() {
+        let text = r#"{"a":[1,-2,3.5,1e300,-0.0,18446744073709551615,-9223372036854775808],"s":"q\"\\\n\r\t\b\f\u0001\u001f é ✓ \ud83d\ude00","n":null,"t":true,"f":false,"e":{},"l":[],"big":123456789012345678901234567890,"x":1.0,"y":2.5e-8}"#;
+        let v: JValue = serde_json::from_str::<serde_json::Value>(text).unwrap().into();
+        let want = serde_json::to_string(&serde_json::Value::from(&v)).unwrap();
+        assert_eq!(v.to_json_string(), want);
+        let nd = JValue::NdArray(Box::new(NdArray {
+            dtype: DType::Int16,
+            dims: vec![2],
+            order: Order::RowMajor,
+            complex: false,
+            data: vec![1, 0, 2, 0],
+        }));
+        assert_eq!(nd.to_json_string(), "[1,2]");
+        let c = NdArray {
+            complex: true,
+            ..match &nd {
+                JValue::NdArray(a) => (**a).clone(),
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(JValue::NdArray(Box::new(c)).to_json_string(), "null");
+        for v in [
+            JValue::Float(f64::NAN),
+            JValue::BigNum("x".into()),
+            JValue::Ext { kind: 1, bytes: vec![] },
+        ] {
+            assert_eq!(v.to_json_string(), "null");
+        }
+    }
 
     #[test]
     fn nd_arrays_render_as_nested_lists() {

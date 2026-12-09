@@ -337,3 +337,69 @@ async fn view_definitions_and_reduces() {
         .await;
     assert_eq!(v["docs"].as_array().unwrap().len(), 2, "{v}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn view_offsets_from_count_blocks() {
+    let t = T::new();
+    t.ok("PUT", "/db", None).await;
+    let n = 3000;
+    let key = |i: usize| (i * 37) % 500;
+    let docs: Vec<Value> = (0..n)
+        .map(|i| json!({"_id": format!("d{i:05}"), "k": key(i)}))
+        .collect();
+    t.ok("POST", "/db/_bulk_docs", Some(json!({"docs": docs}))).await;
+    t.ok(
+        "PUT",
+        "/db/_design/v",
+        Some(json!({"views": {"k": {"map": "function(d){ if (d.k !== undefined) emit(d.k, null); }"}}})),
+    )
+    .await;
+    let mut live: Vec<usize> = (0..n).collect();
+    for round in 0..2 {
+        let keys: Vec<usize> = live.iter().map(|&i| key(i)).collect();
+        for sk in [0usize, 1, 7, 250, 333, 499, 500] {
+            let below = keys.iter().filter(|&&k| k < sk).count();
+            let above = keys.iter().filter(|&&k| k > sk).count();
+            let v = t
+                .ok("GET", &format!("/db/_design/v/_view/k?startkey={sk}&limit=1"), None)
+                .await;
+            assert_eq!(v["offset"], below, "round {round} asc {sk}");
+            assert_eq!(v["total_rows"], keys.len());
+            let v = t
+                .ok(
+                    "GET",
+                    &format!("/db/_design/v/_view/k?startkey={sk}&descending=true&limit=1"),
+                    None,
+                )
+                .await;
+            assert_eq!(v["offset"], above, "round {round} desc {sk}");
+            // a start doc id inside a key
+            let v = t
+                .ok(
+                    "GET",
+                    &format!("/db/_design/v/_view/k?startkey={sk}&startkey_docid=d01500&limit=1"),
+                    None,
+                )
+                .await;
+            let within = live.iter().filter(|&&i| key(i) == sk && i < 1500).count();
+            assert_eq!(v["offset"], below + within, "round {round} docid {sk}");
+        }
+        // delete two thirds, so blocks empty out and vanish
+        let gone: Vec<usize> = live.iter().copied().filter(|i| i % 3 != 0).collect();
+        let all = t
+            .ok(
+                "POST",
+                "/db/_all_docs",
+                Some(json!({"keys": gone.iter().map(|i| format!("d{i:05}")).collect::<Vec<_>>()})),
+            )
+            .await;
+        let dels: Vec<Value> = all["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| json!({"_id": r["id"], "_rev": r["value"]["rev"], "_deleted": true}))
+            .collect();
+        t.ok("POST", "/db/_bulk_docs", Some(json!({"docs": dels}))).await;
+        live.retain(|i| i % 3 == 0);
+    }
+}

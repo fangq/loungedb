@@ -62,8 +62,13 @@ fn parse_query(req: &Req, body: &Object) -> Result<(ViewQuery, bool), ApiError> 
             )),
         }
     };
+    // document ids come as plain text in the query string (couch_mrview_http), as JSON
+    // strings in a body
     let text = |names: &[&str]| -> Result<Option<String>, ApiError> {
-        Ok(match get(names)? {
+        if let Some(v) = names.iter().find_map(|n| req.param(n)) {
+            return Ok(Some(v.to_string()));
+        }
+        Ok(match names.iter().find_map(|n| body.get(*n)).cloned() {
             Some(JValue::Str(s)) => Some(s.into()),
             Some(_) => {
                 return Err(ApiError::new(
