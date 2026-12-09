@@ -793,6 +793,19 @@ dependencies = [
 [[package]]
 name = "lounge-views"
 version = "0.1.0"
+dependencies = [
+ "lounge-bjdata",
+ "lounge-collate",
+ "lounge-db",
+ "lounge-js",
+ "lounge-jvalue",
+ "lounge-revtree",
+ "lounge-storage",
+ "md-5",
+ "proptest",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "loungedb"

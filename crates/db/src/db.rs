@@ -194,6 +194,16 @@ impl Database {
         &self.name
     }
 
+    /// A read snapshot of the database's store (for indexes kept in the same file).
+    pub fn read_txn(&self) -> Result<lounge_storage::ReadTxn, Error> {
+        Ok(self.store().read()?)
+    }
+
+    /// The store's write transaction (for indexes kept in the same file).
+    pub fn write_txn(&self) -> Result<lounge_storage::WriteTxn, Error> {
+        Ok(self.store().write()?)
+    }
+
     pub(crate) fn store(&self) -> RwLockReadGuard<'_, Store> {
         self.store.read().unwrap_or_else(|e| e.into_inner())
     }

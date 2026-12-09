@@ -1,0 +1,627 @@
+//! A design document's views, kept in the database's own file and updated from its changes
+//! (`couch_mrview`).
+//!
+//! Tables, shared by all indexes of a database and keyed by the index signature (16 bytes):
+//! - `view_rows`: signature, view number (2 bytes), the key's collation sort key, the document
+//!   id (escaped, terminated), an emit counter (4 bytes) -> BJData `[key, doc id, value]`;
+//! - `view_ids`: signature, document id -> the row keys that document emitted;
+//! - `view_meta`: signature -> the update and purge sequences indexed, the collator, and the
+//!   row count of each view.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Bound;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use lounge_collate::{write_sort_key, Collation, COLLATOR_VERSION};
+use lounge_db::{ChangesStyle, Database, OpenOptions};
+use lounge_js::Js;
+use lounge_jvalue::{JValue, Object};
+use lounge_storage::{Reader, Table, WriteTxn};
+use md5::{Digest, Md5};
+
+use crate::reduce::{self, Reduce};
+use crate::Error;
+
+pub const ROWS: Table = Table("view_rows");
+pub const IDS: Table = Table("view_ids");
+pub const META: Table = Table("view_meta");
+
+/// Documents mapped per write transaction while indexing.
+const BATCH: usize = 500;
+
+/// How a view's rows are made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Map {
+    /// A JavaScript map function.
+    Js(String),
+    /// Mango's json indexes: the key is the list of these fields' values, for documents that
+    /// have them all.
+    Fields(Vec<Vec<String>>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewDef {
+    pub name: String,
+    pub map: Map,
+    pub reduce: Option<Reduce>,
+}
+
+/// The views of one design document.
+#[derive(Clone, Debug)]
+pub struct ViewIndex {
+    pub ddoc_id: String,
+    pub sig: [u8; 16],
+    pub language: String,
+    pub views: Vec<ViewDef>,
+    pub collation: Collation,
+    pub include_design: bool,
+    ddoc_json: String,
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A Mango field name (`a.b`, with `\.` for a dot in a name) as path steps.
+pub fn field_path(name: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut esc = false;
+    for c in name.chars() {
+        match (esc, c) {
+            (false, '\\') => esc = true,
+            (false, '.') => out.push(String::new()),
+            (_, c) => {
+                out.last_mut().expect("non-empty").push(c);
+                esc = false;
+            }
+        }
+    }
+    out
+}
+
+/// The value at a field path of a document.
+pub fn field_value<'a>(doc: &'a Object, path: &[String]) -> Option<&'a JValue> {
+    let (first, rest) = path.split_first()?;
+    let mut v = doc.get(first.as_str())?;
+    for p in rest {
+        v = v.as_object()?.get(p.as_str())?;
+    }
+    Some(v)
+}
+
+impl ViewIndex {
+    /// The views of a design document, `None` when it has none.
+    pub fn from_ddoc(id: &str, ddoc: &Object) -> Result<Option<ViewIndex>, Error> {
+        let language = ddoc
+            .get("language")
+            .and_then(JValue::as_str)
+            .unwrap_or("javascript")
+            .to_string();
+        let Some(JValue::Object(views)) = ddoc.get("views") else {
+            return Ok(None);
+        };
+        let opts = ddoc.get("options").and_then(JValue::as_object);
+        let collation = Collation::from_option(opts.and_then(|o| o.get("collation")).and_then(JValue::as_str));
+        let include_design = matches!(opts.and_then(|o| o.get("include_design")), Some(JValue::Bool(true)));
+        let mut defs = Vec::new();
+        for (name, v) in views {
+            if &**name == "lib" {
+                continue;
+            }
+            let JValue::Object(v) = v else {
+                return Err(Error::BadRequest(format!("View {name} must be an object")));
+            };
+            let map = match (language.as_str(), v.get("map")) {
+                ("query", Some(JValue::Object(m))) => {
+                    let fields = match m.get("fields") {
+                        Some(JValue::Object(f)) => f.keys().map(|k| field_path(k)).collect(),
+                        Some(JValue::Array(a)) => a.iter().filter_map(JValue::as_str).map(field_path).collect(),
+                        _ => {
+                            return Err(Error::BadRequest(format!(
+                                "View {name}: a query index needs map.fields"
+                            )))
+                        }
+                    };
+                    Map::Fields(fields)
+                }
+                (_, Some(JValue::Str(src))) => Map::Js(src.to_string()),
+                _ => return Err(Error::BadRequest(format!("View {name} must have a map function"))),
+            };
+            let reduce = match v.get("reduce") {
+                None | Some(JValue::Null) => None,
+                Some(JValue::Str(r)) => Some(Reduce::from_source(r)?),
+                Some(_) => return Err(Error::BadRequest(format!("View {name}: reduce must be a string"))),
+            };
+            defs.push(ViewDef {
+                name: name.to_string(),
+                map,
+                reduce,
+            });
+        }
+        if defs.is_empty() {
+            return Ok(None);
+        }
+        // the signature covers what the rows depend on
+        let mut sig_src = Object::new();
+        sig_src.insert("language".into(), JValue::Str(language.as_str().into()));
+        sig_src.insert("views".into(), JValue::Object(views.clone()));
+        if let Some(o) = opts {
+            sig_src.insert("options".into(), JValue::Object(o.clone()));
+        }
+        let sig: [u8; 16] = Md5::digest(serde_json::Value::from(&JValue::Object(sig_src)).to_string()).into();
+        let ddoc_json = serde_json::Value::from(&JValue::Object(ddoc.clone())).to_string();
+        Ok(Some(ViewIndex {
+            ddoc_id: id.to_string(),
+            sig,
+            language,
+            views: defs,
+            collation,
+            include_design,
+            ddoc_json,
+        }))
+    }
+
+    pub fn signature(&self) -> String {
+        hex(&self.sig)
+    }
+
+    pub fn view(&self, name: &str) -> Option<(usize, &ViewDef)> {
+        self.views.iter().enumerate().find(|(_, v)| v.name == name)
+    }
+
+    fn prefix(&self, view: usize) -> Vec<u8> {
+        let mut p = self.sig.to_vec();
+        p.extend_from_slice(&(view as u16).to_be_bytes());
+        p
+    }
+
+    /// The JS context for this design document's functions.
+    pub fn js(&self) -> Result<Js, Error> {
+        let js = Js::with_defaults()?;
+        js.set_ddoc(&self.ddoc_json)?;
+        Ok(js)
+    }
+}
+
+/// What an index has indexed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Meta {
+    pub seq: u64,
+    pub purge_seq: u64,
+    pub collator: String,
+    pub counts: Vec<u64>,
+}
+
+impl Meta {
+    fn encode(&self) -> Vec<u8> {
+        let mut o = Object::new();
+        o.insert("seq".into(), JValue::UInt(self.seq));
+        o.insert("purge_seq".into(), JValue::UInt(self.purge_seq));
+        o.insert("collator".into(), JValue::Str(self.collator.as_str().into()));
+        o.insert(
+            "counts".into(),
+            JValue::Array(self.counts.iter().map(|&c| JValue::UInt(c)).collect()),
+        );
+        lounge_bjdata::encode(&JValue::Object(o), &lounge_bjdata::WriteOptions::storage()).expect("plain values encode")
+    }
+
+    fn decode(b: &[u8]) -> Meta {
+        let Ok(v) = lounge_bjdata::decode(b) else {
+            return Meta::default();
+        };
+        let n = |k: &str| match v.get(k) {
+            Some(JValue::Int(i)) => *i as u64,
+            Some(JValue::UInt(u)) => *u,
+            _ => 0,
+        };
+        let counts = match v.get("counts") {
+            Some(JValue::Array(a)) => a
+                .iter()
+                .map(|x| if let JValue::Int(i) = x { *i as u64 } else { 0 })
+                .collect(),
+            Some(JValue::NdArray(a)) => (0..a.len() as usize)
+                .filter_map(|i| a.element(i))
+                .map(|x| if let JValue::Int(i) = x { i as u64 } else { 0 })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Meta {
+            seq: n("seq"),
+            purge_seq: n("purge_seq"),
+            collator: v
+                .get("collator")
+                .and_then(JValue::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            counts,
+        }
+    }
+}
+
+/// Serializes updates of one index (per database and signature).
+fn lock_for(db: &str, sig: &[u8; 16]) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<(String, [u8; 16]), Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut m = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    m.entry((db.to_string(), *sig)).or_default().clone()
+}
+
+fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn read_varint(b: &[u8], at: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    for shift in (0..64).step_by(7) {
+        let c = *b.get(*at)?;
+        *at += 1;
+        v |= ((c & 0x7F) as u64) << shift;
+        if c & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn encode_keys(keys: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_varint(&mut out, keys.len() as u64);
+    for k in keys {
+        push_varint(&mut out, k.len() as u64);
+        out.extend_from_slice(k);
+    }
+    out
+}
+
+fn decode_keys(b: &[u8]) -> Vec<Vec<u8>> {
+    let mut at = 0;
+    let n = read_varint(b, &mut at).unwrap_or(0);
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let Some(len) = read_varint(b, &mut at) else { break };
+        let Some(k) = b.get(at..at + len as usize) else { break };
+        out.push(k.to_vec());
+        at += len as usize;
+    }
+    out
+}
+
+/// The document id as it ends a row key: escaped (0 as 0 255) and terminated (0 1).
+pub(crate) fn push_doc_id(out: &mut Vec<u8>, id: &str) {
+    for &b in id.as_bytes() {
+        out.push(b);
+        if b == 0 {
+            out.push(0xFF);
+        }
+    }
+    out.extend_from_slice(&[0, 1]);
+}
+
+/// The rows one document emits: per view, `(key, value)` pairs.
+type Emitted = Vec<Vec<(JValue, JValue)>>;
+
+impl ViewIndex {
+    pub(crate) fn read_meta(&self, r: &impl Reader) -> Result<Meta, Error> {
+        Ok(r.get(META, &self.sig)?.map(|b| Meta::decode(&b)).unwrap_or_default())
+    }
+
+    /// The indexed state.
+    pub fn meta(&self, db: &Database) -> Result<Meta, Error> {
+        self.read_meta(&db.read_txn()?)
+    }
+
+    fn delete_prefix(w: &mut WriteTxn, t: Table, prefix: &[u8]) -> Result<(), Error> {
+        let mut keys = Vec::new();
+        w.scan(t, Bound::Included(prefix), Bound::Unbounded, false, &mut |k, _| {
+            if k.starts_with(prefix) {
+                keys.push(k.to_vec());
+                true
+            } else {
+                false
+            }
+        })?;
+        for k in keys {
+            w.delete(t, &k)?;
+        }
+        Ok(())
+    }
+
+    /// Removes everything this index stored.
+    pub fn clear(&self, db: &Database) -> Result<(), Error> {
+        let mut w = db.write_txn()?;
+        Self::delete_prefix(&mut w, ROWS, &self.sig)?;
+        Self::delete_prefix(&mut w, IDS, &self.sig)?;
+        w.delete(META, &self.sig)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Removes a document's rows; returns how many each view lost.
+    fn remove_doc(&self, w: &mut WriteTxn, id: &str, counts: &mut [u64]) -> Result<(), Error> {
+        let mut ik = self.sig.to_vec();
+        ik.extend_from_slice(id.as_bytes());
+        if let Some(b) = w.get(IDS, &ik)? {
+            for k in decode_keys(&b) {
+                if w.delete(ROWS, &k)? {
+                    let v = u16::from_be_bytes([k[16], k[17]]) as usize;
+                    if let Some(c) = counts.get_mut(v) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+            }
+            w.delete(IDS, &ik)?;
+        }
+        Ok(())
+    }
+
+    fn add_doc(&self, w: &mut WriteTxn, id: &str, emitted: &Emitted, counts: &mut [u64]) -> Result<(), Error> {
+        let mut all = Vec::new();
+        let mut n = 0u32;
+        for (vi, rows) in emitted.iter().enumerate() {
+            for (k, v) in rows {
+                let mut key = self.prefix(vi);
+                write_sort_key(k, self.collation, &mut key);
+                push_doc_id(&mut key, id);
+                key.extend_from_slice(&n.to_be_bytes());
+                n += 1;
+                let row = JValue::Array(vec![k.clone(), JValue::Str(id.into()), v.clone()]);
+                let bytes = lounge_bjdata::encode(&row, &lounge_bjdata::WriteOptions::storage())
+                    .map_err(|e| Error::BadRequest(e.to_string()))?;
+                w.put(ROWS, &key, &bytes)?;
+                counts[vi] += 1;
+                all.push(key);
+            }
+        }
+        if !all.is_empty() {
+            let mut ik = self.sig.to_vec();
+            ik.extend_from_slice(id.as_bytes());
+            w.put(IDS, &ik, &encode_keys(&all))?;
+        }
+        Ok(())
+    }
+
+    /// What a document emits in each view.
+    fn emit(&self, js: Option<&(Js, Vec<Option<lounge_js::FnId>>)>, doc: &Object) -> Result<Emitted, Error> {
+        let mut out = vec![Vec::new(); self.views.len()];
+        let mut js_views = Vec::new();
+        for (i, v) in self.views.iter().enumerate() {
+            match &v.map {
+                Map::Fields(fields) => {
+                    let vals: Option<Vec<JValue>> = fields.iter().map(|p| field_value(doc, p).cloned()).collect();
+                    if let Some(vals) = vals {
+                        out[i].push((JValue::Array(vals), JValue::Null));
+                    }
+                }
+                Map::Js(_) => js_views.push(i),
+            }
+        }
+        if let (Some((js, ids)), false) = (js, js_views.is_empty()) {
+            let text = serde_json::Value::from(&JValue::Object(doc.clone())).to_string();
+            let fns: Vec<lounge_js::FnId> = js_views.iter().map(|&i| ids[i].expect("compiled")).collect();
+            for (i, r) in js_views.iter().zip(js.map(&fns, &text)?) {
+                // a function that throws leaves the document out of its view
+                if let Ok(rows) = r {
+                    out[*i] = rows.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Brings the index up to the database's current state; returns the sequence indexed.
+    pub fn update(&self, db: &Database) -> Result<u64, Error> {
+        let lock = lock_for(db.name(), &self.sig);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = self.meta(db)?;
+        let collator = if self.collation == Collation::Raw {
+            "raw".to_string()
+        } else {
+            COLLATOR_VERSION.to_string()
+        };
+        if meta.collator != collator || meta.counts.len() != self.views.len() {
+            if meta.collator != collator && !meta.collator.is_empty() {
+                self.clear(db)?;
+            }
+            meta = Meta {
+                seq: 0,
+                purge_seq: 0,
+                collator,
+                counts: vec![0; self.views.len()],
+            };
+        }
+        // purged documents leave the index (those that remain come back through the changes)
+        let purge_seq = db.purge_seq()?;
+        if purge_seq > meta.purge_seq {
+            let infos = db.purged_infos(meta.purge_seq)?;
+            let mut w = db.write_txn()?;
+            for p in &infos {
+                self.remove_doc(&mut w, &p.id, &mut meta.counts)?;
+            }
+            meta.purge_seq = purge_seq;
+            w.put(META, &self.sig, &meta.encode())?;
+            w.commit()?;
+        }
+        let js = if self.views.iter().any(|v| matches!(v.map, Map::Js(_))) {
+            let js = self.js()?;
+            let mut ids = Vec::new();
+            for v in &self.views {
+                ids.push(match &v.map {
+                    Map::Js(src) => Some(js.compile(src)?),
+                    Map::Fields(_) => None,
+                });
+            }
+            Some((js, ids))
+        } else {
+            None
+        };
+        loop {
+            let mut batch = Vec::new();
+            db.changes(meta.seq, false, ChangesStyle::MainOnly, &mut |c| {
+                batch.push((c.seq, c.id, c.deleted));
+                batch.len() < BATCH
+            })?;
+            let Some(&(last, _, _)) = batch.last() else { break };
+            let mut work = Vec::with_capacity(batch.len());
+            for (_, id, deleted) in batch {
+                let skip = deleted || (id.starts_with("_design/") && !self.include_design);
+                let emitted = if skip {
+                    None
+                } else {
+                    match db.open_doc(&id, &OpenOptions::default()) {
+                        Ok(doc) => Some(self.emit(js.as_ref(), &doc)?),
+                        Err(lounge_db::Error::NotFound(_)) => None,
+                        Err(e) => return Err(e.into()),
+                    }
+                };
+                work.push((id, emitted));
+            }
+            let mut w = db.write_txn()?;
+            for (id, emitted) in &work {
+                self.remove_doc(&mut w, id, &mut meta.counts)?;
+                if let Some(e) = emitted {
+                    self.add_doc(&mut w, id, e, &mut meta.counts)?;
+                }
+            }
+            meta.seq = last;
+            w.put(META, &self.sig, &meta.encode())?;
+            w.commit()?;
+        }
+        Ok(meta.seq)
+    }
+}
+
+/// Which index signatures a database's design documents use (for `_view_cleanup`).
+pub fn live_signatures(db: &Database) -> Result<HashSet<[u8; 16]>, Error> {
+    let q = lounge_db::AllDocsQuery {
+        start: Some("_design/".into()),
+        end: Some("_design0".into()),
+        inclusive_end: false,
+        include_docs: true,
+        ..Default::default()
+    };
+    let mut out = HashSet::new();
+    for row in db.all_docs(&q)?.rows {
+        if let Some(doc) = row.doc {
+            if let Ok(Some(ix)) = ViewIndex::from_ddoc(&row.id, &doc) {
+                out.insert(ix.sig);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Deletes the index data no design document uses any more.
+pub fn cleanup(db: &Database) -> Result<usize, Error> {
+    let live = live_signatures(db)?;
+    let mut dead = Vec::new();
+    db.read_txn()?
+        .scan(META, Bound::Unbounded, Bound::Unbounded, false, &mut |k, _| {
+            if let Ok(sig) = <[u8; 16]>::try_from(k) {
+                if !live.contains(&sig) {
+                    dead.push(sig);
+                }
+            }
+            true
+        })?;
+    let mut w = db.write_txn()?;
+    for sig in &dead {
+        ViewIndex::delete_prefix(&mut w, ROWS, sig)?;
+        ViewIndex::delete_prefix(&mut w, IDS, sig)?;
+        w.delete(META, sig)?;
+    }
+    w.commit()?;
+    Ok(dead.len())
+}
+
+pub(crate) fn decode_row(b: &[u8]) -> Result<(JValue, String, JValue), Error> {
+    match lounge_bjdata::decode(b) {
+        Ok(JValue::Array(mut a)) if a.len() == 3 => {
+            let value = a.pop().expect("3");
+            let id = match a.pop().expect("3") {
+                JValue::Str(s) => s.to_string(),
+                _ => String::new(),
+            };
+            Ok((a.pop().expect("3"), id, value))
+        }
+        _ => Err(Error::Corrupt("a bad view row".into())),
+    }
+}
+
+/// `_info`'s numbers for an index.
+pub fn info(ix: &ViewIndex, db: &Database) -> Result<JValue, Error> {
+    let m = ix.meta(db)?;
+    let mut sizes = Object::new();
+    sizes.insert("file".into(), JValue::Int(0));
+    sizes.insert("active".into(), JValue::Int(0));
+    sizes.insert("external".into(), JValue::Int(0));
+    let mut o = Object::new();
+    o.insert("signature".into(), JValue::Str(ix.signature().into()));
+    o.insert("language".into(), JValue::Str(ix.language.as_str().into()));
+    o.insert("sizes".into(), JValue::Object(sizes));
+    o.insert("update_seq".into(), JValue::Int(m.seq as i64));
+    o.insert("purge_seq".into(), JValue::Int(m.purge_seq as i64));
+    o.insert("updater_running".into(), JValue::Bool(false));
+    o.insert("compact_running".into(), JValue::Bool(false));
+    o.insert("waiting_clients".into(), JValue::Int(0));
+    o.insert("waiting_commit".into(), JValue::Bool(false));
+    o.insert(
+        "collator_versions".into(),
+        JValue::Array(vec![JValue::Str(m.collator.as_str().into())]),
+    );
+    Ok(JValue::Object(o))
+}
+
+pub(crate) fn reduce_with(
+    r: &Reduce,
+    js: &mut Option<(Js, lounge_js::FnId)>,
+    ix: &ViewIndex,
+    keys: &[JValue],
+    values: &[JValue],
+) -> Result<JValue, Error> {
+    const CHUNK: usize = 1000;
+    match r {
+        Reduce::Js(src) => {
+            if js.is_none() {
+                let j = ix.js()?;
+                let f = j.compile(src)?;
+                *js = Some((j, f));
+            }
+            let (j, f) = js.as_ref().expect("set");
+            let to = |v: &[JValue]| serde_json::Value::Array(v.iter().map(serde_json::Value::from).collect());
+            // reduce in chunks, then rereduce the partial results
+            let mut partial = Vec::new();
+            for (kc, vc) in keys.chunks(CHUNK).zip(values.chunks(CHUNK)) {
+                let ks: Vec<serde_json::Value> = kc.iter().map(serde_json::Value::from).collect();
+                partial.push(JValue::from(j.reduce(
+                    *f,
+                    &serde_json::Value::Array(ks),
+                    &to(vc),
+                    false,
+                )?));
+            }
+            if partial.len() == 1 {
+                Ok(partial.pop().expect("one"))
+            } else {
+                Ok(j.reduce(*f, &serde_json::Value::Null, &to(&partial), true)?.into())
+            }
+        }
+        b => {
+            let mut partial = Vec::new();
+            for (kc, vc) in keys.chunks(CHUNK).zip(values.chunks(CHUNK)) {
+                partial.push(reduce::builtin(b, kc, vc, false)?);
+            }
+            let v = if partial.len() <= 1 {
+                partial.pop().unwrap_or(reduce::builtin(b, &[], &[], false)?)
+            } else {
+                reduce::builtin(b, &[], &partial, true)?
+            };
+            Ok(reduce::finalize(b, v))
+        }
+    }
+}
