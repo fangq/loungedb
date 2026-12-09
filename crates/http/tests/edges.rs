@@ -403,3 +403,37 @@ async fn view_offsets_from_count_blocks() {
         live.retain(|i| i % 3 == 0);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jpath_reads_members_alone() {
+    let t = T::new();
+    t.ok("PUT", "/db", None).await;
+    let r = t
+        .ok(
+            "PUT",
+            "/db/d",
+            Some(json!({"a": {"b": [10, 20, {"c": "x"}]}, "m": [[1, 2], [3, 4]]})),
+        )
+        .await;
+    for (p, want) in [
+        ("$.a.b[1]", json!(20)),
+        ("$.a.b[2].c", json!("x")),
+        ("$.m[1][0]", json!(3)),
+        ("$._id", json!("d")),
+        ("$._rev", r["rev"].clone()),
+    ] {
+        assert_eq!(t.ok("GET", &format!("/db/d/_jpath/{p}"), None).await, want, "{p}");
+    }
+    assert_eq!(t.ok("GET", "/db/d/_jpath/$", None).await["_id"], "d");
+    assert_eq!(t.status("GET", "/db/d/_jpath/$.a.zz", None).await, 404);
+    assert_eq!(t.status("GET", "/db/d/_jpath/$.a.b[9]", None).await, 404);
+    assert_eq!(t.status("GET", "/db/nope/_jpath/$.a", None).await, 404);
+    // an older revision
+    let rev = r["rev"].as_str().unwrap();
+    t.ok("PUT", &format!("/db/d?rev={rev}"), Some(json!({"a": 2}))).await;
+    assert_eq!(t.ok("GET", "/db/d/_jpath/$.a", None).await, json!(2));
+    assert_eq!(
+        t.ok("GET", &format!("/db/d/_jpath/$.a.b[0]?rev={rev}"), None).await,
+        json!(10)
+    );
+}

@@ -45,11 +45,27 @@ pub fn jpath(h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
         return Err(ApiError::method_not_allowed("GET,HEAD"));
     }
     let rev = req.param("rev").map(parse_rev).transpose()?;
-    let doc = h.db.get_doc(id, rev.as_ref())?;
-    let v = doc_value(&doc);
-    let mut sub = path::lookup(&v, &steps_of(p)?)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found(format!("no value at {p}")))?;
+    let steps = steps_of(p)?;
+    // a member of the fields is read alone from the stored bytes (as JSON-Mmap would);
+    // `$`, `_id` and `_rev` need the document
+    let lazy = match steps.first() {
+        Some(Step::Member(m)) => !matches!(m.as_str(), "_id" | "_rev" | "_deleted" | "_attachments"),
+        _ => false,
+    };
+    let found = if lazy {
+        let st: Vec<lounge_bjdata::Step> = steps
+            .iter()
+            .map(|s| match s {
+                Step::Member(m) => lounge_bjdata::Step::Key(m),
+                Step::Item(i) => lounge_bjdata::Step::Index(*i as usize),
+            })
+            .collect();
+        h.db.get_path(id, rev.as_ref(), &st)?
+    } else {
+        let doc = h.db.get_doc(id, rev.as_ref())?;
+        path::lookup(&doc_value(&doc), &steps).cloned()
+    };
+    let mut sub = found.ok_or_else(|| ApiError::not_found(format!("no value at {p}")))?;
     let binary = req.wants_bjdata();
     h.db.render_value(&mut sub, binary)?;
     Ok(req.reply(200, &sub))

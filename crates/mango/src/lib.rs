@@ -100,6 +100,18 @@ impl Selector {
         }
     }
 
+    /// [`Selector::matches`] on a document that is not built: `get` gives the value at a
+    /// field path (`None`: missing), e.g. read lazily from encoded bytes.
+    pub fn matches_with(&self, get: &mut dyn FnMut(&[String]) -> Option<JValue>) -> bool {
+        match self {
+            Selector::And(s) => s.iter().all(|x| x.matches_with(get)),
+            Selector::Or(s) => s.iter().any(|x| x.matches_with(get)),
+            Selector::Nor(s) => !s.iter().any(|x| x.matches_with(get)),
+            Selector::Not(s) => !s.matches_with(get),
+            Selector::Field(path, c) => c.matches(get(path).as_ref()),
+        }
+    }
+
     /// The top-level conjuncts: conditions that must all hold (for index selection).
     pub fn conjuncts(&self) -> Vec<(&[String], &Cond)> {
         let mut out = Vec::new();
@@ -391,6 +403,23 @@ mod tests {
         let s = Selector::parse(&j(r#"{"a":{"$gt":1,"$lt":5},"b":2,"$or":[{"c":1}]}"#)).unwrap();
         let c: Vec<String> = s.conjuncts().iter().map(|(p, _)| p.join(".")).collect();
         assert_eq!(c, ["a", "a", "b"], "$or is not a conjunct");
+    }
+
+    #[test]
+    fn matching_through_a_lookup() {
+        let doc = j(r#"{"a":1,"b":{"c":[1,2]},"d":"x"}"#);
+        for sel in [
+            r#"{"a":1}"#,
+            r#"{"b.c":{"$size":2},"d":{"$gt":"a"}}"#,
+            r#"{"$or":[{"a":2},{"b.c.1":2}]}"#,
+            r#"{"$nor":[{"a":2}]}"#,
+            r#"{"$not":{"a":1}}"#,
+            r#"{"missing":{"$exists":false}}"#,
+        ] {
+            let s = Selector::parse(&j(sel)).unwrap();
+            let lazy = s.matches_with(&mut |p| get(&doc, p).cloned());
+            assert_eq!(lazy, s.matches(&doc), "{sel}");
+        }
     }
 
     #[test]

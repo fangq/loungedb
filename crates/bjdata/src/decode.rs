@@ -512,6 +512,83 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// One step of a path into a value: an object member, or an array item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step<'s> {
+    Key(&'s str),
+    Index(usize),
+}
+
+/// The value at a path, decoding only that value: other members and items are skipped where
+/// they lie, as JSON-Mmap reads one member of a large document. `Ok(None)` when the path
+/// leads nowhere (a missing member, an index past the end, a step into a scalar). A key step
+/// on an array tries the key as an index, as CouchDB's field paths do. Typed (`$`)
+/// containers are decoded whole when a path goes through them.
+pub fn get_path(bytes: &[u8], path: &[Step<'_>], o: &ReadOptions) -> Result<Option<JValue>, Error> {
+    let mut r = Reader::new(bytes, 0, o);
+    for (i, step) in path.iter().enumerate() {
+        r.skip_noop();
+        let found = match (r.peek()?, step) {
+            (b'{', Step::Key(k)) => r.seek_member(k)?,
+            (b'[', Step::Index(n)) => r.seek_item(*n)?,
+            (b'[', Step::Key(k)) => match k.parse::<usize>() {
+                Ok(n) => r.seek_item(n)?,
+                Err(_) => Seek::Missing,
+            },
+            _ => Seek::Missing,
+        };
+        match found {
+            Seek::Here => {}
+            Seek::Missing => return Ok(None),
+            // a typed container: the rest of the path (this step too) in its decoded value
+            Seek::Whole(v) => return Ok(walk(Some(v), &path[i..])),
+        }
+    }
+    r.skip_noop();
+    Ok(Some(r.value()?))
+}
+
+/// Where a step of [`get_path`] led.
+enum Seek {
+    /// The reader is at the value.
+    Here,
+    /// A typed container, decoded.
+    Whole(JValue),
+    Missing,
+}
+
+fn walk(v: Option<JValue>, path: &[Step<'_>]) -> Option<JValue> {
+    let mut cur = v?;
+    for step in path {
+        cur = match (cur, step) {
+            (JValue::Object(mut o), Step::Key(k)) => o.shift_remove(*k)?,
+            (JValue::Array(mut a), Step::Index(n)) if *n < a.len() => a.swap_remove(*n),
+            (JValue::Array(mut a), Step::Key(k)) => {
+                let n: usize = k.parse().ok()?;
+                if n >= a.len() {
+                    return None;
+                }
+                a.swap_remove(n)
+            }
+            (JValue::NdArray(a), step) => {
+                let n = match step {
+                    Step::Index(n) => *n,
+                    Step::Key(k) => k.parse().ok()?,
+                };
+                let JValue::Array(mut items) = a.to_nested()? else {
+                    return None;
+                };
+                if n >= items.len() {
+                    return None;
+                }
+                items.swap_remove(n)
+            }
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
 /// Skips one value at `*at` without building it, and returns its byte range (after leading
 /// no-ops). This is a full syntax check, as jdai's `skip_bjdata`.
 pub fn skip(bytes: &[u8], at: &mut usize, o: &ReadOptions) -> Result<std::ops::Range<usize>, Error> {
@@ -524,6 +601,73 @@ pub fn skip(bytes: &[u8], at: &mut usize, o: &ReadOptions) -> Result<std::ops::R
 }
 
 impl Reader<'_> {
+    /// At an object: moves to the value of member `key`.
+    fn seek_member(&mut self, key: &str) -> Result<Seek, Error> {
+        let start = self.at;
+        self.at += 1;
+        if self.peek()? == b'$' {
+            self.at = start;
+            return Ok(Seek::Whole(self.value()?));
+        }
+        if self.peek()? == b'#' {
+            self.at += 1;
+            let k = self.count()?;
+            if k > self.remaining() as u64 {
+                return self.bad("a count larger than the data");
+            }
+            for _ in 0..k {
+                if self.member_key(false)? == key {
+                    return Ok(Seek::Here);
+                }
+                self.skip_value()?;
+            }
+            return Ok(Seek::Missing);
+        }
+        loop {
+            self.skip_noop();
+            if self.peek()? == b'}' {
+                return Ok(Seek::Missing);
+            }
+            if self.member_key(false)? == key {
+                return Ok(Seek::Here);
+            }
+            self.skip_value()?;
+        }
+    }
+
+    /// At an array: moves to item `n`.
+    fn seek_item(&mut self, n: usize) -> Result<Seek, Error> {
+        let start = self.at;
+        self.at += 1;
+        if self.peek()? == b'$' {
+            self.at = start;
+            return Ok(Seek::Whole(self.value()?));
+        }
+        if self.peek()? == b'#' {
+            self.at += 1;
+            let k = self.count()?;
+            if n as u64 >= k {
+                return Ok(Seek::Missing);
+            }
+            for _ in 0..n {
+                self.skip_value()?;
+            }
+            return Ok(Seek::Here);
+        }
+        let mut i = 0;
+        loop {
+            self.skip_noop();
+            if self.peek()? == b']' {
+                return Ok(Seek::Missing);
+            }
+            if i == n {
+                return Ok(Seek::Here);
+            }
+            self.skip_value()?;
+            i += 1;
+        }
+    }
+
     fn skip_value(&mut self) -> Result<(), Error> {
         self.skip_noop();
         self.depth += 1;

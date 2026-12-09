@@ -251,6 +251,41 @@ impl StoredBody {
         Ok(out)
     }
 
+    /// The BJData of the fields alone, without decoding them (a compressed body is
+    /// decompressed): for reading single members lazily.
+    pub fn fields_bytes(b: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, Error> {
+        use std::borrow::Cow;
+        let bad = |e: &str| Error::Corrupt(e.to_string());
+        match b.first() {
+            Some(1) => Ok(Cow::Borrowed(&b[1..])),
+            Some(2) => {
+                let mut r = ByteReader { b, at: 1 };
+                let n = r.varint()? as usize;
+                let at = r.at;
+                if at + n > b.len() {
+                    return Err(bad("a short body"));
+                }
+                Ok(Cow::Borrowed(&b[at..at + n]))
+            }
+            Some(3) => {
+                let mut r = ByteReader { b, at: 1 };
+                let n = r.varint()? as usize;
+                if n > crate::atts::MAX_BODY {
+                    return Err(bad("a compressed body too large"));
+                }
+                let plain = zstd::bulk::decompress(&b[r.at..], n).map_err(|e| Error::Corrupt(e.to_string()))?;
+                let mut r = ByteReader { b: &plain, at: 0 };
+                let n = r.varint()? as usize;
+                let at = r.at;
+                if at + n > plain.len() {
+                    return Err(bad("a short compressed body"));
+                }
+                Ok(Cow::Owned(plain[at..at + n].to_vec()))
+            }
+            _ => Err(bad("unknown body version")),
+        }
+    }
+
     pub fn decode(b: &[u8]) -> Result<StoredBody, Error> {
         let bad = |e: String| Error::Corrupt(e);
         let object = |bytes: &[u8]| match lounge_bjdata::decode(bytes) {

@@ -3,7 +3,7 @@
 
 use std::ops::Bound;
 
-use lounge_jvalue::Object;
+use lounge_jvalue::{JValue, Object};
 use lounge_revtree::keytree;
 use lounge_revtree::Rev;
 use lounge_storage::Reader;
@@ -226,30 +226,20 @@ impl Database {
         })
     }
 
-    /// The live documents of an id range, in id order (or reverse), in one read: for each, its
-    /// id, winning revision and stored fields, as stored (JData payloads stay references,
-    /// nothing is added): for filtering many documents before rendering the few wanted.
-    /// Stops when `f` returns false.
-    pub fn scan_docs(
+    /// The live documents of an id range given in listing order (`end` with whether it is
+    /// included), in one read, without decoding their bodies: for each, its id, winning
+    /// revision and the BJData of its stored fields (JData payloads stay references), to read
+    /// the members needed with `lounge_bjdata::get_path`, e.g. to filter many documents
+    /// before rendering the few wanted. Stops when `f` returns false.
+    pub fn scan_docs_raw(
         &self,
         start: Option<&str>,
         end: Option<(&str, bool)>,
         descending: bool,
-        f: &mut dyn FnMut(String, Rev, Object) -> bool,
+        f: &mut dyn FnMut(String, Rev, &[u8]) -> bool,
     ) -> Result<(), Error> {
         let r = self.store().read()?;
-        fn lo_hi(k: Option<&str>, inc: bool) -> Bound<&[u8]> {
-            match k {
-                None => Bound::Unbounded,
-                Some(k) if inc => Bound::Included(k.as_bytes()),
-                Some(k) => Bound::Excluded(k.as_bytes()),
-            }
-        }
-        let (lo, hi) = if descending {
-            (lo_hi(end.map(|e| e.0), end.is_none_or(|e| e.1)), lo_hi(start, true))
-        } else {
-            (lo_hi(start, true), lo_hi(end.map(|e| e.0), end.is_none_or(|e| e.1)))
-        };
+        let (lo, hi) = id_bounds(start, end, descending);
         let mut err = None;
         r.scan(BY_ID, lo, hi, descending, &mut |k, v| {
             match FullDocInfo::peek_deleted(v) {
@@ -261,16 +251,19 @@ impl Database {
                 }
             }
             let id = String::from_utf8_lossy(k).into_owned();
-            let step = || -> Result<Option<(Rev, Object)>, Error> {
+            let step = || -> Result<Option<(Rev, Vec<u8>)>, Error> {
                 let info = FullDocInfo::decode(&id, v)?;
                 let Some((rev, _)) = info.winner() else { return Ok(None) };
-                let Some(bytes) = r.get(BODIES, &body_key(&id, &rev))? else {
-                    return Ok(None);
-                };
-                Ok(Some((rev, StoredBody::decode(&bytes)?.fields)))
+                Ok(r.get(BODIES, &body_key(&id, &rev))?.map(|b| (rev, b)))
             };
             match step() {
-                Ok(Some((rev, fields))) => f(id, rev, fields),
+                Ok(Some((rev, body))) => match StoredBody::fields_bytes(&body) {
+                    Ok(fields) => f(id, rev, &fields),
+                    Err(e) => {
+                        err = Some(e);
+                        false
+                    }
+                },
                 Ok(None) => true,
                 Err(e) => {
                     err = Some(e);
@@ -402,6 +395,32 @@ impl Database {
         Ok(read_rev(&r, &info, &rev)?.ok_or(Error::NotFound("missing"))?.0)
     }
 
+    /// One member of a document's fields (of the winner, or of `rev`), read from the stored
+    /// bytes without decoding the rest (JData payloads stay references: render them with
+    /// [`Database::render_value`]). `Ok(None)` when the path leads nowhere; the document
+    /// itself must exist, as for [`Database::get_doc`].
+    pub fn get_path(
+        &self,
+        id: &str,
+        rev: Option<&Rev>,
+        path: &[lounge_bjdata::Step<'_>],
+    ) -> Result<Option<JValue>, Error> {
+        let r = self.store().read()?;
+        let info = load_info(&r, id)?.ok_or(Error::NotFound("missing"))?;
+        let rev = match rev {
+            Some(r) => r.clone(),
+            None => match info.winner() {
+                Some((_, true)) => return Err(Error::NotFound("deleted")),
+                Some((w, false)) => w,
+                None => return Err(Error::NotFound("missing")),
+            },
+        };
+        let bytes = r.get(BODIES, &body_key(id, &rev))?.ok_or(Error::NotFound("missing"))?;
+        let fields = StoredBody::fields_bytes(&bytes)?;
+        lounge_bjdata::get_path(&fields, path, &lounge_bjdata::ReadOptions::default())
+            .map_err(|e| Error::Corrupt(e.to_string()))
+    }
+
     /// An attachment of the winner (or of `rev`).
     pub fn attachment(&self, id: &str, rev: Option<&Rev>, name: &str) -> Result<StoredAtt, Error> {
         let doc = self.get_doc(id, rev)?;
@@ -511,5 +530,26 @@ impl Database {
             missing,
             possible_ancestors,
         })
+    }
+}
+
+/// The by_id bounds of an id range given in listing order (`end` with whether it is included).
+fn id_bounds<'a>(
+    start: Option<&'a str>,
+    end: Option<(&'a str, bool)>,
+    descending: bool,
+) -> (Bound<&'a [u8]>, Bound<&'a [u8]>) {
+    fn lo_hi(k: Option<&str>, inc: bool) -> Bound<&[u8]> {
+        match k {
+            None => Bound::Unbounded,
+            Some(k) if inc => Bound::Included(k.as_bytes()),
+            Some(k) => Bound::Excluded(k.as_bytes()),
+        }
+    }
+    let end_inc = end.is_none_or(|e| e.1);
+    if descending {
+        (lo_hi(end.map(|e| e.0), end_inc), lo_hi(start, true))
+    } else {
+        (lo_hi(start, true), lo_hi(end.map(|e| e.0), end_inc))
     }
 }

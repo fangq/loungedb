@@ -737,11 +737,12 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
             }
             // the stored fields are matched as they are; only matches are rendered
             let mut failed = None;
-            h.db.scan_docs(
+            let ro = lounge_bjdata::ReadOptions::default();
+            h.db.scan_docs_raw(
                 first.as_deref(),
                 last.as_ref().map(|(e, inc)| (e.as_str(), *inc)),
                 *descending,
-                &mut |id, rev, mut fields| {
+                &mut |id, rev, fields| {
                     if skip_first.take().is_some_and(|x| x == id) {
                         return true;
                     }
@@ -751,9 +752,19 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                     }
                     keys_examined += 1;
                     docs_examined += 1;
-                    fields.insert("_id".into(), s(&id));
-                    fields.insert("_rev".into(), s(rev.to_string()));
-                    if !f.selector.matches(&JValue::Object(fields)) {
+                    // only the members the selector names are read from the stored bytes
+                    let mut lookup = |path: &[String]| -> Option<JValue> {
+                        match path {
+                            [p] if p == "_id" => Some(s(&id)),
+                            [p] if p == "_rev" => Some(s(rev.to_string())),
+                            _ => {
+                                let steps: Vec<lounge_bjdata::Step> =
+                                    path.iter().map(|p| lounge_bjdata::Step::Key(p)).collect();
+                                lounge_bjdata::get_path(fields, &steps, &ro).ok().flatten()
+                            }
+                        }
+                    };
+                    if !f.selector.matches_with(&mut lookup) {
                         return true;
                     }
                     match h.db.open_doc(&id, &o) {

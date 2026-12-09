@@ -156,3 +156,101 @@ fn encoder_corners() {
     let out = encode(&JValue::NdArray(Box::new(empty)), &o).unwrap();
     assert!(decode(&out).is_ok());
 }
+
+/// Every path of a value (and a few that lead nowhere).
+fn paths(v: &serde_json::Value, prefix: Vec<String>, out: &mut Vec<Vec<String>>) {
+    out.push(prefix.clone());
+    let mut p = prefix.clone();
+    p.push("nope".into());
+    out.push(p);
+    match v {
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                let mut p = prefix.clone();
+                p.push(k.clone());
+                paths(x, p, out);
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                let mut p = prefix.clone();
+                p.push(i.to_string());
+                paths(x, p, out);
+            }
+            let mut p = prefix.clone();
+            p.push(a.len().to_string());
+            out.push(p);
+        }
+        _ => {}
+    }
+}
+
+fn reference(v: &JValue, path: &[String]) -> Option<JValue> {
+    let mut cur = v.clone();
+    for p in path {
+        cur = match cur {
+            JValue::Object(o) => o.get(p.as_str())?.clone(),
+            JValue::Array(a) => a.get(p.parse::<usize>().ok()?)?.clone(),
+            JValue::NdArray(a) => match a.to_nested()? {
+                JValue::Array(items) => items.get(p.parse::<usize>().ok()?)?.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+#[test]
+fn lazy_paths_agree_with_decoding() {
+    let doc = json!({
+        "a": 1, "s": "text", "n": null, "nest": {"x": [1, 2, {"y": "z"}], "e": {}, "l": []},
+        "nums": [1, 2, 3, 4], "mat": [[1, 2], [3, 4]], "f": [1.5, 2.5], "mixed": [1, "a", null, [true]],
+        "big": {"k0": 0, "k1": 1, "k2": {"deep": {"deeper": [0, {"x": 1}]}}}
+    });
+    let mut all = Vec::new();
+    paths(&doc, Vec::new(), &mut all);
+    let v: JValue = doc.into();
+    let o = ReadOptions::default();
+    for opts in [
+        WriteOptions::storage(),
+        WriteOptions::jdai_default(),
+        WriteOptions::jdai_compact(),
+    ] {
+        let bytes = encode(&v, &opts).unwrap();
+        let decoded = decode(&bytes).unwrap();
+        for p in &all {
+            let steps: Vec<lounge_bjdata::Step> = p.iter().map(|s| lounge_bjdata::Step::Key(s)).collect();
+            let got = lounge_bjdata::get_path(&bytes, &steps, &o).unwrap();
+            let want = reference(&decoded, p);
+            assert_eq!(
+                got.as_ref().map(|x| x.to_json_string()),
+                want.as_ref().map(|x| x.to_json_string()),
+                "{p:?}"
+            );
+        }
+        // index steps
+        let got = lounge_bjdata::get_path(
+            &bytes,
+            &[lounge_bjdata::Step::Key("nums"), lounge_bjdata::Step::Index(2)],
+            &o,
+        )
+        .unwrap();
+        assert_eq!(got.map(|x| x.to_json_string()), Some("3".into()));
+        assert_eq!(
+            lounge_bjdata::get_path(&bytes, &[lounge_bjdata::Step::Index(0)], &o).unwrap(),
+            None
+        );
+    }
+    // counted containers, and damaged data
+    let counted = b"{#U\x02U\x01ai\x01U\x01b[#U\x02i\x07i\x08";
+    let s = |k| lounge_bjdata::Step::Key(k);
+    assert_eq!(
+        lounge_bjdata::get_path(counted, &[s("b"), s("1")], &o).unwrap(),
+        Some(JValue::Int(8))
+    );
+    assert_eq!(lounge_bjdata::get_path(counted, &[s("b"), s("2")], &o).unwrap(), None);
+    assert_eq!(lounge_bjdata::get_path(counted, &[s("c")], &o).unwrap(), None);
+    assert!(lounge_bjdata::get_path(b"{U\x01a", &[s("b")], &o).is_err());
+    assert!(lounge_bjdata::get_path(b"{#U\x09U\x01a", &[s("b")], &o).is_err());
+}
