@@ -232,6 +232,35 @@ fn lockout_count(couch: &Couch, name: &str) {
     e.0 += 1;
 }
 
+/// A `_session` answer: `status`, or a 302 to the `?next=`/`?fail=` path when given; never
+/// cached (`Cache-Control: no-store`), with the cookie set or cleared.
+fn redirected(
+    couch: &Couch,
+    req: &Req,
+    param: &str,
+    status: u16,
+    body: &JValue,
+    cookie: HeaderValue,
+) -> Result<Response, ApiError> {
+    let to = match req.param(param) {
+        None => None,
+        // couch_httpd:validate_uri/1 refuses what uri_string cannot parse; a path on this
+        // server only (absolute_uri puts the host before it)
+        Some(p) if p.chars().any(|c| c.is_control() || c == ' ') || !p.starts_with('/') => {
+            return Err(ApiError::bad_request("invalid URI"));
+        }
+        Some(p) => Some(crate::api::absolute_uri(couch, req, p).ok_or_else(|| ApiError::bad_request("invalid URI"))?),
+    };
+    let mut r = json(if to.is_some() { 302 } else { status }, body);
+    let h = r.headers_mut();
+    h.insert(header::SET_COOKIE, cookie);
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(loc) = to {
+        h.insert(header::LOCATION, loc);
+    }
+    Ok(r)
+}
+
 fn cookie_header(value: &str, max_age: u64) -> HeaderValue {
     HeaderValue::from_str(&format!(
         "AuthSession={value}; Version=1; Path=/; Max-Age={max_age}; HttpOnly"
@@ -295,26 +324,30 @@ pub fn session(couch: &Couch, req: &Req, via: Via) -> Result<Response, ApiError>
                     get("password"),
                 )
             };
-            let k = check_password(couch, &name, &pass).ok_or_else(incorrect)?;
-            let mut r = json(
-                200,
-                &obj(vec![
-                    ("ok", JValue::Bool(true)),
-                    ("name", s(&name)),
-                    ("roles", JValue::Array(k.user.roles.iter().map(s).collect())),
-                ]),
-            );
-            r.headers_mut().insert(
-                header::SET_COOKIE,
-                cookie_header(&make_cookie(couch, &name, &k.salt, now()), SESSION_SECONDS),
-            );
-            Ok(r)
+            let Some(k) = check_password(couch, &name, &pass) else {
+                // couch_httpd_auth: the cookie cleared, and to ?fail= when given
+                let body = obj(vec![
+                    ("error", s("unauthorized")),
+                    ("reason", s("Name or password is incorrect.")),
+                ]);
+                return redirected(couch, req, "fail", 401, &body, cookie_header("", 0));
+            };
+            let body = obj(vec![
+                ("ok", JValue::Bool(true)),
+                ("name", s(&name)),
+                ("roles", JValue::Array(k.user.roles.iter().map(s).collect())),
+            ]);
+            let cookie = cookie_header(&make_cookie(couch, &name, &k.salt, now()), SESSION_SECONDS);
+            redirected(couch, req, "next", 200, &body, cookie)
         }
-        Method::DELETE => {
-            let mut r = json(200, &obj(vec![("ok", JValue::Bool(true))]));
-            r.headers_mut().insert(header::SET_COOKIE, cookie_header("", 0));
-            Ok(r)
-        }
+        Method::DELETE => redirected(
+            couch,
+            req,
+            "next",
+            200,
+            &obj(vec![("ok", JValue::Bool(true))]),
+            cookie_header("", 0),
+        ),
         _ => Err(ApiError::method_not_allowed("GET,HEAD,POST,DELETE")),
     }
 }

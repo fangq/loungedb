@@ -364,6 +364,17 @@ async fn databases_documents_and_ids() {
             .0,
         200
     );
+    let weak = format!("W/{etag}");
+    assert_eq!(
+        t.req("GET", "/a/x", &[("if-none-match", &weak)], Vec::new()).await.0,
+        304
+    );
+    assert_eq!(
+        t.req("GET", "/a/x", &[("if-none-match", "\"other\"")], Vec::new())
+            .await
+            .0,
+        200
+    );
     // the rev in the body against If-Match
     let rev = etag.trim_matches('"');
     let (s, v) = t
@@ -920,4 +931,33 @@ async fn encoded_attachments_replicate_as_stored() {
     );
     let (_, _, body) = t.req("GET", "/dst/d/t.txt", &[], Vec::new()).await;
     assert_eq!(body, text.as_bytes());
+}
+
+#[tokio::test]
+async fn session_redirects() {
+    let t = T::new();
+    let form = |pw: &str| format!("name=adm&password={pw}").into_bytes();
+    let ct = [
+        ("content-type", "application/x-www-form-urlencoded"),
+        ("authorization", ""),
+        ("host", "h"),
+    ];
+    let (s, h, _) = t.req("POST", "/_session?next=/_up", &ct, form("pass")).await;
+    assert_eq!((s, h["location"].to_str().unwrap()), (302, "http://h/_up"));
+    assert_eq!(h["cache-control"], "no-store");
+    let c = h["set-cookie"].to_str().unwrap();
+    assert!(c.starts_with("AuthSession=") && !c.starts_with("AuthSession=;"), "{c}");
+    let (s, h, b) = t.req("POST", "/_session?fail=/_up", &ct, form("bad")).await;
+    assert_eq!((s, h["location"].to_str().unwrap()), (302, "http://h/_up"));
+    assert!(String::from_utf8_lossy(&b).contains("unauthorized"));
+    let (s, _, _) = t.req("POST", "/_session", &ct, form("bad")).await;
+    assert_eq!(s, 401);
+    let (s, _, _) = t.req("POST", "/_session?next=/_up%0D", &ct, form("pass")).await;
+    assert_eq!(s, 400);
+    let (s, _, _) = t
+        .req("POST", "/_session?next=http://elsewhere/", &ct, form("pass"))
+        .await;
+    assert_eq!(s, 400);
+    let (s, h, _) = t.req("DELETE", "/_session?next=/", &[("host", "h")], Vec::new()).await;
+    assert_eq!((s, h["location"].to_str().unwrap()), (302, "http://h/"));
 }

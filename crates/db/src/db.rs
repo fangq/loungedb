@@ -565,7 +565,8 @@ pub(crate) fn doc_json(
     if o.local_seq {
         out.insert("_local_seq".into(), JValue::Int(info.seq as i64));
     }
-    if o.conflicts || o.deleted_conflicts {
+    // a tree with one leaf has no conflicts: no need to sort them out
+    if (o.conflicts || o.deleted_conflicts) && keytree::count_leafs(&info.tree) > 1 {
         let leaves = info.leaves();
         let list = |deleted: bool| -> Vec<JValue> {
             leaves

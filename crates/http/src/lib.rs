@@ -93,7 +93,7 @@ fn jsonp_callback(couch: &Couch, request: &Request) -> Option<Result<String, Api
     if form_urlencoded::parse(query).any(|(k, v)| k == "feed" && (v == "continuous" || v == "eventsource")) {
         return None;
     }
-    if !node::setting_bool(couch, "chttpd", "allow_jsonp", false) {
+    if !node::hot(couch).allow_jsonp {
         return None;
     }
     let ok = cb
@@ -166,9 +166,8 @@ async fn handle_inner(
     as_user: Option<lounge_auth::UserCtx>,
 ) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
-    let limit = node::setting(&couch, "chttpd", "max_http_request_size")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(couch.config.max_http_request_size);
+    let hot = node::hot(&couch);
+    let limit = hot.max_request.unwrap_or(couch.config.max_http_request_size);
     let body = axum::body::to_bytes(Body::new(body), limit)
         .await
         .map_err(|_| ApiError::new(413, "too_large", "the request entity is too large"))?;
@@ -197,10 +196,7 @@ async fn handle_inner(
     };
     let req = Req {
         method,
-        path: split_path(
-            parts.uri.path(),
-            node::setting_bool(&couch, "chttpd", "decode_plus_to_space", true),
-        ),
+        path: split_path(parts.uri.path(), hot.decode_plus),
         query,
         headers: parts.headers,
         body,

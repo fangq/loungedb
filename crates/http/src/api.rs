@@ -683,7 +683,14 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
     let rev = d.get("_rev").and_then(JValue::as_str).unwrap_or_default().to_string();
     // the plain document's ETag is its revision (chttpd_db:db_doc_req/3, etag_respond)
     let plain = req.query.iter().all(|(k, _)| k == "rev");
-    if plain && req.header("if-none-match").map(|v| v.trim()) == Some(format!("\"{rev}\"").as_str()) {
+    // a weak ETag (W/"...") matches too, as in couch_httpd:etag_match/2
+    let tag = format!("\"{rev}\"");
+    let matches = req.header("if-none-match").is_some_and(|v| {
+        v.split(',')
+            .map(|t| t.trim())
+            .any(|t| t == tag || t.strip_prefix("W/") == Some(tag.as_str()) || t == "*")
+    });
+    if plain && matches {
         let mut r = raw(304, "application/json", Vec::new());
         r.headers_mut()
             .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));

@@ -150,7 +150,7 @@ impl Couch {
             vdus: Mutex::new(HashMap::new()),
             replicator: lounge_replicator::Scheduler::new(),
             me: std::sync::Weak::new(),
-            node_config: crate::node::NodeConfig(Mutex::new(None)),
+            node_config: crate::node::NodeConfig::new(),
             started: std::time::Instant::now(),
         };
         // kept in the data directory, so they survive restarts
@@ -197,15 +197,13 @@ impl Couch {
     /// The database of users (`[chttpd_auth] authentication_db`, or the older
     /// `[couch_httpd_auth]` one; `_users` by default).
     pub fn users_db(&self) -> String {
-        crate::node::setting(self, "chttpd_auth", "authentication_db")
-            .or_else(|| crate::node::setting(self, "couch_httpd_auth", "authentication_db"))
-            .unwrap_or_else(|| lounge_auth::users::DB.to_string())
+        crate::node::hot(self).users_db.clone()
     }
 
     /// Whether a database gets the users rules (`fabric_util:is_users_db/1`): the
     /// authentication database, or one whose last path segment is `_users`.
     pub fn is_users_db(&self, name: &str) -> bool {
-        name == self.users_db() || name.rsplit('/').next() == Some(lounge_auth::users::DB)
+        name.rsplit('/').next() == Some(lounge_auth::users::DB) || name == crate::node::hot(self).users_db
     }
 
     /// Makes sure an authentication database has `_design/_auth` with the users validation

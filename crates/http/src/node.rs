@@ -5,7 +5,7 @@
 //! since; values that the server reads at startup only take effect on a restart.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use axum::http::Method;
 use lounge_jvalue::{JValue, Object};
@@ -57,7 +57,64 @@ pub fn initial(couch: &Couch) -> Ini {
 }
 
 /// The runtime configuration.
-pub struct NodeConfig(pub Mutex<Option<Ini>>);
+pub struct NodeConfig(pub Mutex<Option<Ini>>, pub std::sync::RwLock<Option<Arc<Hot>>>);
+
+impl NodeConfig {
+    pub fn new() -> NodeConfig {
+        NodeConfig(Mutex::new(None), std::sync::RwLock::new(None))
+    }
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        NodeConfig::new()
+    }
+}
+
+/// The settings every request reads, made again only after the configuration changes.
+pub struct Hot {
+    /// `[chttpd] decode_plus_to_space` (true).
+    pub decode_plus: bool,
+    /// `[chttpd] max_http_request_size`, when set at runtime.
+    pub max_request: Option<usize>,
+    /// `[chttpd] allow_jsonp` (false).
+    pub allow_jsonp: bool,
+    /// The authentication database.
+    pub users_db: String,
+    /// Any admin: else admin party.
+    pub has_admins: bool,
+}
+
+/// The settings changed: the hot ones are made again when next read.
+fn invalidate(couch: &Couch) {
+    *couch.node_config.1.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The current [`Hot`] settings.
+pub fn hot(couch: &Couch) -> Arc<Hot> {
+    if let Some(h) = couch.node_config.1.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return h.clone();
+    }
+    let h = with_ini(couch, |ini| {
+        let get = |s: &str, k: &str| ini.get(s).and_then(|m| m.get(k)).cloned();
+        let flag = |s: &str, k: &str, d: bool| match get(s, k).as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => d,
+        };
+        Arc::new(Hot {
+            decode_plus: flag("chttpd", "decode_plus_to_space", true),
+            max_request: get("chttpd", "max_http_request_size").and_then(|v| v.parse().ok()),
+            allow_jsonp: flag("chttpd", "allow_jsonp", false),
+            users_db: get("chttpd_auth", "authentication_db")
+                .or_else(|| get("couch_httpd_auth", "authentication_db"))
+                .unwrap_or_else(|| lounge_auth::users::DB.to_string()),
+            has_admins: ini.get("admins").is_some_and(|m| !m.is_empty()),
+        })
+    });
+    *couch.node_config.1.write().unwrap_or_else(|e| e.into_inner()) = Some(h.clone());
+    h
+}
 
 fn with_ini<T>(couch: &Couch, f: impl FnOnce(&mut Ini) -> T) -> T {
     let mut g = couch.node_config.0.lock().expect("config lock");
@@ -70,15 +127,6 @@ fn with_ini<T>(couch: &Couch, f: impl FnOnce(&mut Ini) -> T) -> T {
 /// A runtime setting (`/_node/_local/_config/{section}/{key}`).
 pub fn setting(couch: &Couch, section: &str, key: &str) -> Option<String> {
     with_ini(couch, |ini| ini.get(section).and_then(|m| m.get(key)).cloned())
-}
-
-/// A boolean runtime setting, `default` when unset or not `true`/`false`.
-pub fn setting_bool(couch: &Couch, section: &str, key: &str, default: bool) -> bool {
-    match setting(couch, section, key).as_deref() {
-        Some("true") => true,
-        Some("false") => false,
-        _ => default,
-    }
 }
 
 /// What `[admins]` holds for a name now: `None` when it is not an admin (never was, or deleted
@@ -98,7 +146,7 @@ pub fn admin_entry(couch: &Couch, name: &str) -> Option<String> {
 
 /// Whether there is any admin (else "admin party").
 pub fn has_admins(couch: &Couch) -> bool {
-    with_ini(couch, |ini| ini.get("admins").is_some_and(|m| !m.is_empty()))
+    hot(couch).has_admins
 }
 
 /// Sections the HTTP API may not change (`couch_util:check_config_blacklist/1`).
@@ -222,10 +270,12 @@ fn config(couch: &Couch, path: &[&str], req: &Req) -> ApiResult {
                     .or_default()
                     .insert(key.to_string(), v.to_string())
             });
+            invalidate(couch);
             Ok(json(200, &s(old.unwrap_or_default())))
         }
         (Method::DELETE, [sec, key]) => {
             let old = with_ini(couch, |ini| ini.get_mut(*sec).and_then(|m| m.remove(*key)));
+            invalidate(couch);
             match old {
                 Some(v) => Ok(json(200, &s(v))),
                 None => Err(ApiError::not_found("unknown_config_value")),
