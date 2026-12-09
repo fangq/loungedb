@@ -490,27 +490,30 @@ fn parse_find(req: &Req) -> Result<Find, ApiError> {
         ),
         Some(_) => return Err(mango_error(400, "invalid_param", "fields must be a list of strings")),
     };
+    // mango_opts:validate_use_index/1: "ddoc", "ddoc/name", [ddoc] or [ddoc, name]
+    let bad_index = || mango_error(400, "invalid_param", "use_index must be a ddoc or [ddoc, name]");
     let use_index = match body.get("use_index") {
         None | Some(JValue::Null) => None,
-        Some(JValue::Str(d)) => Some((d.to_string(), None)),
+        Some(JValue::Str(d)) => {
+            let (prefix, rest) = match d.strip_prefix("_design/") {
+                Some(r) => ("_design/", r),
+                None => ("", &**d),
+            };
+            let parts: Vec<&str> = rest.split('/').collect();
+            match parts.as_slice() {
+                [""] => None,
+                [a] => Some((format!("{prefix}{a}"), None)),
+                [a, b] => Some((format!("{prefix}{a}"), Some(b.to_string()))),
+                _ => return Err(bad_index()),
+            }
+        }
         Some(JValue::Array(a)) => match a.as_slice() {
+            [] => None,
             [JValue::Str(d)] => Some((d.to_string(), None)),
             [JValue::Str(d), JValue::Str(n)] => Some((d.to_string(), Some(n.to_string()))),
-            _ => {
-                return Err(mango_error(
-                    400,
-                    "invalid_param",
-                    "use_index must be a ddoc or [ddoc, name]",
-                ))
-            }
+            _ => return Err(bad_index()),
         },
-        Some(_) => {
-            return Err(mango_error(
-                400,
-                "invalid_param",
-                "use_index must be a ddoc or [ddoc, name]",
-            ))
-        }
+        Some(_) => return Err(bad_index()),
     };
     let bookmark = match body.get("bookmark").and_then(JValue::as_str) {
         None | Some("nil") | Some("") => None,
@@ -633,9 +636,14 @@ fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
             match found {
                 Some(ix) if usable(&ix) => Some(ix),
                 _ => {
-                    warning = Some(format!(
-                        "{d} was not used because it does not contain a valid index for this query."
-                    ));
+                    let msg = match n {
+                        Some(n) => format!("{d}, {n} was not used because it is not a valid index for this query."),
+                        None => format!("{d} was not used because it does not contain a valid index for this query."),
+                    };
+                    if !f.allow_fallback {
+                        return Err(mango_error(400, "no_usable_index", msg));
+                    }
+                    warning = Some(msg);
                     None
                 }
             }
@@ -643,15 +651,24 @@ fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
         None => None,
     };
     let chosen = chosen.or_else(|| {
-        // prefer the index whose leading fields the selector pins down most
-        let score = |ix: &Index| {
-            ix.fields
-                .iter()
-                .take_while(|(fname, _)| conds_on(fname).iter().any(|c| matches!(c, Cond::Eq(_))))
-                .count()
-        };
+        // mango_cursor_view:choose_best_index/1: the index whose leading columns cover most
+        // of the fields the selector has ranges on, then the one with fewer columns, then by
+        // design document and name
+        let ranged: std::collections::HashSet<String> = conj
+            .iter()
+            .filter(|(_, c)| c.range().is_some() || matches!(c, Cond::Exists(true)))
+            .map(|(p, _)| p.join("."))
+            .collect();
+        let prefix = |ix: &Index| ix.fields.iter().take_while(|(f, _)| ranged.contains(f)).count();
         let mut c: Vec<&Index> = all.iter().filter(|ix| usable(ix) && ix.partial.is_none()).collect();
-        c.sort_by_key(|ix| (std::cmp::Reverse(score(ix)), ix.fields.len()));
+        c.sort_by(|a, b| {
+            (ranged.len() - prefix(a), a.fields.len(), &a.ddoc, &a.name).cmp(&(
+                ranged.len() - prefix(b),
+                b.fields.len(),
+                &b.ddoc,
+                &b.name,
+            ))
+        });
         c.first().map(|ix| (*ix).clone())
     });
     if let Some(ix) = chosen {
@@ -667,11 +684,11 @@ fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
             let (mut lo, mut hi): (Option<(JValue, bool)>, Option<(JValue, bool)>) = (None, None);
             for c in cs {
                 if let Some((l, u)) = c.range() {
-                    if let Some((v, inc)) = l {
-                        lo = Some((v.clone(), inc));
+                    if let Some(l) = l {
+                        lo = Some(l);
                     }
-                    if let Some((v, inc)) = u {
-                        hi = Some((v.clone(), inc));
+                    if let Some(u) = u {
+                        hi = Some(u);
                     }
                 }
             }
@@ -688,6 +705,13 @@ fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
                 descending,
             },
             warning,
+        ));
+    }
+    if !f.allow_fallback && f.selector.fields().iter().any(|n| n != "_id") {
+        return Err(mango_error(
+            400,
+            "no_usable_index",
+            "No index exists for this selector, try indexing by the selector fields.",
         ));
     }
     if f.sort.iter().any(|(s, _)| s != "_id") {
@@ -708,6 +732,10 @@ fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
             Cond::Gt(JValue::Str(v)) | Cond::Gte(JValue::Str(v)) => start = Some(v.to_string()),
             Cond::Lt(JValue::Str(v)) => end = Some((v.to_string(), false)),
             Cond::Lte(JValue::Str(v)) => end = Some((v.to_string(), true)),
+            Cond::BeginsWith(p) => {
+                start = Some(p.clone());
+                end = Some((format!("{p}\u{10FFFF}"), true));
+            }
             _ => {}
         }
     }
@@ -1051,7 +1079,8 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
     };
     // mango_idx_view:covers/2: the fields asked for and selected on, all in the index
     let covering = match (&columns, &f.fields) {
-        (Some(cols), Some(fields)) => {
+        // no fields, or [], is all of them (mango_opts)
+        (Some(cols), Some(fields)) if !fields.is_empty() => {
             let mut needed: Vec<String> = fields.clone();
             needed.extend(f.selector.fields());
             needed.iter().all(|n| n == "_id" || cols.contains(n))

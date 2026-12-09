@@ -368,13 +368,18 @@ impl Cond {
 
     /// For index selection: the key range this condition allows (lower, upper), each with
     /// whether it is inclusive.
-    pub fn range(&self) -> Option<(Option<(&JValue, bool)>, Option<(&JValue, bool)>)> {
+    pub fn range(&self) -> Option<(Option<(JValue, bool)>, Option<(JValue, bool)>)> {
         Some(match self {
-            Cond::Eq(a) => (Some((a, true)), Some((a, true))),
-            Cond::Gt(a) => (Some((a, false)), None),
-            Cond::Gte(a) => (Some((a, true)), None),
-            Cond::Lt(a) => (None, Some((a, false))),
-            Cond::Lte(a) => (None, Some((a, true))),
+            Cond::Eq(a) => (Some((a.clone(), true)), Some((a.clone(), true))),
+            Cond::Gt(a) => (Some((a.clone(), false)), None),
+            Cond::Gte(a) => (Some((a.clone(), true)), None),
+            Cond::Lt(a) => (None, Some((a.clone(), false))),
+            Cond::Lte(a) => (None, Some((a.clone(), true))),
+            // mango_selector_range: [prefix, prefix U+10FFFF]
+            Cond::BeginsWith(p) => (
+                Some((JValue::Str(p.as_str().into()), true)),
+                Some((JValue::Str(format!("{p}\u{10FFFF}").into()), true)),
+            ),
             _ => return None,
         })
     }
