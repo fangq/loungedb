@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use lounge_jvalue::{JValue, Object};
 use lounge_revtree::keytree::{self, MergeResult, TreeValue};
@@ -36,9 +37,9 @@ pub(crate) const BY_ID: Table = Table("by_id");
 pub(crate) const BY_SEQ: Table = Table("by_seq");
 pub(crate) const BODIES: Table = Table("bodies");
 
-const UPDATE_SEQ: &[u8] = b"update_seq";
-const DOC_COUNT: &[u8] = b"doc_count";
-const DOC_DEL_COUNT: &[u8] = b"doc_del_count";
+pub(crate) const UPDATE_SEQ: &[u8] = b"update_seq";
+pub(crate) const DOC_COUNT: &[u8] = b"doc_count";
+pub(crate) const DOC_DEL_COUNT: &[u8] = b"doc_del_count";
 const REVS_LIMIT: &[u8] = b"revs_limit";
 
 /// CouchDB's default `revs_limit`.
@@ -90,10 +91,11 @@ pub struct OpenOptions {
 /// A database.
 pub struct Database {
     name: String,
-    store: Store,
+    /// Shared by transactions; taken exclusively to compact the file.
+    store: RwLock<Store>,
 }
 
-fn u64_be(b: Option<Vec<u8>>) -> u64 {
+pub(crate) fn u64_be(b: Option<Vec<u8>>) -> u64 {
     b.and_then(|v| v.try_into().ok()).map(u64::from_be_bytes).unwrap_or(0)
 }
 
@@ -108,7 +110,7 @@ pub(crate) fn body_key(id: &str, rev: &Rev) -> Vec<u8> {
 }
 
 /// A stored body: a version byte, then the fields as BJData.
-fn encode_body(body: &Object) -> Result<Vec<u8>, Error> {
+pub(crate) fn encode_body(body: &Object) -> Result<Vec<u8>, Error> {
     let mut out = vec![1u8];
     lounge_bjdata::encode_into(
         &JValue::Object(body.clone()),
@@ -119,7 +121,7 @@ fn encode_body(body: &Object) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-fn decode_body(b: &[u8]) -> Result<Object, Error> {
+pub(crate) fn decode_body(b: &[u8]) -> Result<Object, Error> {
     match b.split_first() {
         Some((1, rest)) => match lounge_bjdata::decode(rest) {
             Ok(JValue::Object(o)) => Ok(o),
@@ -165,7 +167,7 @@ impl Database {
     pub fn open(name: &str, path: impl AsRef<Path>) -> Result<Database, Error> {
         Ok(Database {
             name: name.into(),
-            store: Store::open(path)?,
+            store: RwLock::new(Store::open(path)?),
         })
     }
 
@@ -173,7 +175,7 @@ impl Database {
     pub fn in_memory(name: &str) -> Result<Database, Error> {
         Ok(Database {
             name: name.into(),
-            store: Store::in_memory()?,
+            store: RwLock::new(Store::in_memory()?),
         })
     }
 
@@ -181,12 +183,16 @@ impl Database {
         &self.name
     }
 
-    pub(crate) fn store(&self) -> &Store {
-        &self.store
+    pub(crate) fn store(&self) -> RwLockReadGuard<'_, Store> {
+        self.store.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn store_mut(&self) -> RwLockWriteGuard<'_, Store> {
+        self.store.write().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn info(&self) -> Result<DbInfo, Error> {
-        let r = self.store.read()?;
+        let r = self.store().read()?;
         Ok(DbInfo {
             update_seq: u64_be(r.get(META, UPDATE_SEQ)?),
             doc_count: u64_be(r.get(META, DOC_COUNT)?),
@@ -195,7 +201,7 @@ impl Database {
     }
 
     pub fn revs_limit(&self) -> Result<u64, Error> {
-        let r = self.store.read()?;
+        let r = self.store().read()?;
         Ok(r.get(META, REVS_LIMIT)?.map_or(DEFAULT_REVS_LIMIT, |v| u64_be(Some(v))))
     }
 
@@ -203,7 +209,7 @@ impl Database {
         if limit == 0 {
             return Err(Error::BadRequest("revs_limit must be positive".into()));
         }
-        let mut w = self.store.write()?;
+        let mut w = self.store().write()?;
         w.put(META, REVS_LIMIT, &limit.to_be_bytes())?;
         w.commit()?;
         Ok(())
@@ -211,7 +217,7 @@ impl Database {
 
     /// The revision record of a document id.
     pub fn doc_info(&self, id: &str) -> Result<Option<FullDocInfo>, Error> {
-        load_info(&self.store.read()?, id)
+        load_info(&self.store().read()?, id)
     }
 
     // ---- updates ----------------------------------------------------------------------------
@@ -221,7 +227,7 @@ impl Database {
     pub fn update_docs(&self, docs: Vec<Doc>, opts: UpdateOptions) -> Result<Vec<Result<Rev, Error>>, Error> {
         let n = docs.len();
         let mut results: Vec<Option<Result<Rev, Error>>> = vec![None; n];
-        let mut w = self.store.write()?;
+        let mut w = self.store().write()?;
         let revs_limit = w
             .get(META, REVS_LIMIT)?
             .map_or(DEFAULT_REVS_LIMIT, |v| u64_be(Some(v)))
@@ -372,7 +378,7 @@ impl Database {
     /// A document as `GET /{db}/{id}` returns it: the winner (not found when it is deleted), or
     /// the revision asked for (deleted or not, while its body is stored).
     pub fn open_doc(&self, id: &str, o: &OpenOptions) -> Result<Object, Error> {
-        let r = self.store.read()?;
+        let r = self.store().read()?;
         let info = load_info(&r, id)?.ok_or(Error::NotFound("missing"))?;
         let leaves = info.leaves();
         let rev = match &o.rev {
@@ -464,7 +470,7 @@ pub(crate) fn load_info(r: &impl Reader, id: &str) -> Result<Option<FullDocInfo>
 }
 
 /// The revisions of a tree whose bodies are stored.
-fn stored_revs(tree: &DocTree) -> HashSet<Rev> {
+pub(crate) fn stored_revs(tree: &DocTree) -> HashSet<Rev> {
     keytree::fold(tree, HashSet::new(), |mut acc, pos, k, v, _| {
         if v.leaf().is_some() {
             acc.insert(Rev::new(pos, k.clone()));
@@ -684,7 +690,7 @@ fn replicated_merge(tree: &DocTree, revs: &Revs, leaf: &Leaf, revs_only: bool) -
 impl Database {
     /// Every stored document id, in order (deleted ones too).
     pub fn doc_ids(&self) -> Result<Vec<String>, Error> {
-        let r = self.store.read()?;
+        let r = self.store().read()?;
         let mut out = Vec::new();
         r.scan(BY_ID, Bound::Unbounded, Bound::Unbounded, false, &mut |k, _| {
             out.push(String::from_utf8_lossy(k).into_owned());
