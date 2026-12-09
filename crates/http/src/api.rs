@@ -432,10 +432,14 @@ fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
                 o.insert("_rev".into(), s(r.to_string()));
             }
             o.insert("_deleted".into(), JValue::Bool(true));
-            if rev.is_none() && !local {
-                // a missing (or deleted) document is 404, one that is there needs its rev
-                h.db.get_doc(id, None)?;
-                return Err(lounge_db::Error::Conflict.into());
+            if !local {
+                // chttpd_db opens the document first: a missing (or deleted) one is 404, as is
+                // one this user may not read (another user's, in a users database)
+                let mut seen = h.db.open_doc(id, &OpenOptions::default())?;
+                access::after_read(couch, h, req, &mut seen)?;
+                if rev.is_none() {
+                    return Err(lounge_db::Error::Conflict.into());
+                }
             }
             put_doc(couch, h, id, Doc::from_json(JValue::Object(o))?, 0, req, None).map(|r| {
                 let mut r = r;

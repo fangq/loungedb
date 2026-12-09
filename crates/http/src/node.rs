@@ -184,6 +184,8 @@ pub fn node(couch: &Couch, rest: &[&str], req: &Req) -> ApiResult {
 
 fn config(couch: &Couch, path: &[&str], req: &Req) -> ApiResult {
     match (req.method.clone(), path) {
+        (Method::POST, ["_reload"]) => Ok(json(200, &obj(vec![("ok", JValue::Bool(true))]))),
+        (_, ["_reload"]) => Err(ApiError::method_not_allowed("POST")),
         (Method::GET | Method::HEAD, []) => with_ini(couch, |ini| {
             let mut o = Object::new();
             for (k, sec) in ini.iter() {
@@ -200,8 +202,6 @@ fn config(couch: &Couch, path: &[&str], req: &Req) -> ApiResult {
                 None => Err(ApiError::not_found("unknown_config_value")),
             })
         }
-        (Method::POST, ["_reload"]) => Ok(json(200, &obj(vec![("ok", JValue::Bool(true))]))),
-        (_, ["_reload"]) => Err(ApiError::method_not_allowed("POST")),
         (Method::PUT | Method::DELETE, [sec, _]) if READ_ONLY.contains(sec) => Err(ApiError::new(
             403,
             "forbidden",

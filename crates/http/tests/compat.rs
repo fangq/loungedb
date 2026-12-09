@@ -1,0 +1,923 @@
+//! Behaviours found by running CouchDB's own Elixir suite (compat/run-elixir.sh) against
+//! loungedb: request handling (ids, JSONP, method override, `+` in paths, Location), _uuids
+//! algorithms, runtime configuration (admins, lockout, password rules, the users database,
+//! default security), design document checks, view `keys` rules, built-in reduces, Mango
+//! planning and `_explain`, `_index` paging, form uploads and more.
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Request};
+use base64::Engine;
+use http_body_util::BodyExt;
+use lounge_http::{router, Config, Couch};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+struct T {
+    app: axum::Router,
+}
+
+fn basic(name: &str, pass: &str) -> String {
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{name}:{pass}"))
+    )
+}
+
+const ADM: &str = "adm";
+
+impl T {
+    fn new() -> T {
+        let couch = Couch::new(Config {
+            admins: vec![(ADM.into(), "pass".into())],
+            iterations: 5,
+            ..Default::default()
+        })
+        .unwrap();
+        T { app: router(couch) }
+    }
+
+    async fn req(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> (u16, HeaderMap, Vec<u8>) {
+        let mut b = Request::builder().method(method).uri(path);
+        let has = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+        if !has("authorization") {
+            b = b.header("authorization", basic(ADM, "pass"));
+        }
+        if !has("accept") {
+            b = b.header("accept", "application/json");
+        }
+        for (k, v) in headers {
+            if !v.is_empty() {
+                b = b.header(*k, *v);
+            }
+        }
+        let resp = self
+            .app
+            .clone()
+            .oneshot(b.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let h = resp.headers().clone();
+        (status, h, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+    }
+
+    /// A JSON request as the admin (or with the headers given).
+    async fn with(&self, method: &str, path: &str, body: Option<Value>, headers: &[(&str, &str)]) -> (u16, Value) {
+        let mut hs = vec![("content-type", "application/json")];
+        hs.extend_from_slice(headers);
+        let (s, _, b) = self
+            .req(
+                method,
+                path,
+                &hs,
+                body.map_or(Vec::new(), |v| v.to_string().into_bytes()),
+            )
+            .await;
+        (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.with(method, path, body, &[]).await
+    }
+
+    async fn ok(&self, method: &str, path: &str, body: Option<Value>) -> Value {
+        let (s, v) = self.call(method, path, body).await;
+        assert!((200..300).contains(&s), "{method} {path}: {s} {v}");
+        v
+    }
+
+    async fn config(&self, section: &str, key: &str, value: &str) {
+        self.ok(
+            "PUT",
+            &format!("/_node/_local/_config/{section}/{key}"),
+            Some(json!(value)),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn request_ids_override_jsonp_and_paths() {
+    let t = T::new();
+    // a request id is made, or the client's is echoed
+    let (_, h, _) = t.req("GET", "/", &[], Vec::new()).await;
+    assert_eq!(h["x-couch-request-id"].len(), 10);
+    assert_eq!(h["x-couchdb-body-time"], "0");
+    let (_, h, _) = t.req("GET", "/", &[("x-couch-request-id", "abc")], Vec::new()).await;
+    assert_eq!(h["x-couch-request-id"], "abc");
+    // X-HTTP-Method-Override on POST only
+    t.ok("PUT", "/db", None).await;
+    let (s, _) = t
+        .with(
+            "POST",
+            "/db/fnord",
+            Some(json!({"bob": "connie"})),
+            &[("x-http-method-override", "PUT")],
+        )
+        .await;
+    assert_eq!(s, 201);
+    let (s, _) = t
+        .with("GET", "/db/nope", None, &[("x-http-method-override", "PUT")])
+        .await;
+    assert_eq!(s, 404);
+    // JSONP, when allowed; endless feeds are not wrapped
+    let (_, h, b) = t.req("GET", "/db/fnord?callback=cb", &[], Vec::new()).await;
+    assert_eq!(h["content-type"], "application/json");
+    assert!(b.starts_with(b"{"));
+    t.config("chttpd", "allow_jsonp", "true").await;
+    let (_, h, b) = t.req("GET", "/db/fnord?callback=cb", &[], Vec::new()).await;
+    assert_eq!(h["content-type"], "application/javascript");
+    let text = String::from_utf8(b).unwrap();
+    assert!(
+        text.starts_with("/* CouchDB */cb({") && text.ends_with(");\n"),
+        "{text}"
+    );
+    assert_eq!(t.req("GET", "/db/fnord?callback=cb%22", &[], Vec::new()).await.0, 400);
+    let (_, h, _) = t
+        .req("GET", "/db/fnord?callback=cb&feed=continuous", &[], Vec::new())
+        .await;
+    assert_eq!(h["content-type"], "application/json");
+    // a non-JSON response is left alone
+    let (s, _, _) = t
+        .req("PUT", "/db/a/x.txt", &[("content-type", "text/plain")], b"hi".to_vec())
+        .await;
+    assert_eq!(s, 201);
+    let (_, h, _) = t.req("GET", "/db/a/x.txt?callback=cb", &[], Vec::new()).await;
+    assert_ne!(h["content-type"], "application/javascript");
+    // '+' is a space in paths by default, a '+' when turned off
+    let (_, v) = t.call("PUT", "/db/test+doc", Some(json!({}))).await;
+    assert_eq!(v["id"], "test doc");
+    t.config("chttpd", "decode_plus_to_space", "false").await;
+    let (_, v) = t.call("PUT", "/db/test+doc", Some(json!({}))).await;
+    assert_eq!(v["id"], "test+doc");
+    // Location: absolute, from Host or X-Forwarded-Host (or the header configured)
+    let (_, h, _) = t
+        .req(
+            "PUT",
+            "/db/loc",
+            &[("host", "h:1"), ("content-type", "application/json")],
+            b"{}".to_vec(),
+        )
+        .await;
+    assert_eq!(h["location"], "http://h:1/db/loc");
+    let (_, h, _) = t
+        .req(
+            "PUT",
+            "/db/loc2",
+            &[
+                ("x-forwarded-host", "site"),
+                ("x-forwarded-proto", "https"),
+                ("content-type", "application/json"),
+            ],
+            b"{}".to_vec(),
+        )
+        .await;
+    assert_eq!(h["location"], "https://site/db/loc2");
+    t.config("chttpd", "x_forwarded_host", "X-Host").await;
+    let (_, h, _) = t
+        .req(
+            "PUT",
+            "/db/a%0Ab",
+            &[("x-host", "other"), ("content-type", "application/json")],
+            b"{}".to_vec(),
+        )
+        .await;
+    assert_eq!(h["location"], "http://other/db/a%0Ab");
+    // global endpoints have nothing under them
+    assert_eq!(t.call("GET", "/_all_dbs/_all_docs", None).await.0, 404);
+    assert_eq!(t.call("GET", "/_dbs_info/x", None).await.0, 404);
+    // /_node/_local/_versions
+    let v = t.ok("GET", "/_node/_local/_versions", None).await;
+    assert_eq!(v["javascript_engine"]["name"], "quickjs");
+}
+
+#[tokio::test]
+async fn uuid_algorithms() {
+    let t = T::new();
+    let ids = |v: &Value| -> Vec<String> {
+        v["uuids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u.as_str().unwrap().to_string())
+            .collect()
+    };
+    let (_, h, b) = t.req("GET", "/_uuids?count=3", &[], Vec::new()).await;
+    assert_eq!(h["pragma"], "no-cache");
+    assert!(h["cache-control"].to_str().unwrap().contains("no-cache"));
+    assert!(h.contains_key("etag") && h.contains_key("expires"));
+    let v7 = ids(&serde_json::from_slice(&b).unwrap());
+    assert!(v7.iter().all(|u| u.len() == 32 && &u[12..13] == "7"), "{v7:?}");
+    assert_eq!(t.call("GET", "/_uuids?count=x", None).await.0, 400);
+    assert_eq!(t.call("GET", "/_uuids?count=1001", None).await.0, 400);
+    assert_eq!(t.call("POST", "/_uuids", None).await.0, 405);
+    for (alg, check) in [
+        ("random", (|u: &str| u.len() == 32) as fn(&str) -> bool),
+        ("uuid_v4", |u: &str| u.len() == 32 && &u[12..13] == "4"),
+    ] {
+        t.config("uuids", "algorithm", alg).await;
+        let v = ids(&t.ok("GET", "/_uuids?count=5", None).await);
+        assert!(v.iter().all(|u| check(u)), "{alg}: {v:?}");
+    }
+    t.config("uuids", "algorithm", "uuid_v7").await;
+    t.config("uuids", "format", "base_36").await;
+    assert!(ids(&t.ok("GET", "/_uuids", None).await)[0].len() == 25);
+    t.config("uuids", "format", "rfc9562").await;
+    assert_eq!(ids(&t.ok("GET", "/_uuids", None).await)[0].matches('-').count(), 4);
+    // sequential: increasing, with a shared prefix
+    t.config("uuids", "algorithm", "sequential").await;
+    let s = ids(&t.ok("GET", "/_uuids?count=1000", None).await);
+    assert!(s.windows(2).all(|w| w[0] < w[1]));
+    // utc_random and utc_id: time first; utc_id ends with its suffix
+    t.config("uuids", "algorithm", "utc_random").await;
+    let u = ids(&t.ok("GET", "/_uuids?count=100", None).await);
+    assert!(u.windows(2).all(|w| w[0][..14] < w[1][..14]) && u[0].len() == 32);
+    t.config("uuids", "algorithm", "utc_id").await;
+    t.config("uuids", "utc_id_suffix", "frog").await;
+    let u = ids(&t.ok("GET", "/_uuids?count=10", None).await);
+    assert!(u.iter().all(|x| x.len() == 18 && x.ends_with("frog")));
+    assert!(u.windows(2).all(|w| w[0] < w[1]));
+    // and documents POSTed without an id get one of them
+    t.ok("PUT", "/db", None).await;
+    let v = t.ok("POST", "/db", Some(json!({}))).await;
+    assert!(v["id"].as_str().unwrap().ends_with("frog"));
+}
+
+#[tokio::test]
+async fn databases_documents_and_ids() {
+    let t = T::new();
+    for db in ["a", "b", "c", "d"] {
+        t.ok("PUT", &format!("/{db}"), None).await;
+    }
+    let names = |v: Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(t.ok("GET", "/_all_dbs?limit=0", None).await),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(t.ok("GET", "/_all_dbs?startkey=%22b%22&endkey=%22c%22", None).await),
+        ["b", "c"]
+    );
+    let desc = names(
+        t.ok(
+            "GET",
+            "/_all_dbs?descending=true&start_key=%22c%22&end_key=%22b%22",
+            None,
+        )
+        .await,
+    );
+    assert_eq!(desc, ["c", "b"]);
+    assert_eq!(names(t.ok("GET", "/_all_dbs?skip=1&limit=1", None).await).len(), 1);
+    let info = t.ok("GET", "/_dbs_info?startkey=%22c%22", None).await;
+    assert!(info.as_array().unwrap().iter().any(|r| r["key"] == "c"));
+    // DELETE without a rev: missing is 404, existing 409
+    assert_eq!(t.call("DELETE", "/a/nope", None).await.0, 404);
+    t.ok("PUT", "/a/x", Some(json!({}))).await;
+    assert_eq!(t.call("DELETE", "/a/x", None).await.0, 409);
+    // _local ids, other _-ids
+    assert_eq!(
+        t.call("PUT", "/a/_local", Some(json!({}))).await.1["error"],
+        "bad_request"
+    );
+    assert_eq!(t.call("PUT", "/a/_local/x/att", Some(json!({}))).await.0, 400);
+    assert_eq!(
+        t.call("PUT", "/a/_other", Some(json!({}))).await.1["error"],
+        "illegal_docid"
+    );
+    assert_eq!(t.call("PUT", "/a/_other/att.txt", Some(json!({}))).await.0, 400);
+    // _design_docs counts design documents
+    t.ok("PUT", "/a/_design/one", Some(json!({}))).await;
+    t.ok("PUT", "/a/_design/two", Some(json!({}))).await;
+    let v = t.ok("GET", "/a/_design_docs", None).await;
+    assert_eq!(v["total_rows"], 2);
+    // queries over _all_docs, _design_docs and _local_docs
+    let v = t
+        .ok(
+            "POST",
+            "/a/_all_docs/queries",
+            Some(json!({"queries": [{"keys": ["x"]}, {"limit": 1}]})),
+        )
+        .await;
+    assert_eq!(v["results"].as_array().unwrap().len(), 2);
+    assert_eq!(v["results"][0]["rows"][0]["id"], "x");
+    t.ok("POST", "/a/_design_docs/queries", Some(json!({"queries": [{}]})))
+        .await;
+    t.ok("POST", "/a/_local_docs/queries", Some(json!({"queries": [{}]})))
+        .await;
+    assert_eq!(t.call("POST", "/a/_all_docs/queries", Some(json!({}))).await.0, 400);
+    assert_eq!(
+        t.call("POST", "/a/_all_docs/queries", Some(json!({"queries": [1]})))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(t.call("GET", "/a/_all_docs/queries", None).await.0, 405);
+    // keys: in order, reversed when descending, with skip and limit
+    for id in ["k1", "k2", "k3"] {
+        t.ok("PUT", &format!("/a/{id}"), Some(json!({}))).await;
+    }
+    let v = t
+        .ok(
+            "POST",
+            "/a/_all_docs?descending=true&skip=1&limit=1",
+            Some(json!({"keys": ["k1", "k2", "k3"]})),
+        )
+        .await;
+    assert_eq!(v["rows"][0]["id"], "k2");
+    let (s, v) = t.call("POST", "/a/_all_docs", Some(json!({"keys": 1}))).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (400, Some("`keys` body member must be an array."))
+    );
+    // POSTed bodies must be JSON
+    let (s, _, _) = t
+        .req(
+            "POST",
+            "/a/_all_docs",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            b"{}".to_vec(),
+        )
+        .await;
+    assert_eq!(s, 415);
+    // a document's ETag gives 304
+    let (_, h, _) = t.req("GET", "/a/x", &[], Vec::new()).await;
+    let etag = h["etag"].to_str().unwrap().to_string();
+    assert_eq!(
+        t.req("GET", "/a/x", &[("if-none-match", &etag)], Vec::new()).await.0,
+        304
+    );
+    assert_eq!(
+        t.req("GET", "/a/x?revs=true", &[("if-none-match", &etag)], Vec::new())
+            .await
+            .0,
+        200
+    );
+    // the rev in the body against If-Match
+    let rev = etag.trim_matches('"');
+    let (s, v) = t
+        .with("PUT", "/a/x", Some(json!({"_rev": rev})), &[("if-match", "\"1-0\"")])
+        .await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (400, Some("Document rev and etag have different values"))
+    );
+    // batch=ok answers 202 even for a conflict
+    let (s, _) = t.call("PUT", "/a/x?batch=ok", Some(json!({}))).await;
+    assert_eq!(s, 202);
+    // _temp_view is gone
+    assert_eq!(t.call("POST", "/a/_temp_view", Some(json!({}))).await.0, 410);
+}
+
+#[tokio::test]
+async fn bulk_docs_rules() {
+    let t = T::new();
+    t.ok("PUT", "/db", None).await;
+    let (s, v) = t.call("POST", "/db/_bulk_docs", Some(json!({"docs": "x"}))).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (400, Some("`docs` parameter must be an array."))
+    );
+    let (s, v) = t
+        .call(
+            "POST",
+            "/db/_bulk_docs",
+            Some(json!({"docs": [{"_id": "a"}], "all_or_nothing": true})),
+        )
+        .await;
+    assert_eq!(s, 417);
+    assert_eq!(
+        v[0],
+        json!({"id": "a", "error": "not_implemented", "reason": "all_or_nothing is not supported"})
+    );
+    let (s, v) = t
+        .call(
+            "POST",
+            "/db/_bulk_docs",
+            Some(json!({"docs": [{"_id": "a", "_attachments": {"_x": {"data": "aGk="}}}]})),
+        )
+        .await;
+    assert_eq!(s, 400, "{v}");
+    let (s, v) = t
+        .call(
+            "PUT",
+            "/db/b",
+            Some(json!({"_attachments": {"_y.txt": {"data": "aGk="}}})),
+        )
+        .await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (
+            400,
+            Some("Attachment name '_y.txt' starts with prohibited character '_'")
+        )
+    );
+}
+
+#[tokio::test]
+async fn design_documents_are_checked() {
+    let t = T::new();
+    t.ok("PUT", "/db", None).await;
+    for (ddoc, reason) in [
+        (json!({"filters": 3}), "`filters` field must have object type"),
+        (json!({"language": 1}), "`language` field must have string type"),
+        (
+            json!({"views": {"v": {"map": "f", "reduce": "_top_0"}}}),
+            "rank value must be between 1 and 100",
+        ),
+        (
+            json!({"views": {"v": {"map": "f", "reduce": "_bottom_x"}}}),
+            "invalid rank reducer",
+        ),
+        (
+            json!({"validate_doc_update": 1}),
+            "`validate_doc_update` field must have string or object type",
+        ),
+    ] {
+        let (s, v) = t.call("PUT", "/db/_design/bad", Some(ddoc)).await;
+        assert_eq!(
+            (s, v["error"].as_str(), v["reason"].as_str()),
+            (400, Some("invalid_design_doc"), Some(reason))
+        );
+    }
+    // and in _bulk_docs one by one
+    let v = t
+        .ok(
+            "POST",
+            "/db/_bulk_docs",
+            Some(json!({"docs": [{"_id": "_design/ok"}, {"_id": "_design/no", "views": 1}]})),
+        )
+        .await;
+    assert!(v[0]["ok"] == true && v[1]["error"] == "invalid_design_doc", "{v}");
+    // deleting a bad one is fine
+    let r = v[0]["rev"].as_str().unwrap();
+    t.ok("DELETE", &format!("/db/_design/ok?rev={r}"), None).await;
+}
+
+#[tokio::test]
+async fn views_keys_reduces_and_options() {
+    let t = T::new();
+    t.ok("PUT", "/db", None).await;
+    let docs: Vec<Value> = (1..=6)
+        .map(|i| json!({"_id": format!("d{i}"), "n": i, "g": i % 2}))
+        .collect();
+    t.ok("POST", "/db/_bulk_docs", Some(json!({ "docs": docs }))).await;
+    t.ok(
+        "PUT",
+        "/db/_design/v",
+        Some(json!({"views": {
+            "by_g": {"map": "function(d){ emit(d.g, d.n); };"},
+            "top": {"map": "function(d){ emit(d.g, d.n) }", "reduce": "_top_2"},
+            "bottom": {"map": "function(d){ emit(d.g, d.n) }", "reduce": "_bottom_2"},
+            "first": {"map": "function(d){ emit(d.g, d.n) }", "reduce": "_first"},
+            "last": {"map": "function(d){ emit(d.g, d.n) }", "reduce": "_last"},
+            "sum": {"map": "function(d){ emit(d.g, d.n) }", "reduce": "_sumorama"},
+            "raw": {"map": "function(d){ emit(d._id, null) }", "options": {"collation": "raw"}},
+            "big": {"map": "function(d){ emit(null, d.n) }",
+                    "reduce": "function(k, v){ var o = []; for (var i = 0; i < 1000; i++) o.push('wazzap'); return o; }"},
+            "conf": {"map": "function(d){ if (d._conflicts) emit(d._id, d._conflicts) }"},
+            "prev": {"map": "function(d){ emit(d._id, {'_rev': d.prev || d._rev}) }"}
+        }})),
+    )
+    .await;
+    let q = |v: &str, params: &str| format!("/db/_design/v/_view/{v}?{params}");
+    // keys rules
+    let (s, v) = t.call("POST", &q("by_g", "key=0"), Some(json!({"keys": [0, 1]}))).await;
+    assert_eq!((s, v["error"].as_str()), (400, Some("query_parse_error")));
+    let (s, v) = t.call("POST", &q("sum", ""), Some(json!({"keys": [0]}))).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (400, Some("Multi-key fetches for reduce views must use `group=true`"))
+    );
+    let (s, v) = t.call("POST", &q("by_g", ""), Some(json!({"keys": 1}))).await;
+    assert_eq!((s, v["error"].as_str()), (400, Some("bad_request")));
+    let (s, v) = t.call("POST", &q("by_g", ""), Some(json!([1]))).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (400, Some("Request body must be a JSON object"))
+    );
+    let v = t
+        .ok("POST", &q("by_g", "descending=true"), Some(json!({"keys": [0, 1]})))
+        .await;
+    let ids: Vec<&str> = v["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["d5", "d3", "d1", "d6", "d4", "d2"]);
+    let v = t
+        .ok(
+            "POST",
+            &q("by_g", "startkey_docid=d3&endkey_docid=d5"),
+            Some(json!({"keys": [1]})),
+        )
+        .await;
+    assert_eq!(v["rows"].as_array().unwrap().len(), 2);
+    // an upside-down range, grouping without a reduce
+    let (s, v) = t.call("GET", &q("by_g", "startkey=1&endkey=0"), None).await;
+    assert!(
+        s == 400 && v["reason"].as_str().unwrap().contains("No rows can match"),
+        "{v}"
+    );
+    assert_eq!(t.call("GET", &q("sum", "group=true&reduce=false"), None).await.0, 400);
+    // built-in reduces by prefix, _top/_bottom/_first/_last
+    assert_eq!(t.ok("GET", &q("sum", ""), None).await["rows"][0]["value"], 21);
+    let grp = |v: Value| -> Vec<Value> {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["value"].clone())
+            .collect()
+    };
+    assert_eq!(
+        grp(t.ok("GET", &q("top", "group=true"), None).await),
+        [json!([6, 4]), json!([5, 3])]
+    );
+    assert_eq!(
+        grp(t.ok("GET", &q("bottom", "group=true"), None).await),
+        [json!([2, 4]), json!([1, 3])]
+    );
+    assert_eq!(
+        grp(t.ok("GET", &q("first", "group=true"), None).await),
+        [json!(2), json!(1)]
+    );
+    assert_eq!(
+        grp(t.ok("GET", &q("last", "group=true"), None).await),
+        [json!(6), json!(5)]
+    );
+    assert_eq!(
+        t.ok("GET", &q("top", ""), None).await["rows"][0]["value"],
+        json!([6, 5])
+    );
+    // a JS reduce that grows: the error row
+    let v = t.ok("GET", &q("big", ""), None).await;
+    assert_eq!(v["rows"][0]["error"], "reduce_overflow_error");
+    // raw collation per view
+    let v = t.ok("GET", &q("raw", "limit=1"), None).await;
+    assert_eq!(v["rows"][0]["key"], "d1");
+    // map functions see _conflicts
+    t.ok(
+        "POST",
+        "/db/_bulk_docs",
+        Some(json!({"new_edits": false, "docs": [{"_id": "d1", "_rev": "1-ffff", "n": 0}]})),
+    )
+    .await;
+    let v = t.ok("GET", &q("conf", ""), None).await;
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+    // include_docs follows an emitted {_rev}
+    let d2 = t.ok("GET", "/db/d2", None).await;
+    let first = d2["_rev"].as_str().unwrap().to_string();
+    t.ok("PUT", "/db/d2", Some(json!({"_rev": first, "prev": first, "n": 100})))
+        .await;
+    let v = t.ok("GET", &q("prev", "key=%22d2%22&include_docs=true"), None).await;
+    assert_eq!(v["rows"][0]["doc"]["_rev"], first.as_str());
+    assert_eq!(v["rows"][0]["doc"]["n"], 2);
+    // local_seq for map functions
+    t.ok(
+        "PUT",
+        "/db/_design/s",
+        Some(
+            json!({"options": {"local_seq": true}, "views": {"s": {"map": "function(d){ emit(d._local_seq, null) }"}}}),
+        ),
+    )
+    .await;
+    let v = t.ok("GET", "/db/_design/s/_view/s?limit=1", None).await;
+    assert!(v["rows"][0]["key"].is_number(), "{v}");
+    // attachments=true with include_docs
+    t.ok(
+        "PUT",
+        "/db/att",
+        Some(json!({"_attachments": {"a.bin": {"content_type": "image/x", "data": "aGk="}}})),
+    )
+    .await;
+    let v = t
+        .ok(
+            "GET",
+            "/db/_design/v/_view/by_g?include_docs=true&attachments=true&limit=1&startkey=null&endkey=null",
+            None,
+        )
+        .await;
+    assert!(v["rows"].as_array().unwrap().iter().all(|r| r["doc"].is_object()));
+    let v = t
+        .ok("GET", "/db/_all_docs?keys=%5B%22att%22%5D&include_docs=true", None)
+        .await;
+    assert_eq!(v["rows"][0]["doc"]["_attachments"]["a.bin"]["stub"], true);
+    // an encoded _design id
+    assert_eq!(t.call("GET", "/db/_design%2Fv/_view/by_g?limit=1", None).await.0, 200);
+}
+
+#[tokio::test]
+async fn config_admins_lockout_and_passwords() {
+    let t = T::new();
+    let v = t.ok("GET", "/_node/_local/_config/chttpd", None).await;
+    assert!(v["port"].is_string() && v["bind_address"].is_string());
+    // admins PUT at runtime are hashed and count at once
+    let (_, old) = t
+        .call("PUT", "/_node/_local/_config/admins/boss", Some(json!("s3cret")))
+        .await;
+    assert_eq!(old, "");
+    let v = t.ok("GET", "/_node/_local/_config/admins/boss", None).await;
+    assert!(v.as_str().unwrap().starts_with("-pbkdf2:sha256-"));
+    let (s, _) = t
+        .with("GET", "/_all_dbs", None, &[("authorization", &basic("boss", "s3cret"))])
+        .await;
+    assert_eq!(s, 200);
+    t.ok("DELETE", "/_node/_local/_config/admins/boss", None).await;
+    let (s, _) = t
+        .with("GET", "/_all_dbs", None, &[("authorization", &basic("boss", "s3cret"))])
+        .await;
+    assert_eq!(s, 401);
+    // read-only sections, reload
+    let (s, _) = t
+        .call("PUT", "/_node/_local/_config/query_servers/x", Some(json!("y")))
+        .await;
+    assert_eq!(s, 403);
+    assert_eq!(
+        t.call("DELETE", "/_node/_local/_config/os_daemons/x", None).await.0,
+        403
+    );
+    t.ok("POST", "/_node/_local/_config/_reload", None).await;
+    assert_eq!(t.call("GET", "/_node/_local/_config/_reload", None).await.0, 405);
+    assert_eq!(t.call("PUT", "/_node/_local/_config/a/b", Some(json!(1))).await.0, 400);
+    // lockout after repeated failures: 403 even for the right password
+    t.config("admins", "lock", "pw").await;
+    t.config("chttpd_auth_lockout", "threshold", "3").await;
+    for _ in 0..3 {
+        let (s, _) = t
+            .with("GET", "/_all_dbs", None, &[("authorization", &basic("lock", "bad"))])
+            .await;
+        assert_eq!(s, 401);
+    }
+    let (s, v) = t
+        .with("GET", "/_all_dbs", None, &[("authorization", &basic("lock", "pw"))])
+        .await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(
+        v["reason"],
+        "Account is temporarily locked due to multiple authentication failures"
+    );
+    t.config("chttpd_auth_lockout", "mode", "warn").await;
+    let (s, _) = t
+        .with("GET", "/_all_dbs", None, &[("authorization", &basic("lock", "pw"))])
+        .await;
+    assert_eq!(s, 200);
+    t.config("chttpd_auth_lockout", "mode", "off").await;
+    let (s, _) = t
+        .with("GET", "/_all_dbs", None, &[("authorization", &basic("lock", "bad"))])
+        .await;
+    assert_eq!(s, 401);
+    // password rules for new _users passwords
+    t.ok("PUT", "/_users", None).await;
+    t.config("couch_httpd_auth", "password_regexp", r#"[{".{6,}", "Six or more."}]"#)
+        .await;
+    let user =
+        |pw: &str| json!({"_id": "org.couchdb.user:u", "name": "u", "type": "user", "roles": [], "password": pw});
+    let (s, v) = t.call("PUT", "/_users/org.couchdb.user:u", Some(user("short"))).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (400, Some("Password does not conform to requirements. Six or more."))
+    );
+    t.config("couch_httpd_auth", "password_regexp", "not a list").await;
+    assert_eq!(
+        t.call("PUT", "/_users/org.couchdb.user:u", Some(user("longenough")))
+            .await
+            .0,
+        403
+    );
+    t.config("couch_httpd_auth", "password_regexp", "[]").await;
+    t.ok("PUT", "/_users/org.couchdb.user:u", Some(user("longenough")))
+        .await;
+    // runtime iterations apply to new hashes
+    t.config("chttpd_auth", "iterations", "3").await;
+    let v = t.ok("GET", "/_users/org.couchdb.user:u", None).await;
+    let rev = v["_rev"].as_str().unwrap();
+    let mut u = user("another");
+    u["_rev"] = json!(rev);
+    t.ok("PUT", "/_users/org.couchdb.user:u", Some(u)).await;
+    assert_eq!(t.ok("GET", "/_users/org.couchdb.user:u", None).await["iterations"], 3);
+    // the session says which database authenticates
+    let v = t.ok("GET", "/_session", None).await;
+    assert_eq!(v["info"]["authentication_db"], "_users");
+    assert_eq!(v["info"]["authenticated"], "default");
+    let (_, v) = t.with("GET", "/_session", None, &[("authorization", "")]).await;
+    assert!(v["info"].get("authenticated").is_none() || v["userCtx"]["name"].is_null());
+}
+
+#[tokio::test]
+async fn another_users_database() {
+    let t = T::new();
+    t.ok("PUT", "/people", None).await;
+    t.config("chttpd_auth", "authentication_db", "people").await;
+    // a user there can log in; the database gets _design/_auth when first used
+    t.ok(
+        "PUT",
+        "/people/org.couchdb.user:ann",
+        Some(json!({"name": "ann", "type": "user", "roles": ["r"], "password": "pw"})),
+    )
+    .await;
+    let (s, v) = t
+        .with("GET", "/_session", None, &[("authorization", &basic("ann", "pw"))])
+        .await;
+    assert_eq!((s, v["userCtx"]["name"].as_str()), (200, Some("ann")));
+    assert_eq!(v["info"]["authentication_db"], "people");
+    let ddoc = t.ok("GET", "/people/_design/_auth", None).await;
+    assert!(ddoc["validate_doc_update"].is_string());
+    // its rules apply: no type is refused now
+    let (s, _) = t
+        .call(
+            "PUT",
+            "/people/org.couchdb.user:bob",
+            Some(json!({"name": "bob", "roles": []})),
+        )
+        .await;
+    assert_eq!(s, 403);
+    // listing it: 401 anonymous, 403 a user
+    let (s, _) = t.with("GET", "/people/_all_docs", None, &[("authorization", "")]).await;
+    assert_eq!(s, 401);
+    let (s, _) = t
+        .with(
+            "GET",
+            "/people/_all_docs",
+            None,
+            &[("authorization", &basic("ann", "pw"))],
+        )
+        .await;
+    assert_eq!(s, 403);
+    // another user's document: not found, also to DELETE
+    t.ok(
+        "PUT",
+        "/people/org.couchdb.user:cy",
+        Some(json!({"name": "cy", "type": "user", "roles": [], "password": "x"})),
+    )
+    .await;
+    let (s, _) = t
+        .with(
+            "DELETE",
+            "/people/org.couchdb.user:cy",
+            None,
+            &[("authorization", &basic("ann", "pw"))],
+        )
+        .await;
+    assert_eq!(s, 404);
+    // deleting a _users database makes sure the authentication one has _design/_auth
+    let path = format!("/people/_design/_auth?rev={}", ddoc["_rev"].as_str().unwrap());
+    t.ok("DELETE", &path, None).await;
+    t.ok("PUT", "/_users", None).await;
+    t.ok("DELETE", "/_users", None).await;
+    t.ok("GET", "/people/_design/_auth", None).await;
+}
+
+#[tokio::test]
+async fn default_security_and_mango_vdus() {
+    let t = T::new();
+    t.ok("PUT", "/closed", None).await;
+    let v = t.ok("GET", "/closed/_security", None).await;
+    assert_eq!(v["members"]["roles"], json!(["_admin"]));
+    t.config("couchdb", "default_security", "everyone").await;
+    t.ok("PUT", "/open", None).await;
+    assert_eq!(t.ok("GET", "/open/_security", None).await, json!({}));
+    // a query-language validate_doc_update
+    t.ok(
+        "PUT",
+        "/open/_design/m",
+        Some(json!({"language": "query", "validate_doc_update": {"newDoc": {"type": {"$exists": true}}}})),
+    )
+    .await;
+    t.ok("PUT", "/open/a", Some(json!({"type": "x"}))).await;
+    let (s, v) = t.call("PUT", "/open/b", Some(json!({}))).await;
+    assert_eq!((s, v["reason"].as_str()), (403, Some("document is not valid")));
+}
+
+#[tokio::test]
+async fn form_uploads_ranges_and_changes() {
+    let t = T::new();
+    t.ok("PUT", "/db", None).await;
+    let v = t.ok("PUT", "/db/f", Some(json!({}))).await;
+    let rev = v["rev"].as_str().unwrap();
+    let body = format!(
+        "--TF\r\nContent-Disposition: form-data; name=\"_rev\"\r\n\r\n{rev}\r\n--TF\r\nContent-Disposition: form-data; name=\"_attachments\"; filename=\"file.txt\"\r\nContent-Type: text/plain\r\n\r\ncontents of file.txt\r\n\r\n--TF--"
+    );
+    let (s, _, b) = t
+        .req(
+            "POST",
+            "/db/f",
+            &[("content-type", "multipart/form-data; boundary=TF")],
+            body.into_bytes(),
+        )
+        .await;
+    assert_eq!(s, 201, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        t.ok("GET", "/db/f", None).await["_attachments"]["file.txt"]["length"],
+        22
+    );
+    // a _doc field instead of a _rev
+    let body = "--TF\r\nContent-Disposition: form-data; name=\"_doc\"\r\n\r\n{\"a\":1}\r\n--TF--";
+    let (s, _, _) = t
+        .req(
+            "POST",
+            "/db/g",
+            &[("content-type", "multipart/form-data; boundary=TF")],
+            body.as_bytes().to_vec(),
+        )
+        .await;
+    assert_eq!(s, 201);
+    let (s, _, _) = t
+        .req(
+            "POST",
+            "/db/g",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            b"x".to_vec(),
+        )
+        .await;
+    assert_eq!(s, 415);
+    // bytes=0- is the whole attachment
+    let (s, h, _) = t
+        .req("GET", "/db/f/file.txt", &[("range", "bytes=0-")], Vec::new())
+        .await;
+    assert!(s == 200 && !h.contains_key("content-range"));
+    // DELETE of an attachment with a revision that is not there
+    let (s, v) = t.call("DELETE", "/db/f/file.txt?rev=4-garbage", None).await;
+    assert_eq!(
+        (s, v["error"].as_str(), v["reason"].as_str()),
+        (409, Some("not_found"), Some("missing_rev"))
+    );
+    // heartbeat errors, heartbeat_seq
+    let (s, v) = t.call("GET", "/db/_changes?feed=continuous&heartbeat=-1", None).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (
+            400,
+            Some("The heartbeat value should be a positive integer (in milliseconds).")
+        )
+    );
+    let (s, v) = t.call("GET", "/db/_changes?feed=continuous&heartbeat=x", None).await;
+    assert!(s == 400 && v["reason"].as_str().unwrap().starts_with("Invalid heartbeat value"));
+    // (a heartbeat keeps a continuous feed open: a limit ends this one)
+    let (s, _, b) = t
+        .req(
+            "GET",
+            "/db/_changes?feed=continuous&heartbeat=20&heartbeat_seq=true&limit=1",
+            &[],
+            Vec::new(),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&b);
+    assert_eq!(s, 200);
+    assert!(text.contains("\"last_seq\""), "{text}");
+    // a runtime request size limit
+    t.config("chttpd", "max_http_request_size", "16").await;
+    let (s, v) = t
+        .call(
+            "POST",
+            "/db/_bulk_docs",
+            Some(json!({"docs": [{"x": "a long enough body"}]})),
+        )
+        .await;
+    assert_eq!((s, v["error"].as_str()), (413, Some("too_large")));
+}
+
+#[tokio::test]
+async fn encoded_attachments_replicate_as_stored() {
+    let t = T::new();
+    t.ok("PUT", "/src", None).await;
+    let text = "words that compress\n".repeat(100);
+    let data = base64::engine::general_purpose::STANDARD.encode(&text);
+    t.ok(
+        "PUT",
+        "/src/d",
+        Some(json!({"_attachments": {"t.txt": {"content_type": "text/plain", "data": data}}})),
+    )
+    .await;
+    // the target would not compress them itself
+    t.config("attachments", "compression_level", "0").await;
+    let v = t
+        .ok(
+            "POST",
+            "/_replicate",
+            Some(json!({"source": "src", "target": "dst", "create_target": true})),
+        )
+        .await;
+    assert_eq!(v["history"][0]["docs_written"], 1, "{v}");
+    let a = t.ok("GET", "/src/d?att_encoding_info=true", None).await["_attachments"]["t.txt"].clone();
+    let b = t.ok("GET", "/dst/d?att_encoding_info=true", None).await["_attachments"]["t.txt"].clone();
+    assert_eq!(b["encoding"], "gzip");
+    assert_eq!(
+        (a["digest"].clone(), a["encoded_length"].clone()),
+        (b["digest"].clone(), b["encoded_length"].clone())
+    );
+    let (_, _, body) = t.req("GET", "/dst/d/t.txt", &[], Vec::new()).await;
+    assert_eq!(body, text.as_bytes());
+}
