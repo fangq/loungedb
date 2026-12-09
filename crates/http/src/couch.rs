@@ -4,11 +4,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use lounge_changes::Notifier;
 use lounge_db::Database;
-use md5::{Digest, Md5};
 
 use crate::ApiError;
 
@@ -25,6 +23,12 @@ pub struct Config {
     pub max_http_request_size: usize,
     /// Log each request (method, path, status, time) to stderr.
     pub log_requests: bool,
+    /// `[chttpd_auth] iterations`: pbkdf2 rounds for new `_users` passwords.
+    pub iterations: u64,
+    /// `[chttpd_auth] public_fields`: user document fields everyone may read.
+    pub public_fields: Vec<String>,
+    /// `[chttpd] require_valid_user`: refuse anonymous requests (but `/_session`, `/_up`).
+    pub require_valid_user: bool,
 }
 
 impl Default for Config {
@@ -35,6 +39,9 @@ impl Default for Config {
             max_document_size: 8_000_000,
             max_http_request_size: 256 << 20,
             log_requests: false,
+            iterations: lounge_auth::password::DEFAULT_ITERATIONS,
+            public_fields: Vec::new(),
+            require_valid_user: false,
         }
     }
 }
@@ -53,6 +60,11 @@ pub struct Couch {
     pub secret: String,
     dbs: Mutex<HashMap<String, Arc<DbHandle>>>,
     counter: AtomicU64,
+    /// Passwords already checked: name -> (the stored hash checked against, sha256 of the
+    /// password), so that pbkdf2 runs once per password (`couch_passwords_cache`).
+    pub(crate) pw_cache: Mutex<HashMap<String, (String, [u8; 32])>>,
+    /// The validation functions of each database, with the design revisions they come from.
+    pub(crate) vdus: Mutex<HashMap<String, (Vec<(String, String)>, Arc<Vec<(String, lounge_jvalue::Object)>>)>>,
 }
 
 /// `couch_db:validate_dbname/1`: a letter first, then a-z 0-9 _ $ ( ) + - /; or one of the
@@ -108,6 +120,8 @@ impl Couch {
             secret: String::new(),
             dbs: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
+            pw_cache: Mutex::new(HashMap::new()),
+            vdus: Mutex::new(HashMap::new()),
         };
         // kept in the data directory, so they survive restarts
         let persistent = |file: &str| -> std::io::Result<String> {
@@ -136,21 +150,10 @@ impl Couch {
         Couch::new(Config::default()).expect("no files involved")
     }
 
-    /// A random-looking 32-hex-digit id.
+    /// 32 random hex digits (`[uuids] algorithm = random`).
     pub fn new_uuid(&self) -> String {
-        let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        let seed = {
-            use std::hash::{BuildHasher, Hasher};
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u64(n);
-            h.finish()
-        };
-        let mut h = Md5::new();
-        h.update(t.to_le_bytes());
-        h.update(n.to_le_bytes());
-        h.update(seed.to_le_bytes());
-        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        self.counter.fetch_add(1, Ordering::Relaxed);
+        lounge_auth::password::random_salt()
     }
 
     fn path_of(&self, name: &str) -> Option<PathBuf> {

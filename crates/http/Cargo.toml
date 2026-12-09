@@ -14,6 +14,7 @@ lounge-jdata.workspace = true
 lounge-views.workspace = true
 lounge-mango.workspace = true
 lounge-js.workspace = true
+lounge-auth.workspace = true
 lounge-collate.workspace = true
 lounge-revtree.workspace = true
 lounge-changes.workspace = true

@@ -7,6 +7,7 @@ use lounge_db::{AllDocs, AllDocsQuery, AttData, Doc, OpenOptions, OpenRevs, Upda
 use lounge_jvalue::{JValue, Object};
 use lounge_revtree::Rev;
 
+use crate::access;
 use crate::couch::{validate_db_name, Couch, DbHandle};
 use crate::multipart;
 use crate::util::{json, obj, ok_with, s, with_etag, ApiError, ApiResult, Req};
@@ -21,6 +22,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         ["_up"] => only(&req, &[Method::GET], || Ok(json(200, &obj(vec![("status", s("ok"))])))),
         ["_uuids"] => uuids(couch, &req),
         ["_all_dbs"] => only(&req, &[Method::GET], || {
+            access::check_server_admin(&req)?;
             Ok(json(200, &JValue::Array(couch.all_dbs().into_iter().map(s).collect())))
         }),
         [first, ..] if first.starts_with('_') && validate_db_name(first).is_err() => {
@@ -29,12 +31,28 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         [db] => db_req(couch, db, &req),
         [db, rest @ ..] => {
             let h = couch.get_db(db)?;
+            access::check_member(&h, &req)?;
+            let listing = matches!(
+                rest,
+                ["_all_docs" | "_design_docs" | "_local_docs" | "_find" | "_explain" | "_bulk_get" | "_index", ..]
+                    | ["_design", _, "_view", ..]
+            ) || (req.method == Method::GET && req.param("open_revs").is_some());
+            if listing {
+                access::check_users_listing(&h, &req)?;
+            }
+            let admin_only = matches!(
+                rest,
+                ["_compact", ..] | ["_view_cleanup"] | ["_purge"]
+            ) || (matches!(rest, ["_revs_limit"]) && req.method == Method::PUT);
+            if admin_only {
+                access::check_db_admin(&h, &req)?;
+            }
             match rest {
                 ["_all_docs"] => all_docs(&h, &req, Listing::All),
                 ["_design_docs"] => all_docs(&h, &req, Listing::Design),
                 ["_local_docs"] => all_docs(&h, &req, Listing::Local),
                 ["_bulk_docs"] => only(&req, &[Method::POST], || bulk_docs(couch, &h, &req)),
-                ["_index", rest @ ..] => crate::find::index_req(&h, rest, &req),
+                ["_index", rest @ ..] => crate::find::index_req(couch, &h, rest, &req),
                 ["_find"] => crate::find::find(&h, &req),
                 ["_explain"] => crate::find::explain(&h, &req),
                 ["_revs_diff"] => only(&req, &[Method::POST], || revs_diff(&h, &req, false)),
@@ -69,12 +87,12 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 }
                 [id] => doc_req(couch, &h, id, &req),
                 [id, "_jpath", p @ ..] if !id.starts_with('_') => crate::ndarray::jpath(&h, id, &p.join("/"), &req),
-                [id, "_region", p @ ..] if !id.starts_with('_') => crate::ndarray::region(&h, id, &p.join("/"), &req),
+                [id, "_region", p @ ..] if !id.starts_with('_') => crate::ndarray::region(couch, &h, id, &p.join("/"), &req),
                 ["_design", name, "_jpath", p @ ..] => crate::ndarray::jpath(&h, &format!("_design/{name}"), &p.join("/"), &req),
                 ["_design", name, att @ ..] if !att[0].starts_with('_') => {
-                    att_req(&h, &format!("_design/{name}"), &att.join("/"), &req)
+                    att_req(couch, &h, &format!("_design/{name}"), &att.join("/"), &req)
                 }
-                [id, att @ ..] if !id.starts_with('_') => att_req(&h, id, &att.join("/"), &req),
+                [id, att @ ..] if !id.starts_with('_') => att_req(couch, &h, id, &att.join("/"), &req),
                 _ => Err(ApiError::not_found("design document handlers are not supported yet")),
             }
         }
@@ -167,6 +185,11 @@ fn db_info(couch: &Couch, h: &DbHandle) -> Result<JValue, ApiError> {
 }
 
 fn db_req(couch: &Couch, db: &str, req: &Req) -> ApiResult {
+    if matches!(req.method, Method::PUT | Method::DELETE) {
+        access::check_server_admin(req)?;
+    } else {
+        access::check_member(&*couch.get_db(db)?, req)?;
+    }
     match req.method {
         Method::GET | Method::HEAD => Ok(json(200, &db_info(couch, &*couch.get_db(db)?)?)),
         Method::PUT => {
@@ -203,22 +226,21 @@ fn db_req(couch: &Couch, db: &str, req: &Req) -> ApiResult {
 
 fn security(h: &DbHandle, req: &Req) -> ApiResult {
     match req.method {
-        Method::GET | Method::HEAD => {
-            let sec = h.db.security()?.unwrap_or_else(default_security);
-            Ok(json(200, &sec))
-        }
+        Method::GET | Method::HEAD => Ok(json(200, &access::sec_json(h)?)),
         Method::PUT => {
+            if h.db.name() == lounge_auth::users::DB {
+                return Err(ApiError::new(
+                    403,
+                    "forbidden",
+                    "You can't edit the security object of the user database.",
+                ));
+            }
+            access::check_db_admin(h, req)?;
             h.db.set_security(&req.json_body()?)?;
             Ok(json(200, &ok_with(vec![])))
         }
         _ => Err(ApiError::method_not_allowed("GET,PUT")),
     }
-}
-
-/// `[couchdb] default_security = admin_only`.
-fn default_security() -> JValue {
-    let admin_only = || obj(vec![("roles", JValue::Array(vec![s("_admin")]))]);
-    obj(vec![("members", admin_only()), ("admins", admin_only())])
 }
 
 fn revs_limit(h: &DbHandle, req: &Req) -> ApiResult {
@@ -435,7 +457,8 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         let (ct, body) = related_doc(h, id, &d, &couch.new_uuid())?;
         return Ok(with_etag(raw(200, &ct, body), &rev));
     }
-    let d = h.db.open_doc(id, &o)?;
+    let mut d = h.db.open_doc(id, &o)?;
+    access::after_read(couch, h, req, &mut d)?;
     let rev = d.get("_rev").and_then(JValue::as_str).unwrap_or_default().to_string();
     Ok(with_etag(req.reply(200, &JValue::Object(d)), &rev))
 }
@@ -486,7 +509,7 @@ fn related_doc(h: &DbHandle, id: &str, d: &Object, boundary: &str) -> Result<(St
 // ---- standalone attachments -------------------------------------------------------------------
 
 /// `/{db}/{doc}/{attachment}` (`db_attachment_req/4`).
-fn att_req(h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
+fn att_req(couch: &Couch, h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
     match req.method {
         Method::GET | Method::HEAD => get_att(h, id, name, req),
         Method::PUT | Method::DELETE => {
@@ -534,7 +557,7 @@ fn att_req(h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
                     None => doc.atts.push(att),
                 }
             }
-            let new_rev = h.db.update_docs(vec![doc], UpdateOptions::default())?.remove(0)?;
+            let new_rev = crate::access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
             h.notifier.notify(h.db.info()?.update_seq);
             let status = if req.method == Method::PUT { 201 } else { 200 };
             let mut r = json(status, &ok_with(vec![("id", s(id)), ("rev", s(new_rev.to_string()))]));
@@ -692,15 +715,17 @@ fn put_doc(
         h.db.put_local(&doc)?
     } else {
         let new_edits = req.flag_or("new_edits", true)?;
-        let r =
-            h.db.update_docs(
-                vec![doc],
-                UpdateOptions {
-                    new_edits,
-                    all_or_nothing: false,
-                },
-            )?
-            .remove(0)?;
+        let r = crate::access::update(
+            couch,
+            h,
+            req,
+            vec![doc],
+            UpdateOptions {
+                new_edits,
+                all_or_nothing: false,
+            },
+        )?
+        .remove(0)?;
         h.notifier.notify(h.db.info()?.update_seq);
         r
     };
@@ -749,7 +774,10 @@ fn bulk_docs(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
         }
     }
     let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
-    let results = h.db.update_docs(
+    let results = crate::access::update(
+        couch,
+        h,
+        req,
         docs,
         UpdateOptions {
             new_edits,

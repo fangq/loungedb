@@ -1,9 +1,10 @@
 //! Authentication: Basic credentials and CouchDB's cookie sessions (`couch_httpd_auth`), for
-//! the server admins.
+//! server admins (`[admins]`, plain or hashed) and the users of the `_users` database.
 //!
-//! A session cookie is `AuthSession=` + base64url(`name:HEXTIME:` + HMAC-SHA256(secret,
-//! `name:HEXTIME`)), as CouchDB makes it (it signs with its own secret, so cookies do not move
-//! between servers), valid for 600 seconds.
+//! A session cookie is `AuthSession=` + base64url(`name:HEXTIME:` + HMAC-SHA256(secret +
+//! the user's salt, `name:HEXTIME`)), as CouchDB makes it (with its own secret, so cookies
+//! do not move between servers; a new password with a new salt ends the sessions), valid
+//! for 600 seconds.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,8 +13,9 @@ use axum::response::Response;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use lounge_jvalue::JValue;
-use sha2::Sha256;
+use lounge_auth::{password, users, UserCtx};
+use lounge_jvalue::{JValue, Object};
+use sha2::{Digest, Sha256};
 
 use crate::util::{json, obj, s, ApiError, Req};
 use crate::Couch;
@@ -25,73 +27,153 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-fn sign(secret: &str, data: &str) -> Vec<u8> {
-    let mut m = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
-    m.update(data.as_bytes());
-    m.finalize().into_bytes().to_vec()
+fn mac(couch: &Couch, salt: &str) -> Hmac<Sha256> {
+    let key = format!("{}{salt}", couch.secret);
+    Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC takes any key")
 }
 
-fn make_cookie(couch: &Couch, name: &str, time: u64) -> String {
+fn make_cookie(couch: &Couch, name: &str, salt: &str, time: u64) -> String {
     let data = format!("{name}:{time:X}");
+    let mut m = mac(couch, salt);
+    m.update(data.as_bytes());
     let mut raw = format!("{data}:").into_bytes();
-    raw.extend(sign(&couch.secret, &data));
+    raw.extend(m.finalize().into_bytes());
     URL_SAFE_NO_PAD.encode(raw)
 }
 
-/// The admin a session cookie stands for, if it is genuine and current.
-fn check_cookie(couch: &Couch, cookie: &str) -> Option<String> {
+/// Someone the server knows: their context and the salt their cookies are signed with.
+struct Known {
+    user: UserCtx,
+    salt: String,
+    /// The stored hash, for the password cache.
+    stored: String,
+    /// `None`: an admin; else the user document.
+    doc: Option<Object>,
+}
+
+/// A user document from `_users`, if there is one.
+fn user_doc(couch: &Couch, name: &str) -> Option<Object> {
+    let h = couch.get_db(users::DB).ok()?;
+    let doc = h.db.get_doc(&format!("{}{name}", users::PREFIX), None).ok()?;
+    if doc.deleted {
+        return None;
+    }
+    Some(doc.body)
+}
+
+/// The admin or user named, as the server knows them now.
+fn lookup(couch: &Couch, name: &str) -> Option<Known> {
+    if let Some((_, stored)) = couch.config.admins.iter().find(|(n, _)| n == name) {
+        let salt = match stored.strip_prefix("-pbkdf2") {
+            Some(rest) => rest.split(',').nth(1).unwrap_or_default().to_string(),
+            None => String::new(),
+        };
+        return Some(Known {
+            user: UserCtx::admin(name),
+            salt,
+            stored: stored.clone(),
+            doc: None,
+        });
+    }
+    let doc = user_doc(couch, name)?;
+    let get = |k: &str| doc.get(k).and_then(JValue::as_str).unwrap_or_default().to_string();
+    Some(Known {
+        user: UserCtx {
+            name: Some(name.to_string()),
+            roles: users::roles(&doc),
+        },
+        salt: get("salt"),
+        stored: format!("{}{}", get("derived_key"), get("password_sha")),
+        doc: Some(doc),
+    })
+}
+
+/// Checks a password, remembering ones already checked against the same stored hash.
+fn check_password(couch: &Couch, name: &str, pass: &str) -> Option<Known> {
+    let k = lookup(couch, name)?;
+    let digest: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
+    let cached = couch
+        .pw_cache
+        .lock()
+        .expect("cache lock")
+        .get(name)
+        .is_some_and(|(stored, d)| *stored == k.stored && *d == digest);
+    if !cached {
+        let ok = match &k.doc {
+            None => password::verify_admin(&k.stored, pass),
+            Some(doc) => password::verify(doc, pass),
+        };
+        if !ok {
+            return None;
+        }
+        let mut cache = couch.pw_cache.lock().expect("cache lock");
+        if cache.len() > 10_000 {
+            cache.clear();
+        }
+        cache.insert(name.to_string(), (k.stored.clone(), digest));
+    }
+    Some(k)
+}
+
+/// The user a session cookie stands for, if it is genuine and current.
+fn check_cookie(couch: &Couch, cookie: &str) -> Option<Known> {
     let raw = URL_SAFE_NO_PAD.decode(cookie.trim_end_matches('=')).ok()?;
     let first = raw.iter().position(|&b| b == b':')?;
     let second = first + 1 + raw[first + 1..].iter().position(|&b| b == b':')?;
     let name = std::str::from_utf8(&raw[..first]).ok()?;
     let time_hex = std::str::from_utf8(&raw[first + 1..second]).ok()?;
     let time = u64::from_str_radix(time_hex, 16).ok()?;
-    let mut m = Hmac::<Sha256>::new_from_slice(couch.secret.as_bytes()).ok()?;
+    if !(time + SESSION_SECONDS > now() && time <= now() + 60) {
+        return None;
+    }
+    let k = lookup(couch, name)?;
+    let mut m = mac(couch, &k.salt);
     m.update(&raw[..second]);
     m.verify_slice(&raw[second + 1..]).ok()?;
-    let fresh = time + SESSION_SECONDS > now() && time <= now() + 60;
-    let admin = couch.config.admins.iter().any(|(n, _)| n == name);
-    (fresh && admin).then(|| name.to_string())
-}
-
-fn is_admin(couch: &Couch, name: &str, pass: &str) -> bool {
-    couch.config.admins.iter().any(|(n, p)| n == name && p == pass)
+    Some(k)
 }
 
 fn incorrect() -> ApiError {
     ApiError::new(401, "unauthorized", "Name or password is incorrect.")
 }
 
-/// Who a request is: an admin's name, `""` for everyone in admin party, `None` for anonymous.
-/// Bad Basic credentials are an error; a stale or forged cookie just makes the request
-/// anonymous, as in CouchDB. Anonymous requests only reach `/`, `/_up` and `/_session`.
-pub fn authenticate(couch: &Couch, req: &Req) -> Result<Option<String>, ApiError> {
+/// How a request was authenticated, for `/_session`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    Default,
+    Cookie,
+}
+
+/// Who a request is: in admin party everyone is an admin; otherwise Basic credentials
+/// (wrong ones are an error) or a session cookie (a stale or forged one just leaves the
+/// request anonymous, as in CouchDB), else anonymous.
+pub fn authenticate(couch: &Couch, req: &Req) -> Result<(UserCtx, Via), ApiError> {
     if couch.config.admins.is_empty() {
-        return Ok(Some(String::new()));
+        return Ok((UserCtx::admin(""), Via::Default));
     }
-    let mut user = None;
-    if let Some(h) = req.header("authorization") {
-        let creds = h
-            .strip_prefix("Basic ")
-            .and_then(|b| STANDARD.decode(b.trim()).ok())
+    let mut found = (UserCtx::default(), Via::Default);
+    if let Some(h) = req.header("authorization").filter(|h| h.starts_with("Basic ")) {
+        let creds = STANDARD
+            .decode(h["Basic ".len()..].trim())
+            .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .ok_or_else(incorrect)?;
         let (name, pass) = creds.split_once(':').unwrap_or((&creds, ""));
-        if !is_admin(couch, name, pass) {
-            return Err(incorrect());
-        }
-        user = Some(name.to_string());
+        found.0 = check_password(couch, name, pass).ok_or_else(incorrect)?.user;
     } else if let Some(c) = req.header("cookie") {
-        user = c
+        if let Some(k) = c
             .split(';')
             .filter_map(|kv| kv.trim().strip_prefix("AuthSession="))
-            .find_map(|v| check_cookie(couch, v));
+            .find_map(|v| check_cookie(couch, v))
+        {
+            found = (k.user, Via::Cookie);
+        }
     }
     let open = req.path.is_empty() || (req.path.len() == 1 && matches!(req.path[0].as_str(), "_up" | "_session"));
-    if user.is_none() && !open {
+    if couch.config.require_valid_user && found.0.name.is_none() && !open {
         return Err(ApiError::new(401, "unauthorized", "Authentication required."));
     }
-    Ok(user)
+    Ok(found)
 }
 
 fn cookie_header(value: &str, max_age: u64) -> HeaderValue {
@@ -101,30 +183,19 @@ fn cookie_header(value: &str, max_age: u64) -> HeaderValue {
     .expect("cookie text is ASCII")
 }
 
-fn user_ctx(user: Option<&str>) -> JValue {
-    match user {
-        Some(n) => obj(vec![
-            ("name", if n.is_empty() { JValue::Null } else { s(n) }),
-            ("roles", JValue::Array(vec![s("_admin")])),
-        ]),
-        None => obj(vec![("name", JValue::Null), ("roles", JValue::Array(vec![]))]),
-    }
-}
-
 /// `/_session`: GET (who am I), POST (log in, form or JSON), DELETE (log out).
-pub fn session(couch: &Couch, req: &Req, user: Option<&str>) -> Result<Response, ApiError> {
+pub fn session(couch: &Couch, req: &Req, via: Via) -> Result<Response, ApiError> {
     match req.method {
         Method::GET | Method::HEAD => {
-            let authenticated = if req.header("cookie").is_some_and(|c| c.contains("AuthSession=")) && user.is_some() {
-                "cookie"
-            } else {
-                "default"
+            let authenticated = match via {
+                Via::Cookie => "cookie",
+                Via::Default => "default",
             };
             Ok(json(
                 200,
                 &obj(vec![
                     ("ok", JValue::Bool(true)),
-                    ("userCtx", user_ctx(user)),
+                    ("userCtx", req.user.to_json(None)),
                     (
                         "info",
                         obj(vec![
@@ -165,20 +236,18 @@ pub fn session(couch: &Couch, req: &Req, user: Option<&str>) -> Result<Response,
                     get("password"),
                 )
             };
-            if !is_admin(couch, &name, &pass) {
-                return Err(incorrect());
-            }
+            let k = check_password(couch, &name, &pass).ok_or_else(incorrect)?;
             let mut r = json(
                 200,
                 &obj(vec![
                     ("ok", JValue::Bool(true)),
                     ("name", s(&name)),
-                    ("roles", JValue::Array(vec![s("_admin")])),
+                    ("roles", JValue::Array(k.user.roles.iter().map(s).collect())),
                 ]),
             );
             r.headers_mut().insert(
                 header::SET_COOKIE,
-                cookie_header(&make_cookie(couch, &name, now()), SESSION_SECONDS),
+                cookie_header(&make_cookie(couch, &name, &k.salt, now()), SESSION_SECONDS),
             );
             Ok(r)
         }
@@ -196,6 +265,10 @@ mod tests {
     use super::*;
     use crate::Config;
 
+    fn name(k: Option<Known>) -> Option<String> {
+        k.and_then(|k| k.user.name)
+    }
+
     #[test]
     fn cookies() {
         let couch = Couch::new(Config {
@@ -203,26 +276,53 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let c = make_cookie(&couch, "adm", now());
-        assert_eq!(check_cookie(&couch, &c).as_deref(), Some("adm"));
-        // expired, from the future, for a non-admin, or tampered with
+        let c = make_cookie(&couch, "adm", "", now());
+        assert_eq!(name(check_cookie(&couch, &c)).as_deref(), Some("adm"));
+        // expired, from the future, for a stranger, or tampered with
         assert_eq!(
-            check_cookie(&couch, &make_cookie(&couch, "adm", now() - SESSION_SECONDS - 1)),
+            name(check_cookie(
+                &couch,
+                &make_cookie(&couch, "adm", "", now() - SESSION_SECONDS - 1)
+            )),
             None
         );
-        assert_eq!(check_cookie(&couch, &make_cookie(&couch, "adm", now() + 3600)), None);
-        assert_eq!(check_cookie(&couch, &make_cookie(&couch, "eve", now())), None);
+        assert_eq!(
+            name(check_cookie(&couch, &make_cookie(&couch, "adm", "", now() + 3600))),
+            None
+        );
+        assert_eq!(name(check_cookie(&couch, &make_cookie(&couch, "eve", "", now()))), None);
         let mut raw = URL_SAFE_NO_PAD.decode(&c).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 1;
-        assert_eq!(check_cookie(&couch, &URL_SAFE_NO_PAD.encode(raw)), None);
-        assert_eq!(check_cookie(&couch, "garbage"), None);
+        assert_eq!(name(check_cookie(&couch, &URL_SAFE_NO_PAD.encode(raw))), None);
+        assert_eq!(name(check_cookie(&couch, "garbage")), None);
+        // signed with another salt
+        assert_eq!(
+            name(check_cookie(&couch, &make_cookie(&couch, "adm", "x", now()))),
+            None
+        );
         // another server's secret
         let other = Couch::new(Config {
             admins: vec![("adm".into(), "pass".into())],
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(check_cookie(&other, &c), None);
+        assert_eq!(name(check_cookie(&other, &c)), None);
+    }
+
+    #[test]
+    fn hashed_admins() {
+        let couch = Couch::new(Config {
+            admins: vec![("adm".into(), password::hash_admin("pass", 3))],
+            ..Default::default()
+        })
+        .unwrap();
+        let k = check_password(&couch, "adm", "pass").unwrap();
+        assert_eq!(k.salt.len(), 32);
+        assert!(k.user.is_admin());
+        // again, from the cache
+        assert!(check_password(&couch, "adm", "pass").is_some());
+        assert!(check_password(&couch, "adm", "nope").is_none());
+        assert!(check_password(&couch, "nobody", "pass").is_none());
     }
 }

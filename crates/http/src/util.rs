@@ -111,6 +111,8 @@ pub struct Req {
     pub query: Vec<(String, String)>,
     pub headers: HeaderMap,
     pub body: axum::body::Bytes,
+    /// Who sends it.
+    pub user: lounge_auth::UserCtx,
 }
 
 impl Req {

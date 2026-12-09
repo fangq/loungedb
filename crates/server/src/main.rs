@@ -67,6 +67,15 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // the system databases, as a CouchDB single-node setup makes them
+    for sys in ["_users", "_replicator"] {
+        if couch.get_db(sys).is_err() {
+            if let Err(e) = couch.create_db(sys) {
+                eprintln!("loungedb: cannot create {sys}: {}", e.reason);
+                std::process::exit(1);
+            }
+        }
+    }
     let listener = match tokio::net::TcpListener::bind(bind).await {
         Ok(l) => l,
         Err(e) => {

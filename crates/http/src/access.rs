@@ -1,0 +1,171 @@
+//! Who may do what: `_security` per database (`couch_db:check_is_member/1`,
+//! `check_is_admin/1`), the validation functions of design documents on every write, and the
+//! `_users` database's own rules.
+
+use std::sync::Arc;
+
+use lounge_auth::{users, DdocValidator, Security};
+use lounge_db::{AllDocsQuery, Doc, UpdateOptions};
+use lounge_jvalue::{JValue, Object};
+use lounge_revtree::Rev;
+
+use crate::couch::{Couch, DbHandle};
+use crate::util::{obj, s, ApiError, Req};
+
+/// `[couchdb] default_security = admin_only`: what a database without `_security` has.
+pub fn default_security() -> JValue {
+    let admin_only = || obj(vec![("roles", JValue::Array(vec![s("_admin")]))]);
+    obj(vec![("members", admin_only()), ("admins", admin_only())])
+}
+
+/// The `_security` object in effect.
+pub fn sec_json(h: &DbHandle) -> Result<JValue, ApiError> {
+    Ok(h.db.security()?.unwrap_or_else(default_security))
+}
+
+fn err(e: lounge_db::Error) -> ApiError {
+    e.into()
+}
+
+/// Only server admins.
+pub fn check_server_admin(req: &Req) -> Result<(), ApiError> {
+    if req.user.is_admin() {
+        return Ok(());
+    }
+    Err(if req.user.name.is_none() {
+        ApiError::new(401, "unauthorized", "You are not a server admin.")
+    } else {
+        ApiError::new(403, "forbidden", "You are not a server admin.")
+    })
+}
+
+/// Readers of a database: its members. Everyone may reach `_users` (its documents guard
+/// themselves), but only admins may list it.
+pub fn check_member(h: &DbHandle, req: &Req) -> Result<(), ApiError> {
+    if req.user.is_admin() {
+        return Ok(());
+    }
+    if h.db.name() == users::DB {
+        return Ok(());
+    }
+    Security::from_json(&sec_json(h)?).check_member(&req.user).map_err(err)
+}
+
+/// Whether the request is a database admin's.
+pub fn is_db_admin(h: &DbHandle, req: &Req) -> Result<bool, ApiError> {
+    Ok(req.user.is_admin() || Security::from_json(&sec_json(h)?).is_admin(&req.user))
+}
+
+/// Only database admins.
+pub fn check_db_admin(h: &DbHandle, req: &Req) -> Result<(), ApiError> {
+    if req.user.is_admin() {
+        return Ok(());
+    }
+    Security::from_json(&sec_json(h)?).check_admin(&req.user).map_err(err)
+}
+
+/// Requests on `_users` that list documents rather than name one: admins only.
+pub fn check_users_listing(h: &DbHandle, req: &Req) -> Result<(), ApiError> {
+    if h.db.name() == users::DB && !is_db_admin(h, req)? {
+        return Err(ApiError::new(
+            403,
+            "forbidden",
+            "Only admins can access _all_docs of system databases.",
+        ));
+    }
+    Ok(())
+}
+
+/// The design documents of a database (id and body), cached until one changes.
+pub fn design_docs(couch: &Couch, h: &DbHandle) -> Result<Arc<Vec<(String, Object)>>, ApiError> {
+    let range = |include_docs| AllDocsQuery {
+        start: Some("_design/".into()),
+        end: Some("_design0".into()),
+        inclusive_end: false,
+        include_docs,
+        ..Default::default()
+    };
+    let revs: Vec<(String, String)> =
+        h.db.all_docs(&range(false))?
+            .rows
+            .into_iter()
+            .map(|r| (r.id, r.rev.map(|r| r.to_string()).unwrap_or_default()))
+            .collect();
+    let key = h.db.name().to_string();
+    if let Some((cached, docs)) = couch.vdus.lock().expect("lock").get(&key) {
+        if *cached == revs {
+            return Ok(docs.clone());
+        }
+    }
+    let docs: Vec<(String, Object)> =
+        h.db.all_docs(&range(true))?
+            .rows
+            .into_iter()
+            .filter_map(|r| Some((r.id, r.doc?)))
+            .collect();
+    let docs = Arc::new(docs);
+    couch.vdus.lock().expect("lock").insert(key, (revs, docs.clone()));
+    Ok(docs)
+}
+
+/// The validator of a write by this request.
+pub fn validator(couch: &Couch, h: &DbHandle, req: &Req) -> Result<DdocValidator, ApiError> {
+    let ddocs = design_docs(couch, h)?;
+    let v = DdocValidator::new(h.db.name(), &ddocs, req.user.clone(), sec_json(h)?);
+    Ok(if h.db.name() == users::DB {
+        v.with("_users", users::VALIDATE)
+    } else {
+        v
+    })
+}
+
+/// `update_docs` as this request: the `_users` rules first, then every validation function.
+pub fn update(
+    couch: &Couch,
+    h: &DbHandle,
+    req: &Req,
+    mut docs: Vec<Doc>,
+    opts: UpdateOptions,
+) -> Result<Vec<Result<Rev, lounge_db::Error>>, ApiError> {
+    let v = validator(couch, h, req)?;
+    if h.db.name() != users::DB {
+        return Ok(h.db.update_docs_with(docs, opts, &v)?);
+    }
+    // couch_users_db:before_doc_update; a rejected document keeps its slot
+    let admin = is_db_admin(h, req)?;
+    let mut early: Vec<Option<lounge_db::Error>> = Vec::with_capacity(docs.len());
+    for d in &mut docs {
+        early.push(users::before_update(d, &req.user, admin, !opts.new_edits, couch.config.iterations).err());
+    }
+    if early.iter().all(Option::is_none) {
+        return Ok(h.db.update_docs_with(docs, opts, &v)?);
+    }
+    if opts.all_or_nothing {
+        return Ok(early
+            .into_iter()
+            .map(|e| Err(e.unwrap_or(lounge_db::Error::Aborted)))
+            .collect());
+    }
+    let keep: Vec<Doc> = docs
+        .into_iter()
+        .zip(&early)
+        .filter_map(|(d, e)| e.is_none().then_some(d))
+        .collect();
+    let mut done = h.db.update_docs_with(keep, opts, &v)?.into_iter();
+    Ok(early
+        .into_iter()
+        .map(|e| match e {
+            Some(e) => Err(e),
+            None => done.next().expect("one result per document"),
+        })
+        .collect())
+}
+
+/// A document read from `_users`, as this request may see it.
+pub fn after_read(couch: &Couch, h: &DbHandle, req: &Req, doc: &mut Object) -> Result<(), ApiError> {
+    if h.db.name() != users::DB {
+        return Ok(());
+    }
+    let admin = is_db_admin(h, req)?;
+    users::after_read(doc, &req.user, admin, &couch.config.public_fields).map_err(err)
+}

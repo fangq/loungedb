@@ -19,7 +19,7 @@ use lounge_jdata::Layout;
 use lounge_jvalue::{JValue, NdArray, Order};
 
 use crate::api::{explicit_rev, parse_rev, raw};
-use crate::couch::DbHandle;
+use crate::couch::{Couch, DbHandle};
 use crate::util::{json, ok_with, s, ApiError, ApiResult, Req};
 
 fn jerr(e: lounge_jdata::Error) -> ApiError {
@@ -102,10 +102,10 @@ fn array_at<'a>(v: &'a JValue, steps: &[Step], p: &str) -> Result<&'a lounge_jva
 }
 
 /// `GET` or `PUT .../_region/{path}`.
-pub fn region(h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
+pub fn region(couch: &Couch, h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
     match req.method {
         Method::GET | Method::HEAD => read(h, id, p, req),
-        Method::PUT => write(h, id, p, req),
+        Method::PUT => write(couch, h, id, p, req),
         _ => Err(ApiError::method_not_allowed("GET,HEAD,PUT")),
     }
 }
@@ -153,7 +153,7 @@ fn read(h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
     Ok(req.reply(200, &out))
 }
 
-fn write(h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
+fn write(couch: &Couch, h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
     let rev = explicit_rev(req)?.ok_or_else(|| ApiError::from(lounge_db::Error::Conflict))?;
     let mut doc = h.db.get_doc(id, Some(&rev)).map_err(|e| match e {
         lounge_db::Error::NotFound(_) => lounge_db::Error::Conflict,
@@ -213,7 +213,7 @@ fn write(h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
         start: rev.pos,
         ids: vec![rev.id.clone()],
     };
-    let new_rev = h.db.update_docs(vec![doc], UpdateOptions::default())?.remove(0)?;
+    let new_rev = crate::access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
     h.notifier.notify(h.db.info()?.update_seq);
     Ok(json(
         201,

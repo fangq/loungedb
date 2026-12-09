@@ -64,6 +64,23 @@ impl Default for UpdateOptions {
     }
 }
 
+/// A `validate_doc_update` hook: called for each document an update brings a body for (not
+/// for one that only lengthens a known path), with the revision it replaces when that is
+/// stored (the edited revision, or for a replicated edit its closest stored ancestor). An
+/// error rejects that document alone.
+pub trait Validator {
+    fn validate(&self, new: &Doc, old: Option<&Doc>) -> Result<(), Error>;
+}
+
+/// The validator that accepts everything.
+pub struct NoValidation;
+
+impl Validator for NoValidation {
+    fn validate(&self, _: &Doc, _: Option<&Doc>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 /// Database statistics, as `GET /{db}` reports them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbInfo {
@@ -246,6 +263,16 @@ impl Database {
     /// Applies documents: one result per document, in order, `Ok(rev)` with the revision
     /// stored (for replicated edits, the one given).
     pub fn update_docs(&self, docs: Vec<Doc>, opts: UpdateOptions) -> Result<Vec<Result<Rev, Error>>, Error> {
+        self.update_docs_with(docs, opts, &NoValidation)
+    }
+
+    /// `update_docs`, with each document that brings a body checked by `v` first.
+    pub fn update_docs_with(
+        &self,
+        docs: Vec<Doc>,
+        opts: UpdateOptions,
+        v: &dyn Validator,
+    ) -> Result<Vec<Result<Rev, Error>>, Error> {
         let n = docs.len();
         let mut results: Vec<Option<Result<Rev, Error>>> = vec![None; n];
         let mut w = self.store().write()?;
@@ -291,9 +318,9 @@ impl Database {
             let old = load_info(&w, id)?;
             let group = groups.remove(id).expect("grouped");
             let p = if opts.new_edits {
-                prep_interactive(&mut w, old.as_ref(), group, opts.all_or_nothing, &mut results)?
+                prep_interactive(&mut w, old.as_ref(), group, opts.all_or_nothing, v, &mut results)?
             } else {
-                prep_replicated(&mut w, old.as_ref(), group, &mut results)?
+                prep_replicated(&mut w, old.as_ref(), group, v, &mut results)?
             };
             prepared.insert(id.clone(), p);
             old_infos.insert(id.clone(), old.unwrap_or_else(|| FullDocInfo::new(id)));
@@ -670,6 +697,7 @@ fn prep_interactive(
     old: Option<&FullDocInfo>,
     group: Vec<(usize, Doc)>,
     allow_conflict: bool,
+    v: &dyn Validator,
     results: &mut [Option<Result<Rev, Error>>],
 ) -> Result<Vec<Prepared>, Error> {
     let leaf_revs: HashSet<Rev> = old
@@ -685,6 +713,20 @@ fn prep_interactive(
         };
         if !ok {
             results[idx] = Some(Err(Error::Conflict));
+            continue;
+        }
+        // the revision edited, or when re-creating a deleted document, its winner
+        let prior = match (old, doc.rev()) {
+            (Some(o), Some(prev)) => Some((o, prev)),
+            (Some(o), None) => o.winner().map(|(r, _)| (o, r)),
+            _ => None,
+        };
+        let old_doc = match prior {
+            Some((o, prev)) => read_rev(w, o, &prev)?.map(|(d, _)| d),
+            None => None,
+        };
+        if let Err(e) = v.validate(&doc, old_doc.as_ref()) {
+            results[idx] = Some(Err(e));
             continue;
         }
         // stubs refer to the revision edited: the first of doc.revs
@@ -718,14 +760,18 @@ fn prep_replicated(
     w: &mut WriteTxn,
     old: Option<&FullDocInfo>,
     group: Vec<(usize, Doc)>,
+    v: &dyn Validator,
     results: &mut [Option<Result<Rev, Error>>],
 ) -> Result<Vec<Prepared>, Error> {
     let mut out = Vec::new();
     // stubs refer to the closest stored ancestor of the new revision
-    let mut with_body =
-        |w: &mut WriteTxn, idx: usize, doc: Doc, results: &mut [Option<Result<Rev, Error>>]| match prepare_body(
-            w, &doc, 1, None,
-        ) {
+    let mut with_body = |w: &mut WriteTxn, idx: usize, doc: Doc, results: &mut [Option<Result<Rev, Error>>]| {
+        let old_doc = closest_ancestor(w, &doc)?;
+        if let Err(e) = v.validate(&doc, old_doc.as_ref()) {
+            results[idx] = Some(Err(e));
+            return Ok(());
+        }
+        match prepare_body(w, &doc, 1, None) {
             Ok(b) => {
                 let revs = doc.revs.clone();
                 out.push(Prepared {
@@ -741,7 +787,8 @@ fn prep_replicated(
                 Ok(())
             }
             Err(e) => Err(e),
-        };
+        }
+    };
     let Some(old) = old else {
         for (idx, doc) in group {
             with_body(w, idx, doc, results)?;
@@ -784,6 +831,20 @@ fn prep_replicated(
     }
     out.extend(revs_only);
     Ok(out)
+}
+
+/// The closest stored ancestor of a replicated revision (`ids[1..]`), as a document.
+fn closest_ancestor(w: &WriteTxn, doc: &Doc) -> Result<Option<Doc>, Error> {
+    let Some(info) = load_info(w, &doc.id)? else {
+        return Ok(None);
+    };
+    for (i, rid) in doc.revs.ids.iter().enumerate().skip(1) {
+        let rev = Rev::new(doc.revs.start - i as u64, rid.clone());
+        if let Some((d, _)) = read_rev(w, &info, &rev)? {
+            return Ok(Some(d));
+        }
+    }
+    Ok(None)
 }
 
 fn placeholder() -> Leaf {

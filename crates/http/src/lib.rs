@@ -4,6 +4,7 @@
 //! path segment as chttpd does and answered on tokio's blocking pool (the storage is
 //! synchronous).
 
+mod access;
 mod api;
 mod auth;
 mod changes;
@@ -73,14 +74,26 @@ async fn handle_inner(couch: Arc<Couch>, request: Request) -> Result<Response, A
         query,
         headers: parts.headers,
         body,
+        user: Default::default(),
     };
-    let user = auth::authenticate(&couch, &req)?;
+    let mut req = req;
+    let (user, via) = auth::authenticate(&couch, &req)?;
+    req.user = user;
     if req.path.len() == 1 && req.path[0] == "_session" {
-        return auth::session(&couch, &req, user.as_deref());
+        return auth::session(&couch, &req, via);
     }
     if let [db, feed] = req.path.as_slice() {
         if feed == "_changes" {
             let db = db.clone();
+            let (c, r) = (couch.clone(), req.clone());
+            let name = db.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+                let h = c.get_db(&name)?;
+                access::check_member(&h, &r)?;
+                access::check_users_listing(&h, &r)
+            })
+            .await
+            .map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))??;
             return changes::changes(couch, db, req).await;
         }
     }

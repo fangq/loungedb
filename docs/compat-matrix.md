@@ -12,7 +12,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `GET /_uuids` | 3 | done | chttpd_misc |
 | `GET /_all_dbs` | 3 | done | chttpd_misc |
 | `GET/POST /_dbs_info` | 3 | todo | chttpd_misc |
-| `/_session` | 6 | done | chttpd_auth |
+| `/_session` (admins and `_users`, cookie + Basic) | 6 | done | chttpd_auth |
 | `POST /_replicate` | 6 | todo | chttpd_misc |
 | `/_scheduler/jobs`, `/_scheduler/docs` | 6 | todo | couch_replicator_httpd |
 | `/_active_tasks` | 6 | todo | chttpd_misc |
@@ -40,7 +40,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `_revs_limit` | 3 | done | 1061-1070 |
 | `_purge`, `_purged_infos`, `_purged_infos_limit` | 3 | done | 912, 945, 1072 |
 | `_compact`, `_compact/{ddoc}`, `_view_cleanup` | 3/5 | partial (db compaction) | chttpd_httpd_handlers |
-| `_find`, `_index`, `_explain` | 5 | todo | mango_httpd |
+| `_find`, `_index`, `_explain` | 5 | done (json indexes) | mango_httpd |
 | `_time_seq`, `_auto_purge` | – | won't (yet) | 1089 |
 | `_partition/*`, `_temp_view` | – | won't (yet) | |
 
@@ -54,8 +54,8 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `/{db}/{doc}/{att}` GET (Range), PUT, DELETE | 3 | done (single ranges) | db_attachment_req 1860, 1978 |
 | `/{db}/_local/{id}` | 3 | done | 1120-1126 |
 | `/{db}/_design/{ddoc}` | 5 | done | 1113 |
-| `_design/{ddoc}/_view/{view}` | 5 | todo | couch_mrview_http |
-| `_design/{ddoc}/_info` | 5 | todo | |
+| `_design/{ddoc}/_view/{view}` (GET, POST, `/queries`) | 5 | done | couch_mrview_http |
+| `_design/{ddoc}/_info` | 5 | done | |
 | `_design/{ddoc}/_update/{fn}` | 5 | todo | |
 | `_design/{ddoc}/_show`, `_list`, `_rewrite` | 5 | won't (yet) | deprecated in CouchDB |
 
@@ -77,3 +77,14 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 ## Elixir suite (test/elixir/test) pass rate
 
 Not run yet; see Phase 7 in docs/plan.md. Replication with CouchDB 3.5.3 both ways: passing (`compat/run-interop.sh`).
+
+## Access control
+
+| Feature | Phase | Status | Notes |
+|---|---|---|---|
+| Server admins (`[admins]`, plain or `-pbkdf2:` / `-hashed-` hashes) | 6 | done | |
+| `_users` db: pbkdf2-sha256 hashing on save, `couch_users_db` read/write rules, CouchDB's users VDU | 6 | done | `simple`, `pbkdf2` (sha/sha256) and `simple+pbkdf2` verified |
+| `_security` members/admins (names and roles), `default_security = admin_only` | 6 | done | `_users` security is not editable |
+| `validate_doc_update` in design docs (forbidden/unauthorized) | 6 | done | applied to replicated edits too |
+| `require_valid_user`, `public_fields`, `iterations` | 6 | done | as `Config` fields |
+| JWT, proxy auth | 6 | todo | |

@@ -7,6 +7,15 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+lounge-jvalue.workspace = true
+lounge-db.workspace = true
+lounge-js.workspace = true
+serde_json.workspace = true
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+hmac = "0.12"
+sha2 = "0.10"
+sha1 = "0.10"
+getrandom = "0.3"
 
 [lints]
 workspace = true

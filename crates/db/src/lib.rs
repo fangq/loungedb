@@ -11,7 +11,7 @@ mod maint;
 mod reads;
 
 pub use atts::{Att, AttData, StoredAtt};
-pub use db::{Database, DbInfo, OpenOptions, UpdateOptions, DEFAULT_REVS_LIMIT};
+pub use db::{Database, DbInfo, NoValidation, OpenOptions, UpdateOptions, Validator, DEFAULT_REVS_LIMIT};
 pub use doc::{validate_doc_id, Doc, Revs};
 pub use info::{FullDocInfo, Leaf, RevValue};
 pub use maint::PurgeInfo;
@@ -28,6 +28,12 @@ pub enum Error {
     DocValidation(String),
     #[error("bad_request: Invalid rev format")]
     InvalidRev,
+    /// Rejected by a validation function (`{"forbidden": ...}`) or by access rules.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    /// A validation function's `{"unauthorized": ...}`.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
     #[error("conflict: Document update conflict.")]
     Conflict,
     /// A stub names an attachment the parent revision does not have.
@@ -68,6 +74,8 @@ impl Error {
             Error::IllegalDocId(_) => "illegal_docid",
             Error::DocValidation(_) => "doc_validation",
             Error::Conflict => "conflict",
+            Error::Forbidden(_) => "forbidden",
+            Error::Unauthorized(_) => "unauthorized",
             Error::MissingStub(_) => "missing_stub",
             Error::NotFound(_) => "not_found",
             Error::Aborted => "aborted",
@@ -82,6 +90,8 @@ impl Error {
             | Error::IllegalDocId(m)
             | Error::DocValidation(m)
             | Error::Corrupt(m)
+            | Error::Forbidden(m)
+            | Error::Unauthorized(m)
             | Error::MissingStub(m) => m.clone(),
             Error::InvalidRev => "Invalid rev format".into(),
             Error::Conflict => "Document update conflict.".into(),
@@ -101,6 +111,8 @@ impl Error {
         match self {
             Error::BadRequest(_) | Error::InvalidRev | Error::IllegalDocId(_) | Error::DocValidation(_) => 400,
             Error::Conflict => 409,
+            Error::Forbidden(_) => 403,
+            Error::Unauthorized(_) => 401,
             Error::MissingStub(_) => 412,
             Error::NotFound(_) => 404,
             Error::Aborted => 417,

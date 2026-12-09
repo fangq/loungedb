@@ -21,7 +21,7 @@ use lounge_mango::{Cond, Selector};
 use lounge_views::{push_doc_id, Update, ViewQuery, ViewResult};
 use md5::{Digest, Md5};
 
-use crate::couch::DbHandle;
+use crate::couch::{Couch, DbHandle};
 use crate::util::{json, obj, s, ApiError, ApiResult, Req};
 use crate::views::view_error;
 
@@ -138,7 +138,7 @@ fn indexes(h: &DbHandle) -> Result<Vec<Index>, ApiError> {
 }
 
 /// `/{db}/_index` and `/{db}/_index/{ddoc}/json/{name}`.
-pub fn index_req(h: &DbHandle, rest: &[&str], req: &Req) -> ApiResult {
+pub fn index_req(couch: &Couch, h: &DbHandle, rest: &[&str], req: &Req) -> ApiResult {
     match (req.method.clone(), rest) {
         (Method::GET, []) => {
             let mut list = vec![obj(vec![
@@ -159,7 +159,7 @@ pub fn index_req(h: &DbHandle, rest: &[&str], req: &Req) -> ApiResult {
                 ]),
             ))
         }
-        (Method::POST, []) => create_index(h, req),
+        (Method::POST, []) => create_index(couch, h, req),
         (Method::DELETE, [ddoc, "json", name]) | (Method::DELETE, ["_design", ddoc, "json", name]) => {
             let id = if ddoc.starts_with("_design/") {
                 ddoc.to_string()
@@ -183,7 +183,7 @@ pub fn index_req(h: &DbHandle, rest: &[&str], req: &Req) -> ApiResult {
                 start: rev.pos,
                 ids: vec![rev.id],
             };
-            h.db.update_docs(vec![d], UpdateOptions::default())?.remove(0)?;
+            crate::access::update(couch, h, req, vec![d], UpdateOptions::default())?.remove(0)?;
             h.notifier.notify(h.db.info()?.update_seq);
             Ok(json(200, &obj(vec![("ok", JValue::Bool(true))])))
         }
@@ -191,7 +191,7 @@ pub fn index_req(h: &DbHandle, rest: &[&str], req: &Req) -> ApiResult {
     }
 }
 
-fn create_index(h: &DbHandle, req: &Req) -> ApiResult {
+fn create_index(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
     let body = req.json_object()?;
     match body.get("type").and_then(JValue::as_str) {
         None | Some("json") => {}
@@ -296,7 +296,7 @@ fn create_index(h: &DbHandle, req: &Req) -> ApiResult {
             ids: vec![rev.id],
         };
     }
-    h.db.update_docs(vec![doc], UpdateOptions::default())?.remove(0)?;
+    crate::access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
     h.notifier.notify(h.db.info()?.update_seq);
     Ok(json(
         200,
