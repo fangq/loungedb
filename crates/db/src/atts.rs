@@ -390,7 +390,8 @@ impl StoredBody {
                 let mut r = ByteReader { b, at: 1 };
                 let n = r.varint()? as usize;
                 let at = r.at;
-                if at + n > b.len() {
+                // n comes from the record: compared without overflowing
+                if n > b.len() - at {
                     return Err(bad("a short body"));
                 }
                 Ok(Cow::Borrowed(&b[at..at + n]))
@@ -405,7 +406,7 @@ impl StoredBody {
                 let mut r = ByteReader { b: &plain, at: 0 };
                 let n = r.varint()? as usize;
                 let at = r.at;
-                if at + n > plain.len() {
+                if n > plain.len() - at {
                     return Err(bad("a short compressed body"));
                 }
                 Ok(Cow::Owned(plain[at..at + n].to_vec()))
@@ -530,6 +531,20 @@ mod tests {
         assert_eq!(b.encode_plain().unwrap()[0], 2);
         for cut in [1, 2, stored.len() / 2, stored.len() - 1] {
             assert!(StoredBody::decode(&stored[..cut]).is_err());
+        }
+    }
+
+    #[test]
+    fn huge_lengths_are_corrupt_not_a_panic() {
+        // found by fuzzing (fuzz/fuzz_targets/stored.rs): a length near usize::MAX
+        let crash = [0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0d];
+        assert!(StoredBody::fields_bytes(&crash).is_err());
+        assert!(StoredBody::decode(&crash).is_err());
+        for v in [4u8, 1, 0, 9] {
+            let mut b = crash;
+            b[0] = v;
+            let _ = StoredBody::fields_bytes(&b);
+            let _ = StoredBody::decode(&b);
         }
     }
 

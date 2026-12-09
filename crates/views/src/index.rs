@@ -311,7 +311,8 @@ fn decode_keys(b: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for _ in 0..n {
         let Some(len) = read_varint(b, &mut at) else { break };
-        let Some(k) = b.get(at..at + len as usize) else { break };
+        let Some(end) = at.checked_add(len as usize) else { break };
+        let Some(k) = b.get(at..end) else { break };
         out.push(k.to_vec());
         at += len as usize;
     }

@@ -1,0 +1,79 @@
+[package]
+name = "loungedb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+# not a member of the main workspace: it needs nightly Rust (compat/run-fuzz.sh)
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+lounge-bjdata = { path = "../crates/bjdata" }
+lounge-jvalue = { path = "../crates/jvalue" }
+lounge-collate = { path = "../crates/collate" }
+lounge-mango = { path = "../crates/mango" }
+lounge-db = { path = "../crates/db" }
+lounge-jdata = { path = "../crates/jdata" }
+lounge-http = { path = "../crates/http" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "bjdata_decode"
+path = "fuzz_targets/bjdata_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_doc"
+path = "fuzz_targets/json_doc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stored"
+path = "fuzz_targets/stored.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jdata"
+path = "fuzz_targets/jdata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lenient"
+path = "fuzz_targets/lenient.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "collate"
+path = "fuzz_targets/collate.rs"
+test = false
+doc = false
+bench = false
