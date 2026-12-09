@@ -375,10 +375,10 @@ impl Cond {
             Cond::Gte(a) => (Some((a.clone(), true)), None),
             Cond::Lt(a) => (None, Some((a.clone(), false))),
             Cond::Lte(a) => (None, Some((a.clone(), true))),
-            // mango_selector_range: [prefix, prefix U+10FFFF]
+            // mango_selector: [prefix, prefix U+FFFF]
             Cond::BeginsWith(p) => (
                 Some((JValue::Str(p.as_str().into()), true)),
-                Some((JValue::Str(format!("{p}\u{10FFFF}").into()), true)),
+                Some((JValue::Str(format!("{p}\u{FFFF}").into()), true)),
             ),
             _ => return None,
         })

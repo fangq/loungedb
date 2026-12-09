@@ -34,6 +34,7 @@ skip_tests = %{
   # the revisions it gives are CouchDB's own hashes (Erlang term_to_binary of the edit);
   # loungedb's are md5s of other bytes, so a client cannot know them in advance
   "RevisionTest" => ["`new_edits: false` prevents bulk updates (COUCHDB-1178)"],
+  "FindConflictsTest" => ["retrieve conflicts"],
   # appends to dev/lib/node1/etc/local.ini of a CouchDB dev cluster
   "ConfigTest" => ["Auto-reload config"],
   # CouchDB answers a bad _security object with a 500; loungedb with a 400

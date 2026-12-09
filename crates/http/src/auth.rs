@@ -170,11 +170,13 @@ pub fn authenticate(couch: &Couch, req: &Req) -> Result<(UserCtx, Via), ApiError
             .and_then(|b| String::from_utf8(b).ok())
             .ok_or_else(incorrect)?;
         let (name, pass) = creds.split_once(':').unwrap_or((&creds, ""));
-        lockout_check(couch, name)?;
+        // keyed by name and salt, as couch_auth_lockout is (a new password starts afresh)
+        let key = format!("{name}\0{}", lookup(couch, name).map(|k| k.salt).unwrap_or_default());
+        lockout_check(couch, &key)?;
         match check_password(couch, name, pass) {
             Some(k) => found.0 = k.user,
             None => {
-                lockout_count(couch, name);
+                lockout_count(couch, &key);
                 return Err(incorrect());
             }
         }
@@ -250,17 +252,19 @@ pub fn session(couch: &Couch, req: &Req, via: Via) -> Result<Response, ApiError>
                 &obj(vec![
                     ("ok", JValue::Bool(true)),
                     ("userCtx", req.user.to_json(None)),
-                    (
-                        "info",
-                        obj(vec![
+                    ("info", {
+                        let mut info = vec![
                             ("authentication_db", s(couch.users_db())),
                             (
                                 "authentication_handlers",
                                 JValue::Array(vec![s("cookie"), s("default")]),
                             ),
-                            ("authenticated", s(authenticated)),
-                        ]),
-                    ),
+                        ];
+                        if req.user.name.is_some() {
+                            info.push(("authenticated", s(authenticated)));
+                        }
+                        obj(info)
+                    }),
                 ]),
             ))
         }

@@ -557,7 +557,12 @@ impl ViewIndex {
                     // field indexes read only their fields, from the stored bytes
                     db.raw_fields(&id)?.map(|raw| self.emit_fields(&id, &raw))
                 } else {
-                    match db.open_doc(&id, &OpenOptions::default()) {
+                    // map functions see the conflicts, as couch_mrview_updater opens docs
+                    let o = OpenOptions {
+                        conflicts: true,
+                        ..Default::default()
+                    };
+                    match db.open_doc(&id, &o) {
                         Ok(doc) => Some(self.emit(js.as_ref(), &JValue::Object(doc))?),
                         Err(lounge_db::Error::NotFound(_)) => None,
                         Err(e) => return Err(e.into()),

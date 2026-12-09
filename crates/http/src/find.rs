@@ -734,7 +734,7 @@ fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
             Cond::Lte(JValue::Str(v)) => end = Some((v.to_string(), true)),
             Cond::BeginsWith(p) => {
                 start = Some(p.clone());
-                end = Some((format!("{p}\u{10FFFF}"), true));
+                end = Some((format!("{p}\u{FFFF}"), true));
             }
             _ => {}
         }
@@ -1048,7 +1048,15 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
                 if let Some((v, _)) = lo {
                     start.push(v.clone());
                 }
-                end.push(hi.as_ref().map_or_else(max, |(v, _)| v.clone()));
+                match hi {
+                    // an inclusive end takes every longer key (mango_idx_view:end_key/1)
+                    Some((v, true)) => {
+                        end.push(v.clone());
+                        end.push(max());
+                    }
+                    Some((v, false)) => end.push(v.clone()),
+                    None => end.push(max()),
+                }
             } else {
                 end.push(max());
             }

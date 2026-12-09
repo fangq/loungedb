@@ -417,6 +417,7 @@ fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
             put_doc(couch, h, id, doc, json_len, req, explicit_rev(req)?)
         }
         ref m if m.as_str() == "COPY" => copy_doc(couch, h, id, req),
+        Method::POST if !local => form_post(couch, h, id, req),
         Method::DELETE => {
             let rev = explicit_rev(req)?;
             let mut o = Object::new();
@@ -438,6 +439,77 @@ fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         }
         _ => Err(ApiError::method_not_allowed("DELETE,GET,HEAD,PUT")),
     }
+}
+
+/// `POST /{db}/{doc}` with `multipart/form-data` (chttpd_db:db_doc_req/3, an HTML form):
+/// a `_doc` field (the document) or a `_rev` one, and files in `_attachments` fields.
+fn form_post(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
+    lounge_db::validate_doc_id(id)?;
+    let ct = req.header("content-type").unwrap_or_default();
+    if !multipart::is_type(ct, "multipart/form-data") {
+        return Err(ApiError::new(
+            415,
+            "bad_content_type",
+            "Content-Type must be multipart/form-data",
+        ));
+    }
+    let boundary =
+        multipart::boundary(ct).ok_or_else(|| ApiError::bad_request("multipart/form-data without a boundary"))?;
+    let parts = multipart::parse(&req.body, &boundary)?;
+    let field = |n: &str| parts.iter().find(|p| p.form_name().as_deref() == Some(n));
+    let mut doc = match (field("_doc"), field("_rev")) {
+        (Some(d), _) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(d.body).map_err(|_| ApiError::bad_request("_doc must be a JSON object"))?;
+            let mut d = Doc::from_json(v.into())?;
+            d.id = id.to_string();
+            d
+        }
+        (None, Some(r)) => {
+            let rev = parse_rev(std::str::from_utf8(r.body).unwrap_or_default().trim())?;
+            let mut d = h.db.get_doc(id, Some(&rev))?;
+            d.revs = lounge_db::Revs {
+                start: rev.pos,
+                ids: vec![rev.id.clone()],
+            };
+            d
+        }
+        (None, None) => Doc {
+            id: id.to_string(),
+            ..Default::default()
+        },
+    };
+    for p in parts
+        .iter()
+        .filter(|p| p.form_name().as_deref() == Some("_attachments"))
+    {
+        let Some(name) = p.filename().filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let att = lounge_db::Att {
+            name: name.clone(),
+            content_type: p
+                .header("content-type")
+                .unwrap_or(lounge_db::atts::DEFAULT_CONTENT_TYPE)
+                .to_string(),
+            revpos: None,
+            length: Some(p.body.len() as u64),
+            digest: None,
+            gzip: false,
+            data: AttData::Inline(p.body.to_vec()),
+        };
+        match doc.atts.iter().position(|a| a.name == name) {
+            Some(i) => doc.atts[i] = att,
+            None => doc.atts.push(att),
+        }
+    }
+    validate_att_names(&doc)?;
+    let rev = crate::access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
+    h.notifier.notify(h.db.info()?.update_seq);
+    Ok(with_etag(
+        json(201, &ok_with(vec![("id", s(id)), ("rev", s(rev.to_string()))])),
+        &rev.to_string(),
+    ))
 }
 
 /// `COPY /{db}/{doc}` with `Destination: target[?rev=...]`: the source revision (`?rev=` or
@@ -741,6 +813,8 @@ fn byte_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> 
             let n: u64 = n.parse().map_err(|_| ())?;
             (len.saturating_sub(n), len)
         }
+        // "bytes=0-" asks for all of it: a plain 200, as CouchDB answers
+        ("0", "") => return Ok(None),
         (a, "") => (a.parse().map_err(|_| ())?, len),
         (a, b) => (
             a.parse().map_err(|_| ())?,
@@ -851,6 +925,7 @@ fn put_doc(
     }
     doc.id = id.to_string();
     lounge_db::validate_doc_id(id)?;
+    validate_att_names(&doc)?;
     match (&rev, doc.rev()) {
         (Some(a), Some(b)) if *a != b => {
             return Err(ApiError::bad_request(
@@ -883,9 +958,17 @@ fn put_doc(
                 all_or_nothing: false,
             },
         )?
-        .remove(0)?;
+        .remove(0);
         h.notifier.notify(h.db.info()?.update_seq);
-        r
+        match r {
+            Ok(r) => r,
+            // batch=ok is accepted before it is written: its failures are not reported
+            // (chttpd_db spawns the update and answers 202)
+            Err(_) if req.param("batch") == Some("ok") => {
+                return Ok(json(202, &ok_with(vec![("id", s(id))])));
+            }
+            Err(e) => return Err(e.into()),
+        }
     };
     let rev = new_rev.to_string();
     let batch = req.param("batch") == Some("ok");
@@ -900,6 +983,17 @@ fn put_doc(
         resp.headers_mut().insert(header::LOCATION, v);
     }
     Ok(resp)
+}
+
+/// `chttpd_db:validate_attachment_names/1`: no name starts with `_`.
+fn validate_att_names(d: &Doc) -> Result<(), ApiError> {
+    match d.atts.iter().find(|a| a.name.starts_with('_')) {
+        Some(a) => Err(ApiError::bad_request(format!(
+            "Attachment name '{}' starts with prohibited character '_'",
+            a.name
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn bulk_docs(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
@@ -937,6 +1031,7 @@ fn bulk_docs(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
     let mut slots: Vec<Result<usize, Doc>> = Vec::new();
     for d in list {
         let mut d = Doc::from_json(d.clone())?;
+        validate_att_names(&d)?;
         if d.id.is_empty() {
             if !new_edits {
                 return Err(ApiError::bad_request("Document id must not be empty"));

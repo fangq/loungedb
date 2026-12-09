@@ -239,7 +239,8 @@ impl ViewIndex {
         if reduce.is_some() && q.include_docs {
             return Err(Error::BadRequest("`include_docs` is invalid for reduce".into()));
         }
-        if reduce.is_none() && (q.group || q.group_level.is_some()) && def.reduce.is_none() {
+        // grouping needs a reduce that runs (a map view, or reduce=false, cannot group)
+        if reduce.is_none() && (q.group || q.group_level.is_some()) {
             return Err(Error::BadRequest("Invalid use of grouping on a map view.".into()));
         }
         let seq = match q.update {
@@ -433,8 +434,11 @@ fn group_key(key: &JValue, level: Option<u64>) -> JValue {
 /// `include_docs`: the row's document, or the one its value links to (`{"_id": ...}`).
 fn linked_doc(db: &Database, row: &Row, conflicts: bool) -> Result<JValue, Error> {
     let (id, rev) = match &row.value {
-        JValue::Object(o) if o.contains_key("_id") => (
-            o.get("_id").and_then(JValue::as_str).unwrap_or_default().to_string(),
+        // {"_id": ...} links another document; a "_rev" (with or without "_id") picks the revision
+        JValue::Object(o) if o.contains_key("_id") || o.contains_key("_rev") => (
+            o.get("_id")
+                .and_then(JValue::as_str)
+                .map_or_else(|| row.id.clone(), String::from),
             o.get("_rev").and_then(JValue::as_str).and_then(|r| Rev::parse(r).ok()),
         ),
         _ => (row.id.clone(), None),

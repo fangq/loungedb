@@ -19,6 +19,14 @@ impl Part<'_> {
         self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
+    /// The `name` of a `Content-Disposition: form-data` header.
+    pub fn form_name(&self) -> Option<String> {
+        let cd = self.header("content-disposition")?;
+        cd.split(';')
+            .map(str::trim)
+            .find_map(|p| p.strip_prefix("name=").map(|v| v.trim_matches('"').to_string()))
+    }
+
     /// The `filename` of a `Content-Disposition` header.
     pub fn filename(&self) -> Option<String> {
         let cd = self.header("content-disposition")?;
