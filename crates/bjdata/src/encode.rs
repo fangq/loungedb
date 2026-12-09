@@ -116,7 +116,7 @@ fn sign_mag(i: i64) -> (bool, u64) {
 
 /// The smallest integer marker holding [lo, hi] in jsonlab's order (`smallest()`).
 fn smallest(lo: (bool, u64), hi: (bool, u64)) -> Option<u8> {
-    const ORDER: [u8; 8] = [b'U', b'i', b'u', b'I', b'm', b'l', b'M', b'L'];
+    const ORDER: [u8; 8] = *b"UiuImlML";
     ORDER.into_iter().find(|&m| {
         let bits = marker_bytes(m) * 8;
         let signed = matches!(m, b'i' | b'I' | b'l' | b'L');

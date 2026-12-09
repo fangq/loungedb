@@ -1,4 +1,4 @@
-//! The server binary: starts, answers, and stops cleanly on SIGINT.
+//! The server binary: starts, answers, and stops cleanly on SIGINT (on Unix).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -52,13 +52,22 @@ fn serves_and_shuts_down() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot listen"));
-    let ok = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(ok.success());
-    let status = child.wait().unwrap();
-    assert!(status.success(), "{status:?}");
+    // a clean stop on SIGINT where there are signals; elsewhere the process is ended
+    #[cfg(unix)]
+    {
+        let ok = Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status:?}");
+    }
+    #[cfg(not(unix))]
+    {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
     // a data directory that cannot be made
     let file = dir.join("afile");
     std::fs::File::create(&file).unwrap().write_all(b"x").unwrap();

@@ -8,7 +8,6 @@ authors.workspace = true
 
 [dependencies]
 lounge-jvalue.workspace = true
-base64 = "0.22"
 flate2 = "1"
 zstd = "0.14"
 lz4_flex = "0.14"
