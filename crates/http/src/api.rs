@@ -51,7 +51,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         ["_up"] => only(&req, &[Method::GET], || Ok(json(200, &obj(vec![("status", s("ok"))])))),
         ["_uuids"] => uuids(couch, &req),
         ["_node", rest @ ..] => crate::node::node(couch, rest, &req),
-        ["_membership"] => crate::node::membership(&req),
+        ["_membership"] => crate::node::membership(couch, &req),
         ["_dbs_info"] => crate::node::dbs_info(couch, &req),
         ["_active_tasks"] | ["_scheduler", ..] => crate::replicate::scheduler(couch, &path, &req),
         ["_all_dbs"] => only(&req, &[Method::GET], || {
@@ -65,14 +65,14 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         [db] => db_req(couch, db, &req),
         [db, rest @ ..] => {
             let h = couch.get_db(db)?;
-            access::check_member(&h, &req)?;
+            access::check_member(couch, &h, &req)?;
             let listing = matches!(
                 rest,
                 ["_all_docs" | "_design_docs" | "_local_docs" | "_find" | "_explain" | "_bulk_get" | "_index", ..]
                     | ["_design", _, "_view", ..]
             ) || (req.method == Method::GET && req.param("open_revs").is_some());
             if listing {
-                access::check_users_listing(&h, &req)?;
+                access::check_users_listing(couch, &h, &req)?;
             }
             let admin_only = matches!(
                 rest,
@@ -85,6 +85,9 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_all_docs"] => all_docs(&h, &req, Listing::All),
                 ["_design_docs"] => all_docs(&h, &req, Listing::Design),
                 ["_local_docs"] => all_docs(&h, &req, Listing::Local),
+                ["_all_docs", "queries"] => all_docs_queries(&h, &req, Listing::All),
+                ["_design_docs", "queries"] => all_docs_queries(&h, &req, Listing::Design),
+                ["_local_docs", "queries"] => all_docs_queries(&h, &req, Listing::Local),
                 ["_bulk_docs"] => only(&req, &[Method::POST], || bulk_docs(couch, &h, &req)),
                 ["_index", rest @ ..] => crate::find::index_req(couch, &h, rest, &req),
                 ["_find"] => crate::find::find(&h, &req),
@@ -92,7 +95,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_revs_diff"] => only(&req, &[Method::POST], || revs_diff(&h, &req, false)),
                 ["_missing_revs"] => only(&req, &[Method::POST], || revs_diff(&h, &req, true)),
                 ["_bulk_get"] => only(&req, &[Method::POST], || bulk_get(&h, &req)),
-                ["_security"] => security(&h, &req),
+                ["_security"] => security(couch, &h, &req),
                 ["_revs_limit"] => revs_limit(&h, &req),
                 ["_ensure_full_commit"] => only(&req, &[Method::POST], || {
                     Ok(json(201, &ok_with(vec![("instance_start_time", s("0"))])))
@@ -114,13 +117,18 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_local", name] => doc_req(couch, &h, &format!("_local/{name}"), &req),
                 ["_local", _, ..] => Err(ApiError::bad_request("_local documents do not accept attachments.")),
                 // any other _-name is a document id to chttpd, refused when written
-                [special]
+                [special, att @ ..]
                     if special.starts_with('_')
+                        && !matches!(*special, "_design" | "_local")
                         && !special.starts_with("_design/")
                         && !special.starts_with("_local/")
                         && !matches!(req.method, Method::GET | Method::HEAD) =>
                 {
-                    doc_req(couch, &h, special, &req)
+                    if att.is_empty() {
+                        doc_req(couch, &h, special, &req)
+                    } else {
+                        att_req(couch, &h, special, &att.join("/"), &req)
+                    }
                 }
                 // an id sent as one encoded segment (_design%2Ffoo) is a document
                 [special, ..]
@@ -256,7 +264,7 @@ fn db_req(couch: &Couch, db: &str, req: &Req) -> ApiResult {
     if matches!(req.method, Method::PUT | Method::DELETE) {
         access::check_server_admin(req)?;
     } else {
-        access::check_member(&*couch.get_db(db)?, req)?;
+        access::check_member(couch, &*couch.get_db(db)?, req)?;
     }
     match req.method {
         Method::GET | Method::HEAD => Ok(json(200, &db_info(couch, &*couch.get_db(db)?)?)),
@@ -292,11 +300,11 @@ fn db_req(couch: &Couch, db: &str, req: &Req) -> ApiResult {
     }
 }
 
-fn security(h: &DbHandle, req: &Req) -> ApiResult {
+fn security(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
     match req.method {
         Method::GET | Method::HEAD => Ok(json(200, &access::sec_json(h)?)),
         Method::PUT => {
-            if h.db.name() == lounge_auth::users::DB {
+            if couch.is_users_db(h.db.name()) {
                 return Err(ApiError::new(
                     403,
                     "forbidden",
@@ -635,10 +643,13 @@ fn att_req(couch: &Couch, h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiR
         Method::GET | Method::HEAD => get_att(h, id, name, req),
         Method::PUT | Method::DELETE => {
             let rev = explicit_rev(req)?;
+            let deleting = req.method == Method::DELETE;
             let mut doc = match &rev {
                 Some(r) => h.db.get_doc(id, Some(r)).map_err(|e| match e {
-                    lounge_db::Error::NotFound(_) => lounge_db::Error::Conflict,
-                    e => e,
+                    // as chttpd answers it: 409, but not_found/missing_rev
+                    lounge_db::Error::NotFound(_) if deleting => ApiError::new(409, "not_found", "missing_rev"),
+                    lounge_db::Error::NotFound(_) => lounge_db::Error::Conflict.into(),
+                    e => e.into(),
                 })?,
                 None if req.method == Method::DELETE => return Err(lounge_db::Error::Conflict.into()),
                 // a new document, unless one is there (then a rev is needed)
@@ -822,7 +833,11 @@ fn put_doc(
     match (&rev, doc.rev()) {
         (Some(a), Some(b)) if *a != b => {
             return Err(ApiError::bad_request(
-                "Document rev from request body and query string have different values",
+                if req.param("rev").is_none() && req.header("if-match").is_some() {
+                    "Document rev and etag have different values"
+                } else {
+                    "Document rev from request body and query string have different values"
+                },
             ));
         }
         (Some(a), None) => {
@@ -868,8 +883,10 @@ fn put_doc(
 
 fn bulk_docs(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
     let body = req.json_object()?;
-    let Some(JValue::Array(list)) = body.get("docs") else {
-        return Err(ApiError::bad_request("POST body must include `docs` parameter."));
+    let list = match body.get("docs") {
+        Some(JValue::Array(list)) => list,
+        Some(_) => return Err(ApiError::bad_request("`docs` parameter must be an array.")),
+        None => return Err(ApiError::bad_request("POST body must include `docs` parameter.")),
     };
     let flag = |k: &str, d: bool| match body.get(k) {
         None => Ok(d),
@@ -877,7 +894,23 @@ fn bulk_docs(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
         Some(_) => Err(ApiError::bad_request(format!("`{k}` parameter must be a boolean."))),
     };
     let new_edits = flag("new_edits", true)?;
-    let all_or_nothing = flag("all_or_nothing", false)?;
+    // CouchDB 3 refuses all_or_nothing, every document (fabric_doc_update:validate_atomic_update/3)
+    if new_edits && flag("all_or_nothing", false)? {
+        let refused = list
+            .iter()
+            .map(|d| {
+                let mut o = Object::new();
+                o.insert(
+                    "id".into(),
+                    d.as_object().and_then(|o| o.get("_id")).cloned().unwrap_or(s("")),
+                );
+                o.insert("error".into(), s("not_implemented"));
+                o.insert("reason".into(), s("all_or_nothing is not supported"));
+                JValue::Object(o)
+            })
+            .collect();
+        return Ok(json(417, &JValue::Array(refused)));
+    }
     // documents in order; _local ones apart
     let mut docs = Vec::new();
     let mut slots: Vec<Result<usize, Doc>> = Vec::new();
@@ -904,21 +937,10 @@ fn bulk_docs(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
         docs,
         UpdateOptions {
             new_edits,
-            all_or_nothing,
+            all_or_nothing: false,
         },
     )?;
     h.notifier.notify(h.db.info()?.update_seq);
-    if all_or_nothing && results.iter().any(|r| matches!(r, Err(lounge_db::Error::Aborted))) {
-        let errors = results
-            .iter()
-            .zip(&ids)
-            .filter_map(|(r, id)| match r {
-                Err(e) if !matches!(e, lounge_db::Error::Aborted) => Some(error_row(id, e)),
-                _ => None,
-            })
-            .collect();
-        return Ok(json(417, &JValue::Array(errors)));
-    }
     let mut out = Vec::new();
     for slot in slots {
         let row = match slot {
@@ -1094,6 +1116,35 @@ fn key_param(req: &Req, body: &Object, names: &[&str]) -> Result<Option<String>,
 }
 
 fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
+    Ok(req.reply(200, &all_docs_value(h, req, listing)?))
+}
+
+/// `POST /{db}/_all_docs/queries` (and `_design_docs`, `_local_docs`): one result per query
+/// object, which takes the parameters a body may have.
+fn all_docs_queries(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
+    if req.method != Method::POST {
+        return Err(ApiError::method_not_allowed("POST"));
+    }
+    let body = req.json_object()?;
+    let Some(JValue::Array(list)) = body.get("queries") else {
+        return Err(ApiError::bad_request("`queries` member must be an array"));
+    };
+    let mut results = Vec::with_capacity(list.len());
+    for q in list {
+        let JValue::Object(_) = q else {
+            return Err(ApiError::bad_request("each query must be an object"));
+        };
+        let one = Req {
+            query: Vec::new(),
+            body: serde_json::Value::from(q).to_string().into(),
+            ..req.clone()
+        };
+        results.push(all_docs_value(h, &one, listing)?);
+    }
+    Ok(req.reply(200, &obj(vec![("results", JValue::Array(results))])))
+}
+
+fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, ApiError> {
     let body = match req.method {
         Method::GET | Method::HEAD => Object::new(),
         Method::POST => {
@@ -1166,17 +1217,14 @@ fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
         if let Some(l) = limit {
             res.rows.truncate(l as usize);
         }
-        return Ok(req.reply(
-            200,
-            &all_docs_json(
-                h,
-                &res,
-                Some(&keys),
-                include_docs,
-                listing,
-                bool_of("update_seq", false)?,
-            )?,
-        ));
+        return all_docs_json(
+            h,
+            &res,
+            Some(&keys),
+            include_docs,
+            listing,
+            bool_of("update_seq", false)?,
+        );
     }
     let key = key_param(req, &body, &["key"])?;
     let mut q = AllDocsQuery {
@@ -1222,7 +1270,7 @@ fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
         res.total_rows = rank("_design0")?.saturating_sub(rank("_design/")?);
     }
     let with_seq = bool_of("update_seq", false)?;
-    Ok(req.reply(200, &all_docs_json(h, &res, None, include_docs, listing, with_seq)?))
+    all_docs_json(h, &res, None, include_docs, listing, with_seq)
 }
 
 fn all_docs_json(

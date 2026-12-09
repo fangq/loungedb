@@ -41,11 +41,11 @@ pub fn check_server_admin(req: &Req) -> Result<(), ApiError> {
 
 /// Readers of a database: its members. Everyone may reach `_users` (its documents guard
 /// themselves), but only admins may list it.
-pub fn check_member(h: &DbHandle, req: &Req) -> Result<(), ApiError> {
+pub fn check_member(couch: &Couch, h: &DbHandle, req: &Req) -> Result<(), ApiError> {
     if req.user.is_admin() {
         return Ok(());
     }
-    if h.db.name() == users::DB {
+    if couch.is_users_db(h.db.name()) {
         return Ok(());
     }
     Security::from_json(&sec_json(h)?).check_member(&req.user).map_err(err)
@@ -65,8 +65,8 @@ pub fn check_db_admin(h: &DbHandle, req: &Req) -> Result<(), ApiError> {
 }
 
 /// Requests on `_users` that list documents rather than name one: admins only.
-pub fn check_users_listing(h: &DbHandle, req: &Req) -> Result<(), ApiError> {
-    if h.db.name() == users::DB && !is_db_admin(h, req)? {
+pub fn check_users_listing(couch: &Couch, h: &DbHandle, req: &Req) -> Result<(), ApiError> {
+    if couch.is_users_db(h.db.name()) && !is_db_admin(h, req)? {
         return Err(ApiError::new(
             403,
             "forbidden",
@@ -112,11 +112,27 @@ pub fn design_docs(couch: &Couch, h: &DbHandle) -> Result<Arc<Vec<(String, Objec
 pub fn validator(couch: &Couch, h: &DbHandle, req: &Req) -> Result<DdocValidator, ApiError> {
     let ddocs = design_docs(couch, h)?;
     let v = DdocValidator::new(h.db.name(), &ddocs, req.user.clone(), sec_json(h)?);
-    Ok(if h.db.name() == users::DB {
+    Ok(if couch.is_users_db(h.db.name()) {
         v.with("_users", users::VALIDATE)
     } else {
         v
     })
+}
+
+/// The validation functions, after the checks a design document gets (`couch_mrview:validate/2`:
+/// views the indexer can use).
+struct Checked(DdocValidator);
+
+impl lounge_db::Validator for Checked {
+    fn validate(&self, new: &Doc, old: Option<&Doc>) -> Result<(), lounge_db::Error> {
+        if new.id.starts_with("_design/") && !new.deleted {
+            lounge_views::validate_ddoc(&new.body).map_err(|e| {
+                let (_, _, reason) = e.parts();
+                lounge_db::Error::InvalidDesignDoc(reason)
+            })?;
+        }
+        self.0.validate(new, old)
+    }
 }
 
 /// `update_docs` as this request: the `_users` rules first, then every validation function.
@@ -127,7 +143,7 @@ pub fn update(
     mut docs: Vec<Doc>,
     opts: UpdateOptions,
 ) -> Result<Vec<Result<Rev, lounge_db::Error>>, ApiError> {
-    let v = validator(couch, h, req)?;
+    let v = Checked(validator(couch, h, req)?);
     if crate::replicate::is_replicator_db(h.db.name()) {
         let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
         let r = h.db.update_docs_with(docs, opts, &v)?;
@@ -137,7 +153,7 @@ pub fn update(
         crate::replicate::after_update(couch, h.db.name(), &ids);
         return Ok(r);
     }
-    if h.db.name() != users::DB {
+    if !couch.is_users_db(h.db.name()) {
         return Ok(h.db.update_docs_with(docs, opts, &v)?);
     }
     // couch_users_db:before_doc_update; a rejected document keeps its slot
@@ -172,7 +188,7 @@ pub fn update(
 
 /// A document read from `_users`, as this request may see it.
 pub fn after_read(couch: &Couch, h: &DbHandle, req: &Req, doc: &mut Object) -> Result<(), ApiError> {
-    if h.db.name() != users::DB {
+    if !couch.is_users_db(h.db.name()) {
         return Ok(());
     }
     let admin = is_db_admin(h, req)?;

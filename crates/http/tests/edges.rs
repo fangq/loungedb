@@ -84,9 +84,14 @@ async fn index_errors() {
         )
         .await;
     assert_eq!((s, v["error"].as_str()), (400, Some("invalid_design_doc")));
-    // a query design document whose views member is not an object gets one
-    t.ok("PUT", "/db/_design/odd", Some(json!({"language": "query", "views": 3})))
-        .await;
+    // a views member that is not an object is refused; a query design document without one
+    // gets one
+    assert_eq!(
+        t.status("PUT", "/db/_design/odd", Some(json!({"language": "query", "views": 3})))
+            .await,
+        400
+    );
+    t.ok("PUT", "/db/_design/odd", Some(json!({"language": "query"}))).await;
     t.ok(
         "POST",
         "/db/_index",
@@ -97,7 +102,7 @@ async fn index_errors() {
     t.ok(
         "PUT",
         "/db/_design/junk",
-        Some(json!({"language": "query", "views": {"a": {}, "b": {"options": {"def": {"fields": 3}}}}})),
+        Some(json!({"language": "query", "views": {"a": {"map": {}}, "b": {"map": {}, "options": {"def": {"fields": 3}}}}})),
     )
     .await;
     let list = t.ok("GET", "/db/_index", None).await;
@@ -285,16 +290,41 @@ async fn view_parameters() {
 async fn view_definitions_and_reduces() {
     let t = T::new();
     t.ok("PUT", "/db", None).await;
-    for (name, ddoc) in [
-        ("a", json!({"views": {"v": 3}})),
-        ("b", json!({"views": {"v": {"map": 3}}})),
-        ("c", json!({"views": {"v": {"map": "function(d){}", "reduce": 3}}})),
-        ("d", json!({"language": "query", "views": {"v": {"map": {}}}})),
+    // refused when written, as couch_mrview:validate/2 refuses them
+    for (name, ddoc, reason) in [
+        ("a", json!({"views": {"v": 3}}), "`views.v` field must have object type"),
+        (
+            "b",
+            json!({"views": {"v": {"map": 3}}}),
+            "`views.v.map` field must have string type",
+        ),
+        (
+            "c",
+            json!({"views": {"v": {"map": "function(d){}", "reduce": 3}}}),
+            "`views.v.reduce` field must have string type",
+        ),
+        (
+            "e",
+            json!({"views": {"v": {"map": "function(d){}", "reduce": "_median"}}}),
+            "`_median` is not a supported reduce function.",
+        ),
     ] {
-        t.ok("PUT", &format!("/db/_design/{name}"), Some(ddoc)).await;
-        let (s, v) = t.call("GET", &format!("/db/_design/{name}/_view/v"), None).await;
-        assert!(s >= 400, "{name}: {s} {v}");
+        let (s, v) = t.call("PUT", &format!("/db/_design/{name}"), Some(ddoc)).await;
+        assert_eq!(
+            (s, v),
+            (400, json!({"error": "invalid_design_doc", "reason": reason})),
+            "{name}"
+        );
     }
+    // stored, but no index can be made of it
+    t.ok(
+        "PUT",
+        "/db/_design/d",
+        Some(json!({"language": "query", "views": {"v": {"map": {}}}})),
+    )
+    .await;
+    let (s, v) = t.call("GET", "/db/_design/d/_view/v", None).await;
+    assert!(s >= 400, "d: {s} {v}");
     t.ok(
         "POST",
         "/db/_bulk_docs",

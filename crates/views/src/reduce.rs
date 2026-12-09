@@ -1,5 +1,6 @@
 //! The built-in reduce functions (`couch_query_servers:builtin_reduce/4`): `_sum`, `_count`,
-//! `_stats` and `_approx_count_distinct`, with their rereduce forms.
+//! `_stats`, `_approx_count_distinct`, `_top_N`, `_bottom_N`, `_first` and `_last`, with their
+//! rereduce forms. As in CouchDB, a name is matched by its prefix (`_sum\n` is `_sum`).
 
 use std::collections::HashSet;
 
@@ -14,21 +15,97 @@ pub enum Reduce {
     Count,
     Stats,
     ApproxCountDistinct,
+    /// The N largest values, by collation, without repeats.
+    Top(usize),
+    /// The N smallest values.
+    Bottom(usize),
+    /// The value of the row with the lowest key (`[key, value]` while reducing).
+    First,
+    /// The value of the row with the highest key.
+    Last,
     /// A JavaScript function's source.
     Js(String),
 }
 
+/// The largest N of `_top_N` and `_bottom_N`.
+const MAX_RANK: usize = 100;
+
 impl Reduce {
     pub fn from_source(src: &str) -> Result<Reduce, Error> {
-        Ok(match src.trim() {
-            "_sum" => Reduce::Sum,
-            "_count" => Reduce::Count,
-            "_stats" => Reduce::Stats,
-            "_approx_count_distinct" => Reduce::ApproxCountDistinct,
-            s if s.starts_with('_') => return Err(Error::BadRequest(format!("Unknown builtin reduce function: {s}"))),
-            s => Reduce::Js(s.to_string()),
+        let t = src.trim_start();
+        if !t.starts_with('_') {
+            return Ok(Reduce::Js(src.to_string()));
+        }
+        let rank = |n: &str| -> Result<usize, Error> {
+            match n.parse::<i64>() {
+                Ok(v) if (1..=MAX_RANK as i64).contains(&v) => Ok(v as usize),
+                Ok(_) => Err(Error::InvalidDdoc(format!(
+                    "rank value must be between 1 and {MAX_RANK}"
+                ))),
+                Err(_) => Err(Error::InvalidDdoc("invalid rank reducer".into())),
+            }
+        };
+        // couch_mrview:validate/2: prefixes, in this order
+        Ok(if t.starts_with("_sum") {
+            Reduce::Sum
+        } else if t.starts_with("_count") {
+            Reduce::Count
+        } else if t.starts_with("_stats") {
+            Reduce::Stats
+        } else if t.starts_with("_approx_count_distinct") {
+            Reduce::ApproxCountDistinct
+        } else if let Some(n) = t.strip_prefix("_top_") {
+            Reduce::Top(rank(n)?)
+        } else if let Some(n) = t.strip_prefix("_bottom_") {
+            Reduce::Bottom(rank(n)?)
+        } else if t.starts_with("_first") {
+            Reduce::First
+        } else if t.starts_with("_last") {
+            Reduce::Last
+        } else {
+            return Err(Error::InvalidDdoc(format!("`{t}` is not a supported reduce function.")));
         })
     }
+}
+
+/// `_top_N`/`_bottom_N`: the values in collation order (largest first for `_top`), without
+/// repeats, the first `n`.
+fn ranked(values: impl Iterator<Item = JValue>, n: usize, top: bool) -> JValue {
+    let mut all: Vec<JValue> = values.collect();
+    all.sort_by(|a, b| {
+        let o = lounge_collate::compare(a, b);
+        if top {
+            o.reverse()
+        } else {
+            o
+        }
+    });
+    all.dedup_by(|a, b| lounge_collate::compare(a, b).is_eq());
+    all.truncate(n);
+    JValue::Array(all)
+}
+
+/// `_first`/`_last`: the `[key, value]` pair with the lowest (highest) key; the earliest
+/// (latest) of equal keys.
+fn first_last(pairs: impl Iterator<Item = (JValue, JValue)>, last: bool) -> JValue {
+    let mut best: Option<(JValue, JValue)> = None;
+    for (k, v) in pairs {
+        let better = match &best {
+            None => true,
+            Some((bk, _)) => {
+                let o = lounge_collate::compare(&k, bk);
+                if last {
+                    o.is_ge()
+                } else {
+                    o.is_lt()
+                }
+            }
+        };
+        if better {
+            best = Some((k, v));
+        }
+    }
+    best.map_or(JValue::Null, |(k, v)| JValue::Array(vec![k, v]))
 }
 
 fn num(v: &JValue) -> Option<f64> {
@@ -212,6 +289,30 @@ pub fn builtin(r: &Reduce, keys: &[JValue], values: &[JValue], rereduce: bool) -
                 Ok(JValue::Array(set.into_iter().map(|s| JValue::Str(s.into())).collect()))
             }
         }
+        Reduce::Top(n) | Reduce::Bottom(n) => {
+            let top = matches!(r, Reduce::Top(_));
+            if rereduce {
+                let flat = values.iter().flat_map(|v| match v {
+                    JValue::Array(a) => a.clone(),
+                    _ => Vec::new(),
+                });
+                Ok(ranked(flat, *n, top))
+            } else {
+                Ok(ranked(values.iter().cloned(), *n, top))
+            }
+        }
+        Reduce::First | Reduce::Last => {
+            let last = matches!(r, Reduce::Last);
+            if rereduce {
+                let pairs = values.iter().filter_map(|v| match v {
+                    JValue::Array(a) if a.len() == 2 => Some((a[0].clone(), a[1].clone())),
+                    _ => None,
+                });
+                Ok(first_last(pairs, last))
+            } else {
+                Ok(first_last(keys.iter().cloned().zip(values.iter().cloned()), last))
+            }
+        }
         Reduce::Js(_) => unreachable!("JS reduces run in lounge-js"),
     }
 }
@@ -225,6 +326,7 @@ fn hex(b: &[u8]) -> String {
 pub fn finalize(r: &Reduce, v: JValue) -> JValue {
     match (r, v) {
         (Reduce::ApproxCountDistinct, JValue::Array(a)) => JValue::Int(a.len() as i64),
+        (Reduce::First | Reduce::Last, JValue::Array(mut a)) if a.len() == 2 => a.pop().expect("two"),
         (_, v) => v,
     }
 }
@@ -301,5 +403,29 @@ mod tests {
         assert_eq!(finalize(&Reduce::ApproxCountDistinct, all), JValue::Int(3));
         assert!(Reduce::from_source("_median").is_err());
         assert_eq!(Reduce::from_source(" _count ").unwrap(), Reduce::Count);
+        assert_eq!(Reduce::from_source("_statsorama").unwrap(), Reduce::Stats);
+        assert_eq!(Reduce::from_source("_top_3").unwrap(), Reduce::Top(3));
+        assert!(matches!(Reduce::from_source("_top_0"), Err(Error::InvalidDdoc(_))));
+        assert!(matches!(Reduce::from_source("_bottom_x"), Err(Error::InvalidDdoc(_))));
+    }
+
+    #[test]
+    fn ranks_and_ends() {
+        let vals = [j("3"), j("1"), j("3"), j("\"a\""), j("2")];
+        let top = builtin(&Reduce::Top(2), &[], &vals, false).unwrap();
+        assert_eq!(top, j(r#"["a",3]"#));
+        let bottom = builtin(&Reduce::Bottom(3), &[], &vals, false).unwrap();
+        assert_eq!(bottom, j("[1,2,3]"));
+        let merged = builtin(&Reduce::Top(3), &[], &[j("[5,1]"), j("[4,1]")], true).unwrap();
+        assert_eq!(merged, j("[5,4,1]"));
+        let keys = [j("2"), j("1"), j("1"), j("9")];
+        let vs = [j(r#""b""#), j(r#""a1""#), j(r#""a2""#), j(r#""z""#)];
+        let f = builtin(&Reduce::First, &keys, &vs, false).unwrap();
+        assert_eq!(finalize(&Reduce::First, f.clone()), j(r#""a1""#));
+        let l = builtin(&Reduce::Last, &keys, &vs, false).unwrap();
+        assert_eq!(finalize(&Reduce::Last, l.clone()), j(r#""z""#));
+        let ff = builtin(&Reduce::First, &[], &[l, f], true).unwrap();
+        assert_eq!(finalize(&Reduce::First, ff), j(r#""a1""#));
+        assert_eq!(builtin(&Reduce::Last, &[], &[], false).unwrap(), JValue::Null);
     }
 }

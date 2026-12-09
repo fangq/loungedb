@@ -15,7 +15,7 @@ use crate::api::db_info;
 use crate::couch::Couch;
 use crate::util::{json, obj, s, ApiError, ApiResult, Req};
 
-/// This node's name.
+/// The default node name.
 pub const NODE: &str = "loungedb@localhost";
 
 /// Sections of key/value settings.
@@ -39,6 +39,7 @@ pub fn initial(couch: &Couch) -> Ini {
     set("chttpd_auth", "iterations", c.iterations.to_string());
     set("chttpd_auth", "public_fields", c.public_fields.join(", "));
     set("chttpd_auth", "timeout", "600".into());
+    set("chttpd_auth", "authentication_db", "_users".into());
     set("couch_httpd_auth", "authentication_db", "_users".into());
     set("log", "level", if c.log_requests { "info" } else { "notice" }.into());
     for (name, pw) in &c.admins {
@@ -91,11 +92,12 @@ pub fn node(couch: &Couch, rest: &[&str], req: &Req) -> ApiResult {
     let Some((name, rest)) = rest.split_first() else {
         return Err(ApiError::not_found("missing node name"));
     };
-    if *name != "_local" && *name != NODE {
+    let node_name = couch.config.node_name.as_str();
+    if *name != "_local" && *name != node_name {
         return Err(ApiError::not_found(format!("Node `{name}` does not exist")));
     }
     if rest.is_empty() {
-        return Ok(json(200, &obj(vec![("name", s(NODE))])));
+        return Ok(json(200, &obj(vec![("name", s(node_name))])));
     }
     access::check_server_admin(req)?;
     match rest {
@@ -172,9 +174,9 @@ fn config(couch: &Couch, path: &[&str], req: &Req) -> ApiResult {
 }
 
 /// `/_membership`.
-pub fn membership(req: &Req) -> ApiResult {
+pub fn membership(couch: &Couch, req: &Req) -> ApiResult {
     access::check_server_admin(req)?;
-    let nodes = || JValue::Array(vec![s(NODE)]);
+    let nodes = || JValue::Array(vec![s(&couch.config.node_name)]);
     Ok(json(
         200,
         &obj(vec![("all_nodes", nodes()), ("cluster_nodes", nodes())]),

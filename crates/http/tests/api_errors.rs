@@ -138,8 +138,13 @@ async fn refusals() {
     let (s, v) = t
         .call("POST", "/db/_bulk_docs", Some(json!({"all_or_nothing": true, "docs": [{"_id": "n1"}, {"_id": "n2", "_attachments": {"x": {"stub": true}}}]})))
         .await;
+    // refused as CouchDB 3 refuses it
     assert_eq!(s, 417, "{v}");
-    assert_eq!(v[0]["id"], "n2");
+    assert_eq!(
+        v[0],
+        json!({"id":"n1","error":"not_implemented","reason":"all_or_nothing is not supported"})
+    );
+    assert_eq!(v[1]["id"], "n2");
     // _bulk_get without an id, or with a bad rev
     let (_, v) = t
         .call(

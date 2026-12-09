@@ -46,11 +46,18 @@ sed -e '/:excoveralls/d' -e '/:credo,/d' -e 's/{:junit_formatter, "~> 3.4", only
 [ -d "$W/src/cowlib" ] || git -c advice.detachedHead=false clone -q --depth 1 -b 2.22.0 https://github.com/apache/couchdb-cowlib.git "$W/src/cowlib"
 [ -d "$W/src/jiffy" ] || git -c advice.detachedHead=false clone -q --depth 1 -b 2.1.0 https://github.com/apache/couchdb-jiffy.git "$W/src/jiffy"
 
+# the suite addresses /_node/node1@127.0.0.1, the node name of CouchDB's dev cluster
+cat >"$W/lounge.ini" <<'EOF'
+[couchdb]
+node_name = node1@127.0.0.1
+EOF
+
 docker rm -f "$LOUNGE" "$RUNNER" >/dev/null 2>&1 || true
 docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
 docker run -d --name "$LOUNGE" --network "$NET" --network-alias lounge \
-    -v "$ROOT/target/release/loungedb:/usr/local/bin/loungedb:ro" --entrypoint /usr/local/bin/loungedb "$HOST_IMAGE" \
-    --data /tmp/lounge-data --bind 0.0.0.0:15984 --admin adm:pass ${LOUNGE_LOG:+--log} >/dev/null
+    -v "$ROOT/target/release/loungedb:/usr/local/bin/loungedb:ro" -v "$W/lounge.ini:/etc/lounge.ini:ro" \
+    --entrypoint /usr/local/bin/loungedb "$HOST_IMAGE" \
+    --config /etc/lounge.ini --data /tmp/lounge-data --bind 0.0.0.0:15984 --admin adm:pass ${LOUNGE_LOG:+--log} >/dev/null
 
 docker run --rm --name "$RUNNER" --network "$NET" -v "$W:/w" -w /w \
     -e MIX_ENV=integration -e ELIXIR_ERL_OPTIONS=+fnu -e EX_COUCH_URL=http://lounge:15984 \

@@ -227,8 +227,8 @@ async fn handle_inner(
             let name = db.clone();
             tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
                 let h = c.get_db(&name)?;
-                access::check_member(&h, &r)?;
-                access::check_users_listing(&h, &r)
+                access::check_member(&c, &h, &r)?;
+                access::check_users_listing(&c, &h, &r)
             })
             .await
             .map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))??;

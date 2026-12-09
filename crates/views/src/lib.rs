@@ -6,6 +6,8 @@ pub mod index;
 pub mod query;
 pub mod reduce;
 
+mod ddoc;
+pub use ddoc::validate_ddoc;
 pub use index::{cleanup, field_path, field_value, info, live_signatures, push_doc_id, Map, Meta, ViewDef, ViewIndex};
 pub use query::{result_json, Row, Update, ViewQuery, ViewResult};
 pub use reduce::Reduce;
@@ -25,6 +27,9 @@ pub enum Error {
     Db(#[from] lounge_db::Error),
     #[error("corrupt: {0}")]
     Corrupt(String),
+    /// A design document the views cannot use (`invalid_design_doc`).
+    #[error("invalid_design_doc: {0}")]
+    InvalidDdoc(String),
 }
 
 impl From<lounge_storage::Error> for Error {
@@ -48,6 +53,7 @@ impl Error {
             Error::Js(e) => (500, "os_process_error".into(), e.to_string()),
             Error::Db(e) => (e.status(), e.error().into(), e.reason()),
             Error::Corrupt(m) => (500, "internal_server_error".into(), m.clone()),
+            Error::InvalidDdoc(m) => (400, "invalid_design_doc".into(), m.clone()),
         }
     }
 }

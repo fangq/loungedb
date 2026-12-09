@@ -26,6 +26,9 @@ pub enum Error {
     IllegalDocId(String),
     #[error("doc_validation: {0}")]
     DocValidation(String),
+    /// A design document that cannot be used (`invalid_design_doc`).
+    #[error("invalid_design_doc: {0}")]
+    InvalidDesignDoc(String),
     #[error("bad_request: Invalid rev format")]
     InvalidRev,
     /// Rejected by a validation function (`{"forbidden": ...}`) or by access rules.
@@ -73,6 +76,7 @@ impl Error {
             Error::BadRequest(_) | Error::InvalidRev => "bad_request",
             Error::IllegalDocId(_) => "illegal_docid",
             Error::DocValidation(_) => "doc_validation",
+            Error::InvalidDesignDoc(_) => "invalid_design_doc",
             Error::Conflict => "conflict",
             Error::Forbidden(_) => "forbidden",
             Error::Unauthorized(_) => "unauthorized",
@@ -89,6 +93,7 @@ impl Error {
             Error::BadRequest(m)
             | Error::IllegalDocId(m)
             | Error::DocValidation(m)
+            | Error::InvalidDesignDoc(m)
             | Error::Corrupt(m)
             | Error::Forbidden(m)
             | Error::Unauthorized(m)
@@ -109,7 +114,11 @@ impl Error {
     /// The HTTP status.
     pub fn status(&self) -> u16 {
         match self {
-            Error::BadRequest(_) | Error::InvalidRev | Error::IllegalDocId(_) | Error::DocValidation(_) => 400,
+            Error::BadRequest(_)
+            | Error::InvalidRev
+            | Error::IllegalDocId(_)
+            | Error::DocValidation(_)
+            | Error::InvalidDesignDoc(_) => 400,
             Error::Conflict => 409,
             Error::Forbidden(_) => 403,
             Error::Unauthorized(_) => 401,

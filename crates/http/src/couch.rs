@@ -29,6 +29,9 @@ pub struct Config {
     pub public_fields: Vec<String>,
     /// `[chttpd] require_valid_user`: refuse anonymous requests (but `/_session`, `/_up`).
     pub require_valid_user: bool,
+    /// This node's name in `/_membership` and `/_node/{name}` (`[couchdb] node_name`; CouchDB
+    /// takes it from vm.args).
+    pub node_name: String,
 }
 
 impl Default for Config {
@@ -42,6 +45,7 @@ impl Default for Config {
             iterations: lounge_auth::password::DEFAULT_ITERATIONS,
             public_fields: Vec::new(),
             require_valid_user: false,
+            node_name: crate::node::NODE.to_string(),
         }
     }
 }
@@ -169,6 +173,18 @@ impl Couch {
     }
 
     /// 32 random hex digits (`[uuids] algorithm = random`).
+    /// The database of users (`[chttpd_auth] authentication_db`, or the older
+    /// `[couch_httpd_auth]` one; `_users` by default).
+    pub fn users_db(&self) -> String {
+        crate::node::setting(self, "chttpd_auth", "authentication_db")
+            .or_else(|| crate::node::setting(self, "couch_httpd_auth", "authentication_db"))
+            .unwrap_or_else(|| lounge_auth::users::DB.to_string())
+    }
+
+    pub fn is_users_db(&self, name: &str) -> bool {
+        name == lounge_auth::users::DB || name == self.users_db()
+    }
+
     pub fn new_uuid(&self) -> String {
         self.counter.fetch_add(1, Ordering::Relaxed);
         lounge_auth::password::random_salt()

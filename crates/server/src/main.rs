@@ -10,7 +10,8 @@
 //!
 //! Config files are CouchDB-style ini, read in order (later ones win, options after them
 //! win over them). Understood: `[admins]`, `[chttpd] bind_address port
-//! max_http_request_size require_valid_user`, `[couchdb] database_dir max_document_size`,
+//! max_http_request_size require_valid_user`, `[couchdb] database_dir max_document_size
+//! node_name`,
 //! `[chttpd_auth] iterations public_fields`, `[log] level` (`info` or `debug` logs requests).
 
 use std::net::SocketAddr;
@@ -66,6 +67,7 @@ fn apply_ini(
             ("chttpd", "max_http_request_size") => config.max_http_request_size = num()? as usize,
             ("chttpd", "require_valid_user") => config.require_valid_user = bool_of(v),
             ("couchdb", "database_dir") => config.data_dir = Some(PathBuf::from(v)),
+            ("couchdb", "node_name") => config.node_name = v.clone(),
             ("couchdb", "max_document_size") => config.max_document_size = num()? as usize,
             ("chttpd_auth", "iterations") => config.iterations = num()?,
             ("chttpd_auth", "public_fields") => {

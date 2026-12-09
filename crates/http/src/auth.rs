@@ -51,9 +51,9 @@ struct Known {
     doc: Option<Object>,
 }
 
-/// A user document from `_users`, if there is one.
+/// A user document from the authentication database, if there is one.
 fn user_doc(couch: &Couch, name: &str) -> Option<Object> {
-    let h = couch.get_db(users::DB).ok()?;
+    let h = couch.get_db(&couch.users_db()).ok()?;
     let doc = h.db.get_doc(&format!("{}{name}", users::PREFIX), None).ok()?;
     if doc.deleted {
         return None;
