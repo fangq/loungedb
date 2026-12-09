@@ -12,6 +12,9 @@
 //!
 //! A table that was never written reads as empty.
 
+mod blocks;
+pub use blocks::CountBlocks;
+
 use std::ops::Bound;
 use std::path::Path;
 

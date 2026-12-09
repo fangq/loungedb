@@ -127,49 +127,25 @@ impl Database {
                 end.map_or(Bound::Unbounded, end_bound),
             )
         };
-        // offset: the live documents before the range, in listing order
-        let mut offset = 0u64;
-        let before = if q.descending {
-            (
-                match hi {
-                    Bound::Included(k) => Bound::Excluded(k),
-                    b => b,
-                },
-                Bound::Unbounded,
-            )
-        } else {
-            (
-                Bound::Unbounded,
-                match lo {
-                    Bound::Included(k) => Bound::Excluded(k),
-                    b => b,
-                },
-            )
-        };
-        if (q.descending && hi != Bound::Unbounded) || (!q.descending && lo != Bound::Unbounded) {
-            let mut err = None;
-            r.scan(
-                BY_ID,
-                before.0,
-                before.1,
-                false,
-                &mut |_, v| match FullDocInfo::peek_deleted(v) {
-                    Ok(false) => {
-                        offset += 1;
-                        true
-                    }
-                    Ok(true) => true,
-                    Err(e) => {
-                        err = Some(e);
-                        false
-                    }
-                },
-            )?;
-            if let Some(e) = err {
-                return Err(e);
+        // offset: the live documents before the range, in listing order, from the id blocks
+        let blocks = crate::db::id_blocks();
+        let rank =
+            |k: &[u8], inclusive: bool| -> Result<u64, Error> { Ok(blocks.rank(&r, k, inclusive)?.unwrap_or(0)) };
+        let offset = if q.descending {
+            match hi {
+                Bound::Unbounded => 0,
+                Bound::Included(k) => total_rows.saturating_sub(rank(k, true)?),
+                Bound::Excluded(k) => total_rows.saturating_sub(rank(k, false)?),
             }
-        }
+        } else {
+            match lo {
+                Bound::Unbounded => 0,
+                Bound::Included(k) => rank(k, false)?,
+                Bound::Excluded(k) => rank(k, true)?,
+            }
+        };
         let mut rows = Vec::new();
+        let mut infos = Vec::new();
         let mut skip = q.skip;
         let limit = q.limit.unwrap_or(u64::MAX);
         let mut err = None;
@@ -191,12 +167,17 @@ impl Database {
             }
             let id = String::from_utf8_lossy(k).into_owned();
             match FullDocInfo::decode(&id, v) {
-                Ok(info) => rows.push(DocRow {
-                    rev: info.winner().map(|w| w.0),
-                    id,
-                    deleted: false,
-                    doc: None,
-                }),
+                Ok(info) => {
+                    rows.push(DocRow {
+                        rev: info.winner().map(|w| w.0),
+                        id,
+                        deleted: false,
+                        doc: None,
+                    });
+                    if q.include_docs {
+                        infos.push(info);
+                    }
+                }
                 Err(e) => {
                     err = Some(e);
                     return false;
@@ -215,8 +196,11 @@ impl Database {
                 binary: q.binary,
                 ..Default::default()
             };
-            for row in &mut rows {
-                row.doc = Some(self.open_doc(&row.id, &o)?);
+            // in the same snapshot, with the infos already read
+            for (row, info) in rows.iter_mut().zip(&infos) {
+                let Some(rev) = &row.rev else { continue };
+                let (doc, path) = read_rev(&r, info, rev)?.ok_or(Error::NotFound("missing"))?;
+                row.doc = Some(doc_json(&r, &doc, &path, info, &o)?);
             }
         }
         Ok(AllDocs {

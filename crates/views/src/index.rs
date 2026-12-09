@@ -516,110 +516,34 @@ impl ViewIndex {
     }
 }
 
-/// The view prefix (signature and view number) of a row key.
-const PREFIX_LEN: usize = 18;
-
-/// The block a row key falls in: its start and row count.
-fn block_of(r: &impl Reader, key: &[u8]) -> Result<Option<(Vec<u8>, u64)>, Error> {
-    let prefix = &key[..PREFIX_LEN];
-    let mut found = None;
-    r.scan(
-        BLOCKS,
-        Bound::Included(prefix),
-        Bound::Included(key),
-        true,
-        &mut |k, v| {
-            found = Some((k.to_vec(), u64_of(v)));
-            false
-        },
-    )?;
-    Ok(found)
+/// Every row counts.
+fn every(_: &[u8]) -> bool {
+    true
 }
 
-fn u64_of(v: &[u8]) -> u64 {
-    v.try_into().map_or(0, u64::from_be_bytes)
+/// The count blocks of the view rows (per view: signature and view number, 18 bytes).
+fn blocks() -> lounge_storage::CountBlocks<'static> {
+    lounge_storage::CountBlocks {
+        blocks: BLOCKS,
+        items: ROWS,
+        prefix_len: 18,
+        max: BLOCK_MAX,
+        counted: &every,
+    }
 }
 
-/// Counts a new row in its block, splitting the block when it grows too big.
 fn block_add(w: &mut WriteTxn, key: &[u8]) -> Result<(), Error> {
-    let (start, n) = block_of(w, key)?.unwrap_or_else(|| (key[..PREFIX_LEN].to_vec(), 0));
-    let n = n + 1;
-    if n <= BLOCK_MAX {
-        w.put(BLOCKS, &start, &n.to_be_bytes())?;
-        return Ok(());
-    }
-    // the second half starts at the row after the first half
-    let half = n / 2;
-    let mut end = key[..PREFIX_LEN].to_vec();
-    end.push(0xFF);
-    let (mut seen, mut mid) = (0u64, None);
-    w.scan(
-        ROWS,
-        Bound::Included(&start),
-        Bound::Excluded(&end),
-        false,
-        &mut |k, _| {
-            if seen == half {
-                mid = Some(k.to_vec());
-                return false;
-            }
-            seen += 1;
-            true
-        },
-    )?;
-    match mid {
-        Some(m) => {
-            w.put(BLOCKS, &start, &half.to_be_bytes())?;
-            w.put(BLOCKS, &m, &(n - half).to_be_bytes())?;
-        }
-        None => w.put(BLOCKS, &start, &n.to_be_bytes())?,
-    }
-    Ok(())
+    Ok(blocks().add(w, key)?)
 }
 
-/// Uncounts a removed row; an emptied block goes (but a view's first).
 fn block_remove(w: &mut WriteTxn, key: &[u8]) -> Result<(), Error> {
-    let Some((start, n)) = block_of(w, key)? else {
-        return Ok(());
-    };
-    let n = n.saturating_sub(1);
-    if n == 0 && start.len() > PREFIX_LEN {
-        w.delete(BLOCKS, &start)?;
-    } else {
-        w.put(BLOCKS, &start, &n.to_be_bytes())?;
-    }
-    Ok(())
+    Ok(blocks().remove(w, key)?)
 }
 
-/// How many rows of a view sort before `key` (or up to it, when `inclusive`), using the
-/// count blocks: the blocks before its block, then the rows of its block. `None` when the
-/// view has no blocks (an empty view).
+/// How many rows of a view sort before `key` (or up to it, when `inclusive`). `None` for
+/// an empty view.
 pub(crate) fn rank(r: &impl Reader, key: &[u8], inclusive: bool) -> Result<Option<u64>, Error> {
-    let prefix = &key[..PREFIX_LEN];
-    let Some((start, _)) = block_of(r, key)? else {
-        return Ok(None);
-    };
-    let mut n = 0u64;
-    r.scan(
-        BLOCKS,
-        Bound::Included(prefix),
-        Bound::Excluded(&start),
-        false,
-        &mut |_, v| {
-            n += u64_of(v);
-            true
-        },
-    )?;
-    let hi = if inclusive {
-        Bound::Included(key)
-    } else {
-        Bound::Excluded(key)
-    };
-    r.scan(ROWS, Bound::Included(&start), hi, false, &mut |_, _| {
-        n += 1;
-        true
-    })?;
-    Ok(Some(n))
+    Ok(blocks().rank(r, key, inclusive)?)
 }
 
 /// Which index signatures a database's design documents use (for `_view_cleanup`).

@@ -266,6 +266,7 @@ impl Database {
             w.delete(BY_SEQ, &old.seq.to_be_bytes())?;
             if tree.is_empty() {
                 w.delete(BY_ID, id.as_bytes())?;
+                crate::db::count_live(&mut w, id, !old.deleted, false)?;
             } else {
                 // every leaf gets a new sequence, as CouchDB re-labels them
                 let tree = keytree::map(&tree, |_, _, v, is_leaf| match v {
@@ -289,6 +290,7 @@ impl Database {
                 }
                 w.put(BY_SEQ, &seq.to_be_bytes(), id.as_bytes())?;
                 w.put(BY_ID, id.as_bytes(), &info.encode())?;
+                crate::db::count_live(&mut w, id, !old.deleted, !info.deleted)?;
             }
             out.push(removed.into_iter().map(|(pos, id)| Rev::new(pos, id)).collect());
         }

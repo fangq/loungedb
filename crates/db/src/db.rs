@@ -42,6 +42,35 @@ pub(crate) const UPDATE_SEQ: &[u8] = b"update_seq";
 pub(crate) const DOC_COUNT: &[u8] = b"doc_count";
 pub(crate) const DOC_DEL_COUNT: &[u8] = b"doc_del_count";
 const REVS_LIMIT: &[u8] = b"revs_limit";
+/// Counts of live documents by block of ids, for `_all_docs` offsets.
+pub(crate) const ID_BLOCKS: Table = Table("id_blocks");
+/// Set once the id blocks are kept (files made before them get theirs when opened).
+const ID_BLOCKS_KEPT: &[u8] = b"id_blocks";
+
+fn live(v: &[u8]) -> bool {
+    matches!(FullDocInfo::peek_deleted(v), Ok(false))
+}
+
+/// The count blocks of the live document ids.
+pub(crate) fn id_blocks() -> lounge_storage::CountBlocks<'static> {
+    lounge_storage::CountBlocks {
+        blocks: ID_BLOCKS,
+        items: BY_ID,
+        prefix_len: 0,
+        max: 512,
+        counted: &live,
+    }
+}
+
+/// Keeps the id blocks in step with a document going live or not.
+pub(crate) fn count_live(w: &mut WriteTxn, id: &str, was: bool, is: bool) -> Result<(), Error> {
+    match (was, is) {
+        (false, true) => id_blocks().add(w, id.as_bytes())?,
+        (true, false) => id_blocks().remove(w, id.as_bytes())?,
+        _ => {}
+    }
+    Ok(())
+}
 
 /// CouchDB's default `revs_limit`.
 pub const DEFAULT_REVS_LIMIT: u64 = 1000;
@@ -193,17 +222,24 @@ struct Prepared {
 impl Database {
     /// Opens (or creates) the database stored at `path`.
     pub fn open(name: &str, path: impl AsRef<Path>) -> Result<Database, Error> {
-        Ok(Database {
-            name: name.into(),
-            store: RwLock::new(Store::open(path)?),
-        })
+        Database::with_store(name, Store::open(path)?)
     }
 
     /// A database in memory, for tests.
     pub fn in_memory(name: &str) -> Result<Database, Error> {
+        Database::with_store(name, Store::in_memory()?)
+    }
+
+    fn with_store(name: &str, store: Store) -> Result<Database, Error> {
+        if store.read()?.get(META, ID_BLOCKS_KEPT)?.is_none() {
+            let mut w = store.write()?;
+            id_blocks().rebuild(&mut w)?;
+            w.put(META, ID_BLOCKS_KEPT, &[1])?;
+            w.commit()?;
+        }
         Ok(Database {
             name: name.into(),
-            store: RwLock::new(Store::in_memory()?),
+            store: RwLock::new(store),
         })
     }
 
@@ -412,6 +448,7 @@ impl Database {
             }
             w.put(BY_SEQ, &seq.to_be_bytes(), id.as_bytes())?;
             w.put(BY_ID, id.as_bytes(), &info.encode())?;
+            count_live(&mut w, id, !old.tree.is_empty() && !old.deleted, !info.deleted)?;
             // counts
             if !old.tree.is_empty() {
                 if old.deleted {
