@@ -66,7 +66,7 @@ async fn refusals() {
         (
             "PUT",
             "/db/a?rev=1-abc".into(),
-            Some(json!({"_rev": format!("{rev}")})),
+            Some(json!({"_rev": rev.to_string()})),
             400,
         ),
         (
