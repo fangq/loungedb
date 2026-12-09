@@ -1,0 +1,681 @@
+//! One database: documents, their revision trees and sequences, in one store file.
+//!
+//! The update path follows CouchDB's `couch_db:update_docs/3` and `couch_db_updater`:
+//!
+//! - **Interactive edits** (`new_edits=true`): an edit must name a current leaf of the tree in
+//!   `_rev` (or none, for a new document or one whose winner is deleted), else it is a
+//!   conflict. It gets a new revision id. Re-creating a deleted document grafts the new
+//!   revision onto the winning deleted one.
+//! - **Replicated edits** (`new_edits=false`): the given revision path is merged into the tree
+//!   as it is, conflicts and all. A revision already stored keeps its body; one that only
+//!   lengthens a known path adds just the path.
+//! - **all_or_nothing**: interactive revision ids, but merged as replicated edits (so they may
+//!   create conflicts), and nothing is written if any document is rejected.
+//!
+//! Every document id changed by a batch gets the next update sequence; its previous sequence
+//! leaves the `by_seq` table, so `by_seq` lists each document once, at its last change. Trees
+//! are stemmed to `revs_limit` after each batch. All of a batch commits atomically.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Bound;
+use std::path::Path;
+
+use lounge_jvalue::{JValue, Object};
+use lounge_revtree::keytree::{self, MergeResult, TreeValue};
+use lounge_revtree::rev::revs_to_path;
+use lounge_revtree::{Rev, RevId};
+use lounge_storage::{Reader, Store, Table};
+use md5::{Digest, Md5};
+
+use crate::doc::{validate_doc_id, Doc, Revs};
+use crate::info::{put_varint, DocTree, FullDocInfo, Leaf, RevValue};
+use crate::Error;
+
+pub(crate) const META: Table = Table("meta");
+pub(crate) const BY_ID: Table = Table("by_id");
+pub(crate) const BY_SEQ: Table = Table("by_seq");
+pub(crate) const BODIES: Table = Table("bodies");
+
+const UPDATE_SEQ: &[u8] = b"update_seq";
+const DOC_COUNT: &[u8] = b"doc_count";
+const DOC_DEL_COUNT: &[u8] = b"doc_del_count";
+const REVS_LIMIT: &[u8] = b"revs_limit";
+
+/// CouchDB's default `revs_limit`.
+pub const DEFAULT_REVS_LIMIT: u64 = 1000;
+
+/// How `update_docs` treats the documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateOptions {
+    /// false: replicated edits (`new_edits=false`).
+    pub new_edits: bool,
+    /// Apply all or none; edits may then create conflicts.
+    pub all_or_nothing: bool,
+}
+
+impl Default for UpdateOptions {
+    fn default() -> Self {
+        UpdateOptions {
+            new_edits: true,
+            all_or_nothing: false,
+        }
+    }
+}
+
+/// Database statistics, as `GET /{db}` reports them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbInfo {
+    pub update_seq: u64,
+    pub doc_count: u64,
+    pub doc_del_count: u64,
+}
+
+/// What `open_doc` adds to a document.
+#[derive(Clone, Debug, Default)]
+pub struct OpenOptions {
+    /// This revision instead of the winner (deleted revisions are returned too).
+    pub rev: Option<Rev>,
+    /// `_revisions`: the revision ids from this one back.
+    pub revs: bool,
+    /// `_revs_info`: each revision back, with whether its body is available.
+    pub revs_info: bool,
+    /// `_conflicts`: the other live leaves.
+    pub conflicts: bool,
+    /// `_deleted_conflicts`: the other deleted leaves.
+    pub deleted_conflicts: bool,
+    /// `_local_seq`: the sequence of the document's last change.
+    pub local_seq: bool,
+}
+
+/// A database.
+pub struct Database {
+    name: String,
+    store: Store,
+}
+
+fn u64_be(b: Option<Vec<u8>>) -> u64 {
+    b.and_then(|v| v.try_into().ok()).map(u64::from_be_bytes).unwrap_or(0)
+}
+
+/// The key of a stored revision body: varint id length, id, position (8 bytes), revision id.
+pub(crate) fn body_key(id: &str, rev: &Rev) -> Vec<u8> {
+    let mut k = Vec::with_capacity(id.len() + rev.id.as_bytes().len() + 12);
+    put_varint(&mut k, id.len() as u64);
+    k.extend_from_slice(id.as_bytes());
+    k.extend_from_slice(&rev.pos.to_be_bytes());
+    k.extend_from_slice(rev.id.as_bytes());
+    k
+}
+
+/// A stored body: a version byte, then the fields as BJData.
+fn encode_body(body: &Object) -> Result<Vec<u8>, Error> {
+    let mut out = vec![1u8];
+    lounge_bjdata::encode_into(
+        &JValue::Object(body.clone()),
+        &lounge_bjdata::WriteOptions::storage(),
+        &mut out,
+    )
+    .map_err(|e| Error::Corrupt(e.to_string()))?;
+    Ok(out)
+}
+
+fn decode_body(b: &[u8]) -> Result<Object, Error> {
+    match b.split_first() {
+        Some((1, rest)) => match lounge_bjdata::decode(rest) {
+            Ok(JValue::Object(o)) => Ok(o),
+            Ok(_) => Err(Error::Corrupt("a stored body that is not an object".into())),
+            Err(e) => Err(Error::Corrupt(e.to_string())),
+        },
+        _ => Err(Error::Corrupt("unknown body version".into())),
+    }
+}
+
+/// A new revision id: md5 over the deletion flag, the previous revision and the body (the
+/// inputs of `couch_db:new_revid/1`, though not its Erlang term encoding).
+fn new_rev_id(deleted: bool, prev: Option<&Rev>, body: &[u8]) -> RevId {
+    let mut h = Md5::new();
+    h.update(b"lounge-rev-1");
+    h.update([deleted as u8]);
+    let mut p = Vec::new();
+    match prev {
+        Some(r) => {
+            put_varint(&mut p, r.pos);
+            put_varint(&mut p, r.id.as_bytes().len() as u64);
+            p.extend_from_slice(r.id.as_bytes());
+        }
+        None => put_varint(&mut p, 0),
+    }
+    h.update(&p);
+    h.update(body);
+    RevId::from_bytes(&h.finalize())
+}
+
+/// A document prepared for the updater.
+struct Prepared {
+    idx: usize,
+    doc: Doc,
+    /// Revision path after any new revision id (newest first).
+    revs: Revs,
+    /// Encoded body, unless only the revision path is merged.
+    body: Option<Vec<u8>>,
+}
+
+impl Database {
+    /// Opens (or creates) the database stored at `path`.
+    pub fn open(name: &str, path: impl AsRef<Path>) -> Result<Database, Error> {
+        Ok(Database {
+            name: name.into(),
+            store: Store::open(path)?,
+        })
+    }
+
+    /// A database in memory, for tests.
+    pub fn in_memory(name: &str) -> Result<Database, Error> {
+        Ok(Database {
+            name: name.into(),
+            store: Store::in_memory()?,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn info(&self) -> Result<DbInfo, Error> {
+        let r = self.store.read()?;
+        Ok(DbInfo {
+            update_seq: u64_be(r.get(META, UPDATE_SEQ)?),
+            doc_count: u64_be(r.get(META, DOC_COUNT)?),
+            doc_del_count: u64_be(r.get(META, DOC_DEL_COUNT)?),
+        })
+    }
+
+    pub fn revs_limit(&self) -> Result<u64, Error> {
+        let r = self.store.read()?;
+        Ok(r.get(META, REVS_LIMIT)?.map_or(DEFAULT_REVS_LIMIT, |v| u64_be(Some(v))))
+    }
+
+    pub fn set_revs_limit(&self, limit: u64) -> Result<(), Error> {
+        if limit == 0 {
+            return Err(Error::BadRequest("revs_limit must be positive".into()));
+        }
+        let mut w = self.store.write()?;
+        w.put(META, REVS_LIMIT, &limit.to_be_bytes())?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// The revision record of a document id.
+    pub fn doc_info(&self, id: &str) -> Result<Option<FullDocInfo>, Error> {
+        load_info(&self.store.read()?, id)
+    }
+
+    // ---- updates ----------------------------------------------------------------------------
+
+    /// Applies documents: one result per document, in order, `Ok(rev)` with the revision
+    /// stored (for replicated edits, the one given).
+    pub fn update_docs(&self, docs: Vec<Doc>, opts: UpdateOptions) -> Result<Vec<Result<Rev, Error>>, Error> {
+        let n = docs.len();
+        let mut results: Vec<Option<Result<Rev, Error>>> = vec![None; n];
+        let mut w = self.store.write()?;
+        let revs_limit = w
+            .get(META, REVS_LIMIT)?
+            .map_or(DEFAULT_REVS_LIMIT, |v| u64_be(Some(v)))
+            .max(1);
+
+        // group by id, in order of first appearance
+        let mut order: Vec<String> = Vec::new();
+        let mut groups: HashMap<String, Vec<(usize, Doc)>> = HashMap::new();
+        for (i, doc) in docs.into_iter().enumerate() {
+            if let Err(e) = validate_doc_id(&doc.id) {
+                results[i] = Some(Err(e));
+                continue;
+            }
+            if doc.id.starts_with("_local/") {
+                results[i] = Some(Err(Error::BadRequest(
+                    "_local documents are not updated with update_docs".into(),
+                )));
+                continue;
+            }
+            if !opts.new_edits && doc.revs.ids.is_empty() {
+                results[i] = Some(Err(Error::BadRequest("new_edits=false needs a _rev".into())));
+                continue;
+            }
+            if !groups.contains_key(&doc.id) {
+                order.push(doc.id.clone());
+            }
+            groups.entry(doc.id.clone()).or_default().push((i, doc));
+        }
+
+        // prepare against the stored trees
+        let mut old_infos: HashMap<String, FullDocInfo> = HashMap::new();
+        let mut prepared: HashMap<String, Vec<Prepared>> = HashMap::new();
+        for id in &order {
+            let old = load_info(&w, id)?;
+            let group = groups.remove(id).expect("grouped");
+            let p = if opts.new_edits {
+                prep_interactive(old.as_ref(), group, opts.all_or_nothing, &mut results)?
+            } else {
+                prep_replicated(old.as_ref(), group, &mut results)?
+            };
+            prepared.insert(id.clone(), p);
+            old_infos.insert(id.clone(), old.unwrap_or_else(|| FullDocInfo::new(id)));
+        }
+        if opts.all_or_nothing && results.iter().any(|r| matches!(r, Some(Err(_)))) {
+            drop(w);
+            return Ok(results.into_iter().map(|r| r.unwrap_or(Err(Error::Aborted))).collect());
+        }
+
+        // merge, in order, each id once
+        let mut seq = u64_be(w.get(META, UPDATE_SEQ)?);
+        let (mut docs_live, mut docs_deleted) = (u64_be(w.get(META, DOC_COUNT)?), u64_be(w.get(META, DOC_DEL_COUNT)?));
+        let replicated = !opts.new_edits || opts.all_or_nothing;
+        for id in &order {
+            let old = &old_infos[id];
+            let new_seq = seq + 1;
+            let mut info = old.clone();
+            let mut written: Vec<(Rev, Vec<u8>, Leaf)> = Vec::new();
+            for p in prepared.remove(id).unwrap_or_default() {
+                let size = p.body.as_ref().map_or(0, |b| b.len() as u64);
+                let leaf = Leaf {
+                    deleted: p.doc.deleted,
+                    seq: new_seq,
+                    size,
+                };
+                let outcome = if replicated {
+                    replicated_merge(&info.tree, &p.revs, &leaf, p.body.is_none())
+                        .map(|t| (t, p.revs.rev().expect("revs")))
+                } else {
+                    match interactive_merge(&info, &p.doc, &p.revs, &leaf) {
+                        Ok(x) => Some(x),
+                        Err(e) => {
+                            results[p.idx] = Some(Err(e));
+                            continue;
+                        }
+                    }
+                };
+                match outcome {
+                    Some((tree, rev)) => {
+                        info.tree = tree;
+                        if let Some(b) = p.body {
+                            written.push((rev.clone(), b, leaf));
+                        }
+                        results[p.idx] = Some(Ok(rev));
+                    }
+                    None => {
+                        results[p.idx] = Some(Ok(p.revs.rev().expect("revs")));
+                    }
+                }
+            }
+            info.tree = keytree::stem(&info.tree, revs_limit as usize);
+            info.deleted = info.all_deleted();
+            if info.tree == old.tree {
+                continue;
+            }
+            seq = new_seq;
+            info.seq = seq;
+            // bodies: the new revisions still in the tree, and none of those stemmed away
+            let (now, _) = keytree::get(
+                &info.tree,
+                &written
+                    .iter()
+                    .map(|(r, _, _)| (r.pos, r.id.clone()))
+                    .collect::<Vec<_>>(),
+            );
+            let kept: HashSet<(Option<Leaf>, u64, RevId)> = now
+                .into_iter()
+                .map(|(v, (pos, path))| (v.leaf().cloned(), pos, path[0].clone()))
+                .collect();
+            for (rev, body, leaf) in &written {
+                if kept.contains(&(Some(leaf.clone()), rev.pos, rev.id.clone())) {
+                    w.put(BODIES, &body_key(id, rev), body)?;
+                }
+            }
+            for gone in stored_revs(&old.tree).difference(&stored_revs(&info.tree)) {
+                w.delete(BODIES, &body_key(id, gone))?;
+            }
+            if old.seq != 0 {
+                w.delete(BY_SEQ, &old.seq.to_be_bytes())?;
+            }
+            w.put(BY_SEQ, &seq.to_be_bytes(), id.as_bytes())?;
+            w.put(BY_ID, id.as_bytes(), &info.encode())?;
+            // counts
+            if !old.tree.is_empty() {
+                if old.deleted {
+                    docs_deleted -= 1;
+                } else {
+                    docs_live -= 1;
+                }
+            }
+            if info.deleted {
+                docs_deleted += 1;
+            } else {
+                docs_live += 1;
+            }
+        }
+        w.put(META, UPDATE_SEQ, &seq.to_be_bytes())?;
+        w.put(META, DOC_COUNT, &docs_live.to_be_bytes())?;
+        w.put(META, DOC_DEL_COUNT, &docs_deleted.to_be_bytes())?;
+        w.commit()?;
+        Ok(results
+            .into_iter()
+            .map(|r| r.expect("every document has a result"))
+            .collect())
+    }
+
+    // ---- reads ------------------------------------------------------------------------------
+
+    /// A document as `GET /{db}/{id}` returns it: the winner (not found when it is deleted), or
+    /// the revision asked for (deleted or not, while its body is stored).
+    pub fn open_doc(&self, id: &str, o: &OpenOptions) -> Result<Object, Error> {
+        let r = self.store.read()?;
+        let info = load_info(&r, id)?.ok_or(Error::NotFound("missing"))?;
+        let leaves = info.leaves();
+        let rev = match &o.rev {
+            Some(rev) => rev.clone(),
+            None => {
+                let w = leaves.first().ok_or(Error::NotFound("missing"))?;
+                if w.deleted {
+                    return Err(Error::NotFound("deleted"));
+                }
+                w.rev.clone()
+            }
+        };
+        let doc = read_rev(&r, &info, &rev)?.ok_or(Error::NotFound("missing"))?;
+        let mut out = doc.0.to_json();
+        let path = doc.1;
+        if o.revs {
+            let ids: Vec<JValue> = doc
+                .0
+                .revs
+                .ids
+                .iter()
+                .map(|i| JValue::Str(lounge_revtree::rev::id_to_str(rev.pos, i).into()))
+                .collect();
+            let mut m = Object::new();
+            m.insert("start".into(), JValue::Int(rev.pos as i64));
+            m.insert("ids".into(), JValue::Array(ids));
+            out.insert("_revisions".into(), JValue::Object(m));
+        }
+        if o.revs_info {
+            let list = path
+                .iter()
+                .enumerate()
+                .map(|(i, (rid, v))| {
+                    let pos = rev.pos - i as u64;
+                    let status = match v {
+                        RevValue::Leaf(l) if l.deleted => "deleted",
+                        RevValue::Leaf(_) => "available",
+                        RevValue::Missing => "missing",
+                    };
+                    let mut m = Object::new();
+                    m.insert("rev".into(), JValue::Str(Rev::new(pos, rid.clone()).to_string().into()));
+                    m.insert("status".into(), JValue::Str(status.into()));
+                    JValue::Object(m)
+                })
+                .collect();
+            out.insert("_revs_info".into(), JValue::Array(list));
+        }
+        if o.local_seq {
+            out.insert("_local_seq".into(), JValue::Int(info.seq as i64));
+        }
+        let others = || leaves.iter().skip(1);
+        if o.conflicts {
+            let c: Vec<JValue> = others()
+                .filter(|l| !l.deleted)
+                .map(|l| JValue::Str(l.rev.to_string().into()))
+                .collect();
+            if !c.is_empty() {
+                out.insert("_conflicts".into(), JValue::Array(c));
+            }
+        }
+        if o.deleted_conflicts {
+            let c: Vec<JValue> = others()
+                .filter(|l| l.deleted)
+                .map(|l| JValue::Str(l.rev.to_string().into()))
+                .collect();
+            if !c.is_empty() {
+                out.insert("_deleted_conflicts".into(), JValue::Array(c));
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn load_info(r: &impl Reader, id: &str) -> Result<Option<FullDocInfo>, Error> {
+    match r.get(BY_ID, id.as_bytes())? {
+        Some(b) => Ok(Some(FullDocInfo::decode(id, &b)?)),
+        None => Ok(None),
+    }
+}
+
+/// The revisions of a tree whose bodies are stored.
+fn stored_revs(tree: &DocTree) -> HashSet<Rev> {
+    keytree::fold(tree, HashSet::new(), |mut acc, pos, k, v, _| {
+        if v.leaf().is_some() {
+            acc.insert(Rev::new(pos, k.clone()));
+        }
+        acc
+    })
+}
+
+/// A stored revision as a document (with its revision path, newest first) and the
+/// `(id, value)` path from it to its root. `None` when the revision or its body is not stored.
+pub(crate) type RevPath = Vec<(RevId, RevValue)>;
+
+pub(crate) fn read_rev(r: &impl Reader, info: &FullDocInfo, rev: &Rev) -> Result<Option<(Doc, RevPath)>, Error> {
+    let (found, _) = keytree::get_full_key_paths(&info.tree, &[(rev.pos, rev.id.clone())]);
+    let Some((_, path)) = found.into_iter().next() else {
+        return Ok(None);
+    };
+    let RevValue::Leaf(leaf) = &path[0].1 else {
+        return Ok(None);
+    };
+    let Some(bytes) = r.get(BODIES, &body_key(&info.id, rev))? else {
+        return Ok(None);
+    };
+    let body = decode_body(&bytes)?;
+    let doc = Doc {
+        id: info.id.clone(),
+        revs: Revs {
+            start: rev.pos,
+            ids: path.iter().map(|(k, _)| k.clone()).collect(),
+        },
+        deleted: leaf.deleted,
+        body,
+    };
+    Ok(Some((doc, path)))
+}
+
+/// `prep_and_validate_updates` for interactive edits: conflicts against the stored tree, and
+/// new revision ids.
+fn prep_interactive(
+    old: Option<&FullDocInfo>,
+    group: Vec<(usize, Doc)>,
+    allow_conflict: bool,
+    results: &mut [Option<Result<Rev, Error>>],
+) -> Result<Vec<Prepared>, Error> {
+    let leaf_revs: HashSet<Rev> = old
+        .map(|o| o.leaves().into_iter().map(|l| l.rev).collect())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for (idx, doc) in group {
+        let ok = match (old, doc.rev()) {
+            (None, None) => true,
+            (None, Some(_)) => false,
+            (Some(_), Some(prev)) => leaf_revs.contains(&prev) || allow_conflict,
+            (Some(o), None) => o.deleted || allow_conflict,
+        };
+        if !ok {
+            results[idx] = Some(Err(Error::Conflict));
+            continue;
+        }
+        let body = encode_body(&doc.body)?;
+        let prev = doc.rev();
+        let id = new_rev_id(doc.deleted, prev.as_ref(), &body);
+        let mut ids = vec![id];
+        ids.extend(doc.revs.ids.iter().cloned());
+        let revs = Revs {
+            start: doc.revs.start + 1,
+            ids,
+        };
+        out.push(Prepared {
+            idx,
+            doc,
+            revs,
+            body: Some(body),
+        });
+    }
+    Ok(out)
+}
+
+/// `prep_and_validate_replicated_updates`: which documents bring a new revision (with its
+/// body), which only lengthen a known path, and which are already stored.
+fn prep_replicated(
+    old: Option<&FullDocInfo>,
+    group: Vec<(usize, Doc)>,
+    results: &mut [Option<Result<Rev, Error>>],
+) -> Result<Vec<Prepared>, Error> {
+    let mut out = Vec::new();
+    let Some(old) = old else {
+        for (idx, doc) in group {
+            let body = encode_body(&doc.body)?;
+            let revs = doc.revs.clone();
+            out.push(Prepared {
+                idx,
+                doc,
+                revs,
+                body: Some(body),
+            });
+        }
+        return Ok(out);
+    };
+    let old_leaves: HashSet<Rev> = old.leaves().into_iter().map(|l| l.rev).collect();
+    let paths: Vec<_> = group
+        .iter()
+        .map(|(_, d)| {
+            revs_to_path(
+                d.revs.start,
+                &d.revs.ids,
+                RevValue::Leaf(placeholder()),
+                RevValue::Missing,
+            )
+        })
+        .collect();
+    let new_tree = keytree::multi_merge(&old.tree, &paths);
+    let new_leaves: HashSet<Rev> = keytree::get_all_leafs(&new_tree)
+        .into_iter()
+        .map(|(_, (pos, p))| Rev::new(pos, p[0].clone()))
+        .collect();
+    for (idx, doc) in group {
+        let rev = doc.rev().expect("checked");
+        if new_leaves.contains(&rev) && !old_leaves.contains(&rev) {
+            let body = encode_body(&doc.body)?;
+            let revs = doc.revs.clone();
+            out.push(Prepared {
+                idx,
+                doc,
+                revs,
+                body: Some(body),
+            });
+        } else if new_tree != old.tree {
+            let revs = doc.revs.clone();
+            out.push(Prepared {
+                idx,
+                doc,
+                revs,
+                body: None,
+            });
+        } else {
+            results[idx] = Some(Ok(rev));
+        }
+    }
+    Ok(out)
+}
+
+fn placeholder() -> Leaf {
+    Leaf {
+        deleted: false,
+        seq: 0,
+        size: 0,
+    }
+}
+
+/// `merge_rev_tree/5` for interactive edits: the edit must extend a branch.
+fn interactive_merge(info: &FullDocInfo, doc: &Doc, revs: &Revs, leaf: &Leaf) -> Result<(DocTree, Rev), Error> {
+    if info.deleted && !info.tree.is_empty() {
+        // re-creating a deleted document: graft onto the winning (deleted) revision
+        if revs.start != 1 || doc.deleted {
+            return Err(Error::Conflict);
+        }
+        let (win, _) = info.winner().expect("a non-empty tree has a winner");
+        let body = encode_body(&doc.body)?;
+        let new_id = new_rev_id(false, Some(&win), &body);
+        let path = revs_to_path(
+            win.pos + 1,
+            &[new_id.clone(), win.id.clone()],
+            RevValue::Leaf(leaf.clone()),
+            RevValue::Missing,
+        );
+        return match keytree::merge(&info.tree, &path) {
+            (tree, MergeResult::NewLeaf) => Ok((tree, Rev::new(win.pos + 1, new_id))),
+            _ => Err(Error::Corrupt("document re-creation failed".into())),
+        };
+    }
+    let path = revs_to_path(revs.start, &revs.ids, RevValue::Leaf(leaf.clone()), RevValue::Missing);
+    match keytree::merge(&info.tree, &path) {
+        (tree, MergeResult::NewLeaf) => Ok((tree, revs.rev().expect("new revision"))),
+        _ => Err(Error::Conflict),
+    }
+}
+
+/// `replicated_merge/2` (with `replicated_new_rev/3`): `None` to ignore the document.
+fn replicated_merge(tree: &DocTree, revs: &Revs, leaf: &Leaf, revs_only: bool) -> Option<DocTree> {
+    let path = revs_to_path(revs.start, &revs.ids, RevValue::Leaf(leaf.clone()), RevValue::Missing);
+    let new_rev = |tree: &DocTree| {
+        if revs_only {
+            None
+        } else {
+            Some(keytree::merge(tree, &path).0)
+        }
+    };
+    let rev = revs.rev().expect("revs");
+    let (found, missing) = keytree::get_full_key_paths(tree, &[(rev.pos, rev.id.clone())]);
+    match found.first() {
+        Some((_, p)) if missing.is_empty() => {
+            // a revision we have keeps its stored value; the path may still patch history
+            let value = p[0].1.clone();
+            let path1 = keytree::map(std::slice::from_ref(&path), |_, _, v, is_leaf| {
+                if is_leaf {
+                    value.clone()
+                } else {
+                    v.clone()
+                }
+            });
+            let (merged, result) = keytree::merge(tree, &path1[0]);
+            if result == MergeResult::InternalNode {
+                return Some(merged);
+            }
+            let folded = keytree::stem(&merged, 0x7FFF_FFFF);
+            if keytree::get_all_leafs(&folded).iter().any(|(v, _)| v.is_missing()) {
+                new_rev(tree)
+            } else {
+                Some(folded)
+            }
+        }
+        _ => new_rev(tree),
+    }
+}
+
+impl Database {
+    /// Every stored document id, in order (deleted ones too).
+    pub fn doc_ids(&self) -> Result<Vec<String>, Error> {
+        let r = self.store.read()?;
+        let mut out = Vec::new();
+        r.scan(BY_ID, Bound::Unbounded, Bound::Unbounded, false, &mut |k, _| {
+            out.push(String::from_utf8_lossy(k).into_owned());
+            true
+        })?;
+        Ok(out)
+    }
+}
