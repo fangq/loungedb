@@ -15,6 +15,18 @@ use regex::Regex;
 #[error("{0}")]
 pub struct Error(pub String);
 
+impl Error {
+    /// The `error` CouchDB reports: `invalid_operator` for an operator it does not know (or one
+    /// whose argument fits none of its forms), else `invalid_selector`.
+    pub fn kind(&self) -> &'static str {
+        if self.0.starts_with("Invalid operator") {
+            "invalid_operator"
+        } else {
+            "invalid_selector"
+        }
+    }
+}
+
 fn err<T>(m: impl Into<String>) -> Result<T, Error> {
     Err(Error(m.into()))
 }
@@ -79,7 +91,16 @@ impl Selector {
     /// Parses a selector (`{"selector": ...}`'s value).
     pub fn parse(v: &JValue) -> Result<Selector, Error> {
         match v {
-            JValue::Object(o) => parse_object(o, &[]),
+            JValue::Object(o) => {
+                // only the combinators apply to a whole document
+                if let Some(k) = o
+                    .keys()
+                    .find(|k| k.starts_with('$') && !matches!(&***k, "$and" | "$or" | "$nor" | "$not"))
+                {
+                    return err(format!("Invalid operator at the top level: {k}"));
+                }
+                parse_object(o, &[])
+            }
             _ => err("Selector must be a JSON object"),
         }
     }
@@ -110,6 +131,23 @@ impl Selector {
             Selector::Not(s) => !s.matches_with(get),
             Selector::Field(path, c) => c.matches(get(path).as_ref()),
         }
+    }
+
+    /// The fields the selector looks at, dotted (`mango_selector:fields/1`), sorted, once each.
+    pub fn fields(&self) -> Vec<String> {
+        fn walk(s: &Selector, out: &mut Vec<String>) {
+            match s {
+                Selector::And(v) | Selector::Or(v) | Selector::Nor(v) => v.iter().for_each(|x| walk(x, out)),
+                Selector::Not(x) => walk(x, out),
+                Selector::Field(p, _) if !p.is_empty() => out.push(p.join(".")),
+                Selector::Field(..) => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &mut out);
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// The top-level conjuncts: conditions that must all hold (for index selection).
@@ -171,7 +209,11 @@ fn parse_object(o: &Object, prefix: &[String]) -> Result<Selector, Error> {
             }
         } else {
             let mut path = prefix.to_vec();
-            path.extend(split_field(k));
+            let steps = split_field(k);
+            if steps.iter().any(String::is_empty) && !(prefix.is_empty() && k.is_empty()) {
+                return err(format!("Invalid field name: {k:?}"));
+            }
+            path.extend(steps);
             parts.push(match v {
                 JValue::Object(vo) if is_operator_object(vo) => parse_object(vo, &path)?,
                 JValue::Object(vo) if !vo.is_empty() => parse_object(vo, &path)?,
@@ -233,7 +275,7 @@ fn parse_cond(op: &str, v: &JValue) -> Result<Cond, Error> {
         },
         "$beginsWith" => match v.as_str() {
             Some(p) => Cond::BeginsWith(p.to_string()),
-            None => return err("$beginsWith requires a string"),
+            None => return err("Invalid operator: $beginsWith requires a string"),
         },
         "$elemMatch" => Cond::ElemMatch(sub_selector(v, op)?),
         "$allMatch" => Cond::AllMatch(sub_selector(v, op)?),

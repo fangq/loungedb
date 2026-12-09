@@ -151,56 +151,152 @@ pub fn index_req(couch: &Couch, h: &DbHandle, rest: &[&str], req: &Req) -> ApiRe
                 ),
             ])];
             list.extend(indexes(h)?.iter().map(Index::json));
+            // mango_httpd: limit >= 1 and skip >= 0, or a 500
+            let bad = || {
+                mango_error(
+                    500,
+                    "invalid_list_index_params",
+                    "Index parameter ranges: limit > 1, skip > 0",
+                )
+            };
+            let int = |k: &str| -> Result<Option<i64>, ApiError> {
+                req.param(k).map(|v| v.parse::<i64>().map_err(|_| bad())).transpose()
+            };
+            let total = list.len();
+            let limit = match int("limit")? {
+                Some(l) if l < 1 => return Err(bad()),
+                Some(l) => l as usize,
+                None => total,
+            };
+            let skip = match int("skip")? {
+                Some(k) if k < 0 => return Err(bad()),
+                Some(k) => (k as usize).min(total),
+                None => 0,
+            };
+            let page: Vec<JValue> = list.into_iter().skip(skip).take(limit).collect();
             Ok(json(
                 200,
                 &obj(vec![
-                    ("total_rows", JValue::Int(list.len() as i64)),
-                    ("indexes", JValue::Array(list)),
+                    ("total_rows", JValue::Int(total as i64)),
+                    ("indexes", JValue::Array(page)),
                 ]),
             ))
         }
         (Method::POST, []) => create_index(couch, h, req),
-        (Method::DELETE, [ddoc, "json", name]) | (Method::DELETE, ["_design", ddoc, "json", name]) => {
-            let id = if ddoc.starts_with("_design/") {
-                ddoc.to_string()
-            } else {
-                format!("_design/{ddoc}")
+        (Method::POST, ["_bulk_delete"]) => {
+            let body = req.json_object()?;
+            let Some(JValue::Array(ids)) = body.get("docids") else {
+                return Err(mango_error(
+                    400,
+                    "invalid_bulk_docs",
+                    "Bulk Delete requires an array of non-null docids",
+                ));
             };
-            let mut d =
-                h.db.get_doc(&id, None)
-                    .map_err(|_| ApiError::not_found("Index not found"))?;
-            let Some(JValue::Object(views)) = d.body.get_mut("views") else {
-                return Err(ApiError::not_found("Index not found"));
-            };
-            if views.shift_remove(*name).is_none() {
-                return Err(ApiError::not_found("Index not found"));
+            let (mut success, mut fail) = (Vec::new(), Vec::new());
+            for id in ids {
+                let Some(id) = id.as_str() else {
+                    return Err(mango_error(
+                        400,
+                        "invalid_bulk_docs",
+                        "Bulk Delete requires an array of non-null docids",
+                    ));
+                };
+                let id = design_id(id);
+                match delete_index(couch, h, req, &id, None) {
+                    Ok(()) => success.push(obj(vec![("id", s(&id)), ("ok", JValue::Bool(true))])),
+                    Err(e) => fail.push(obj(vec![("id", s(&id)), ("error", s(e.error))])),
+                }
             }
-            if views.is_empty() {
-                d.deleted = true;
+            Ok(json(
+                200,
+                &obj(vec![("success", JValue::Array(success)), ("fail", JValue::Array(fail))]),
+            ))
+        }
+        (_, ["_bulk_delete"]) => Err(ApiError::method_not_allowed("POST")),
+        (Method::DELETE, [ddoc, kind, name]) | (Method::DELETE, ["_design", ddoc, kind, name]) => {
+            if *kind != "json" {
+                return Err(ApiError::not_found("missing"));
             }
-            let rev = d.rev().expect("a stored document");
-            d.revs = lounge_db::Revs {
-                start: rev.pos,
-                ids: vec![rev.id],
-            };
-            crate::access::update(couch, h, req, vec![d], UpdateOptions::default())?.remove(0)?;
-            h.notifier.notify(h.db.info()?.update_seq);
+            delete_index(couch, h, req, &design_id(ddoc), Some(name))?;
             Ok(json(200, &obj(vec![("ok", JValue::Bool(true))])))
         }
-        _ => Err(ApiError::method_not_allowed("GET,POST,DELETE")),
+        (_, [_, _, _]) | (_, ["_design", _, _, _]) => Err(ApiError::method_not_allowed("DELETE")),
+        (_, []) => Err(ApiError::method_not_allowed("GET,POST")),
+        _ => Err(ApiError::not_found("missing")),
     }
+}
+
+fn design_id(ddoc: &str) -> String {
+    if ddoc.starts_with("_design/") {
+        ddoc.to_string()
+    } else {
+        format!("_design/{ddoc}")
+    }
+}
+
+/// Removes one json index of a design document (`name`), or all of them; the design
+/// document goes when it has no views left.
+fn delete_index(couch: &Couch, h: &DbHandle, req: &Req, id: &str, name: Option<&str>) -> Result<(), ApiError> {
+    let missing = || ApiError::not_found("missing");
+    let mut d = h.db.get_doc(id, None).map_err(|_| missing())?;
+    if d.body.get("language").and_then(JValue::as_str) != Some("query") {
+        return Err(missing());
+    }
+    let Some(JValue::Object(views)) = d.body.get_mut("views") else {
+        return Err(missing());
+    };
+    match name {
+        Some(n) => {
+            if views.shift_remove(n).is_none() {
+                return Err(missing());
+            }
+        }
+        None => {
+            if views.is_empty() {
+                return Err(missing());
+            }
+            views.clear();
+        }
+    }
+    if views.is_empty() {
+        d.deleted = true;
+    }
+    let rev = d.rev().expect("a stored document");
+    d.revs = lounge_db::Revs {
+        start: rev.pos,
+        ids: vec![rev.id],
+    };
+    crate::access::update(couch, h, req, vec![d], UpdateOptions::default())?.remove(0)?;
+    h.notifier.notify(h.db.info()?.update_seq);
+    Ok(())
 }
 
 fn create_index(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
     let body = req.json_object()?;
-    match body.get("type").and_then(JValue::as_str) {
-        None | Some("json") => {}
-        Some(t) => {
+    match body.get("type") {
+        None => {}
+        Some(JValue::Str(t)) if &**t == "json" => {}
+        Some(JValue::Str(t)) => {
             return Err(mango_error(
                 400,
                 "invalid_index_type",
                 format!("Index type `{t}` is not supported"),
             ))
+        }
+        Some(_) => return Err(mango_error(400, "invalid_index_type", "Invalid index type")),
+    }
+    // mango_opts: a ddoc and a name are non-empty strings
+    for key in ["ddoc", "name"] {
+        match body.get(key) {
+            None => {}
+            Some(JValue::Str(v)) if !v.is_empty() && &**v != "_design/" => {}
+            Some(_) => {
+                return Err(mango_error(
+                    400,
+                    "invalid_param",
+                    format!("Invalid value for {key}: must be a non-empty string"),
+                ))
+            }
         }
     }
     let Some(JValue::Object(index)) = body.get("index") else {
@@ -214,8 +310,22 @@ fn create_index(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
             "Index fields must not be empty",
         ));
     }
+    if fields.iter().any(|(f, _)| f.is_empty()) {
+        return Err(mango_error(
+            400,
+            "invalid_index_fields",
+            "Index field names must not be empty",
+        ));
+    }
+    if fields.iter().any(|(_, a)| *a != fields[0].1) {
+        return Err(mango_error(
+            400,
+            "unsupported_mixed_sort",
+            "Sorts currently only support a single direction for all fields.",
+        ));
+    }
     if let Some(p) = index.get("partial_filter_selector") {
-        Selector::parse(p).map_err(|e| mango_error(400, "invalid_selector", e.0))?;
+        Selector::parse(p).map_err(|e| mango_error(400, e.kind(), e.0))?;
     }
     let mut ix = Index {
         ddoc: String::new(),
@@ -321,6 +431,11 @@ struct Find {
     stats: bool,
     update: bool,
     conflicts: bool,
+    /// As given, for `_explain`.
+    r: i64,
+    bookmark_text: Option<String>,
+    stable: bool,
+    allow_fallback: bool,
 }
 
 fn parse_find(req: &Req) -> Result<Find, ApiError> {
@@ -329,7 +444,7 @@ fn parse_find(req: &Req) -> Result<Find, ApiError> {
         .get("selector")
         .cloned()
         .ok_or_else(|| mango_error(400, "missing_required_key", "Missing required key: selector"))?;
-    let selector = Selector::parse(&selector_json).map_err(|e| mango_error(400, "invalid_selector", e.0))?;
+    let selector = Selector::parse(&selector_json).map_err(|e| mango_error(400, e.kind(), e.0))?;
     let uint = |k: &str, d: u64| match body.get(k) {
         None => Ok(d),
         Some(JValue::Int(n)) if *n >= 0 => Ok(*n as u64),
@@ -424,6 +539,20 @@ fn parse_find(req: &Req) -> Result<Find, ApiError> {
         stats: flag("execution_stats", false)?,
         update: flag("update", true)?,
         conflicts: flag("conflicts", false)?,
+        r: match body.get("r") {
+            None => 1,
+            Some(JValue::Int(n)) if *n >= 1 => *n,
+            Some(_) => {
+                return Err(mango_error(
+                    400,
+                    "invalid_param",
+                    "Invalid value for r: must be an integer >= 1",
+                ))
+            }
+        },
+        bookmark_text: body.get("bookmark").and_then(JValue::as_str).map(String::from),
+        stable: flag("stable", false)?,
+        allow_fallback: flag("allow_fallback", true)?,
     })
 }
 
@@ -458,14 +587,35 @@ fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
             .collect()
     };
     let descending = f.sort.first().is_some_and(|(_, asc)| !asc);
+    let sort_fields: Vec<&str> = f.sort.iter().map(|(s, _)| s.as_str()).collect();
     let usable = |ix: &Index| -> bool {
-        // every indexed field required by the selector; the sort a prefix of the fields
-        ix.fields
-            .iter()
-            .all(|(fname, _)| conds_on(fname).iter().any(|c| requires_field(c)))
-            && f.sort.iter().zip(&ix.fields).all(|((s, _), (fi, _))| s == fi)
-            && f.sort.len() <= ix.fields.len()
-            && ix.partial.as_ref().is_none_or(|_| f.use_index.is_some())
+        // mango_idx_view:is_usable/3: every column the selector requires, but the sort
+        // fields (results have them) and _id/_rev (every document has them) ...
+        let fields_ok = ix.fields.iter().all(|(fname, _)| {
+            sort_fields.contains(&fname.as_str())
+                || fname == "_id"
+                || fname == "_rev"
+                || conds_on(fname).iter().any(|c| requires_field(c))
+        });
+        // ... and the sort, can_use_sort/3: after columns the selector holds constant, the sort
+        // fields are the next columns
+        let sort_ok = sort_fields.is_empty() || {
+            let mut cols = ix.fields.iter().map(|(c, _)| c.as_str()).peekable();
+            loop {
+                match cols.peek() {
+                    None => break false,
+                    Some(c) if *c == sort_fields[0] => {
+                        let rest: Vec<&str> = cols.collect();
+                        break rest.len() >= sort_fields.len() && rest[..sort_fields.len()] == sort_fields[..];
+                    }
+                    Some(c) if conds_on(c).iter().any(|x| matches!(x, Cond::Eq(_))) => {
+                        cols.next();
+                    }
+                    Some(_) => break false,
+                }
+            }
+        };
+        fields_ok && sort_ok && ix.partial.as_ref().is_none_or(|_| f.use_index.is_some())
     };
     let all = indexes(h)?;
     let mut warning = None;
@@ -785,7 +935,11 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
             }
         }
     }
-    let page: Vec<(JValue, JValue)> = matched.into_iter().skip(f.skip as usize).collect();
+    let page: Vec<(JValue, JValue)> = matched
+        .into_iter()
+        .skip(f.skip as usize)
+        .take(f.limit as usize)
+        .collect();
     let bookmark = page
         .last()
         .map(|(b, _)| b.clone())
@@ -851,27 +1005,35 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
     }
     let f = parse_find(req)?;
     let (p, _) = plan(h, &f)?;
-    let (index, range) = match &p {
-        Plan::Index { ix, eq, range, .. } => {
+    // mango_cursor_view:maybe_replace_max_json/1: the open high end shows as "<MAX>"
+    let max = || s("<MAX>");
+    let (index, start_key, end_key, descending, columns) = match &p {
+        Plan::Index {
+            ix,
+            eq,
+            range,
+            descending,
+        } => {
             let mut start = eq.clone();
             let mut end = eq.clone();
             if let Some((lo, hi)) = range {
                 if let Some((v, _)) = lo {
                     start.push(v.clone());
                 }
-                end.push(hi.as_ref().map_or(JValue::Object(Object::new()), |(v, _)| v.clone()));
+                end.push(hi.as_ref().map_or_else(max, |(v, _)| v.clone()));
             } else {
-                end.push(JValue::Object(Object::new()));
+                end.push(max());
             }
+            let columns: Vec<String> = ix.fields.iter().map(|(f, _)| f.clone()).collect();
             (
                 ix.json(),
-                obj(vec![
-                    ("start_key", JValue::Array(start)),
-                    ("end_key", JValue::Array(end)),
-                ]),
+                JValue::Array(start),
+                JValue::Array(end),
+                *descending,
+                Some(columns),
             )
         }
-        Plan::AllDocs { start, end, .. } => (
+        Plan::AllDocs { start, end, descending } => (
             obj(vec![
                 ("ddoc", JValue::Null),
                 ("name", s("_all_docs")),
@@ -881,18 +1043,34 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
                     obj(vec![("fields", JValue::Array(vec![obj(vec![("_id", s("asc"))])]))]),
                 ),
             ]),
-            obj(vec![
-                ("start_key", start.as_ref().map_or(JValue::Null, s)),
-                ("end_key", end.as_ref().map_or(s("\u{fff0}"), |(e, _)| s(e))),
-            ]),
+            start.as_ref().map_or(JValue::Null, s),
+            end.as_ref().map_or_else(max, |(e, _)| s(e)),
+            *descending,
+            None,
         ),
     };
-    let sort = JValue::Array(
-        f.sort
-            .iter()
-            .map(|(k, a)| obj(vec![(k.as_str(), s(if *a { "asc" } else { "desc" }))]))
-            .collect(),
-    );
+    // mango_idx_view:covers/2: the fields asked for and selected on, all in the index
+    let covering = match (&columns, &f.fields) {
+        (Some(cols), Some(fields)) => {
+            let mut needed: Vec<String> = fields.clone();
+            needed.extend(f.selector.fields());
+            needed.iter().all(|n| n == "_id" || cols.contains(n))
+        }
+        _ => false,
+    };
+    let sort = {
+        let mut o = Object::new();
+        for (k, a) in &f.sort {
+            o.insert(k.as_str().into(), s(if *a { "asc" } else { "desc" }));
+        }
+        JValue::Object(o)
+    };
+    let fields = JValue::Array(f.fields.iter().flatten().map(s).collect());
+    let use_index = JValue::Array(match &f.use_index {
+        None => Vec::new(),
+        Some((d, None)) => vec![s(d)],
+        Some((d, Some(n))) => vec![s(d), s(n)],
+    });
     Ok(json(
         200,
         &obj(vec![
@@ -903,25 +1081,48 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
             (
                 "opts",
                 obj(vec![
+                    ("use_index", use_index),
+                    ("bookmark", s(f.bookmark_text.as_deref().unwrap_or("nil"))),
                     ("limit", JValue::Int(f.limit as i64)),
                     ("skip", JValue::Int(f.skip as i64)),
                     ("sort", sort),
+                    ("fields", fields.clone()),
+                    ("partition", s("")),
+                    ("r", JValue::Int(f.r)),
+                    ("conflicts", JValue::Bool(f.conflicts)),
+                    ("execution_stats", JValue::Bool(f.stats)),
+                    ("update", JValue::Bool(f.update)),
+                    ("stable", JValue::Bool(f.stable)),
+                    ("stale", JValue::Bool(false)),
+                    ("allow_fallback", JValue::Bool(f.allow_fallback)),
                 ]),
             ),
             ("limit", JValue::Int(f.limit as i64)),
             ("skip", JValue::Int(f.skip as i64)),
+            ("fields", fields),
+            ("index_candidates", JValue::Array(Vec::new())),
+            ("selector_hints", JValue::Array(Vec::new())),
             (
-                "fields",
-                f.fields
-                    .as_ref()
-                    .map_or(s("all_fields"), |l| JValue::Array(l.iter().map(s).collect())),
+                "mrargs",
+                obj(vec![
+                    ("include_docs", JValue::Bool(!covering)),
+                    ("view_type", s("map")),
+                    ("reduce", JValue::Bool(false)),
+                    ("partition", JValue::Null),
+                    ("start_key", start_key),
+                    ("end_key", end_key),
+                    ("direction", s(if descending { "rev" } else { "fwd" })),
+                    ("stable", JValue::Bool(f.stable)),
+                    ("update", JValue::Bool(f.update)),
+                    ("conflicts", s(if f.conflicts { "true" } else { "undefined" })),
+                ]),
             ),
-            ("range", range),
+            ("covering", JValue::Bool(covering)),
         ]),
     ))
 }
 
 /// Used by `_changes?filter=_selector`.
 pub fn selector_of(v: &JValue) -> Result<Selector, ApiError> {
-    Selector::parse(v).map_err(|e| mango_error(400, "invalid_selector", e.0))
+    Selector::parse(v).map_err(|e| mango_error(400, e.kind(), e.0))
 }

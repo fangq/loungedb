@@ -59,6 +59,10 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
             let names = crate::node::list_dbs(couch, &req)?;
             Ok(json(200, &JValue::Array(names.into_iter().map(s).collect())))
         }),
+        // the global endpoints have nothing under them
+        ["_all_dbs" | "_dbs_info" | "_uuids" | "_up" | "_membership" | "_session" | "_replicate", _, ..] => {
+            Err(ApiError::not_found("missing"))
+        }
         [first, ..] if first.starts_with('_') && validate_db_name(first).is_err() => {
             Err(ApiError::new(400, "illegal_database_name", format!("Name: '{first}'. Only lowercase characters (a-z), digits (0-9), and any of the characters _, $, (, ), +, -, and / are allowed. Must begin with a letter.")))
         }
@@ -585,6 +589,14 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
     let mut d = h.db.open_doc(id, &o)?;
     access::after_read(couch, h, req, &mut d)?;
     let rev = d.get("_rev").and_then(JValue::as_str).unwrap_or_default().to_string();
+    // the plain document's ETag is its revision (chttpd_db:db_doc_req/3, etag_respond)
+    let plain = req.query.iter().all(|(k, _)| k == "rev");
+    if plain && req.header("if-none-match").map(|v| v.trim()) == Some(format!("\"{rev}\"").as_str()) {
+        let mut r = raw(304, "application/json", Vec::new());
+        r.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        return Ok(with_etag(r, &rev));
+    }
     Ok(with_etag(req.reply(200, &JValue::Object(d)), &rev))
 }
 
@@ -1187,9 +1199,18 @@ fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, A
         None => body.get("keys").cloned(),
     };
     if let Some(keys) = keys {
-        let JValue::Array(keys) = keys else {
-            return Err(ApiError::bad_request("`keys` member must be an array."));
+        let JValue::Array(mut keys) = keys else {
+            return Err(ApiError::bad_request("`keys` body member must be an array."));
         };
+        // in the keys' order, reversed when descending, then skip and limit
+        if bool_of("descending", false)? {
+            keys.reverse();
+        }
+        let skip = (uint_of("skip")?.unwrap_or(0) as usize).min(keys.len());
+        keys.drain(..skip);
+        if let Some(l) = limit {
+            keys.truncate(l as usize);
+        }
         let ids: Vec<String> = keys.iter().map(|k| k.as_str().unwrap_or("").to_string()).collect();
         let mut res = if listing == Listing::Local {
             let mut rows = Vec::new();
@@ -1214,8 +1235,8 @@ fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, A
         } else {
             h.db.all_docs_keys(&ids, include_docs, conflicts, req.wants_bjdata())?
         };
-        if let Some(l) = limit {
-            res.rows.truncate(l as usize);
+        if listing != Listing::Local {
+            res.offset = 0;
         }
         return all_docs_json(
             h,

@@ -148,8 +148,8 @@ async fn indexes_and_find() {
     )
     .await;
     assert_eq!(v["index"]["name"], "city-age");
-    assert_eq!(v["range"]["start_key"], json!(["austin"]));
-    assert_eq!(v["range"]["end_key"], json!(["austin", 30]));
+    assert_eq!(v["mrargs"]["start_key"], json!(["austin"]));
+    assert_eq!(v["mrargs"]["end_key"], json!(["austin", 30]));
 }
 
 #[tokio::test]

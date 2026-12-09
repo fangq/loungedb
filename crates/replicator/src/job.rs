@@ -454,6 +454,7 @@ struct Checkpointer {
     src_rev: Option<String>,
     tgt_rev: Option<String>,
     history: Vec<Value>,
+    by_doc_ids: bool,
 }
 
 impl Checkpointer {
@@ -476,12 +477,25 @@ impl Checkpointer {
     fn record(&self, seq: &Value, s: &Stats) -> Value {
         let mut history = vec![self.entry(seq, s)];
         history.extend(self.history.iter().take(49).cloned());
-        json!({
+        let mut rec = json!({
             "session_id": self.session,
             "source_last_seq": seq,
             "replication_id_version": 4,
-            "history": history,
-        })
+        });
+        if self.by_doc_ids {
+            // as a replication by doc ids answered in CouchDB 0.11 and 1.0
+            if let Value::Object(o) = &mut rec {
+                o.insert("start_time".into(), json!(self.start_time));
+                o.insert("end_time".into(), json!(http_date(now_secs())));
+                o.insert("docs_read".into(), json!(s.docs_read));
+                o.insert("docs_written".into(), json!(s.docs_written));
+                o.insert("doc_write_failures".into(), json!(s.doc_write_failures));
+            }
+        }
+        if let Value::Object(o) = &mut rec {
+            o.insert("history".into(), Value::Array(history));
+        }
+        rec
     }
 
     async fn save(
@@ -538,7 +552,13 @@ pub async fn run(
             return Err(refused("create_target", &r));
         }
     }
-    let path = format!("/_local/{}", query_value(rep_id));
+    // the checkpoints of a filtered replication are the filter code's: a changed filter
+    // starts over (couch_replicator_ids:maybe_append_filters/2 hashes the code in)
+    let rep_id = match &spec.filter {
+        Some(f) => with_filter_code(src, rep_id, f).await?,
+        None => rep_id.to_string(),
+    };
+    let path = format!("/_local/{}", query_value(&rep_id));
     let src_log = get_json(src, &path).await?;
     let tgt_log = get_json(tgt, &path).await?;
     let mut since = match &spec.since_seq {
@@ -551,6 +571,17 @@ pub async fn run(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // the counts go on from the last session's (couch_replicator_stats:max_stats/2)
+    if let Some(h) = history.first() {
+        let n = |k: &str| h.get(k).and_then(Value::as_u64).unwrap_or(0);
+        progress.add(|s| {
+            s.missing_checked = s.missing_checked.max(n("missing_checked"));
+            s.missing_found = s.missing_found.max(n("missing_found"));
+            s.docs_read = s.docs_read.max(n("docs_read"));
+            s.docs_written = s.docs_written.max(n("docs_written"));
+            s.doc_write_failures = s.doc_write_failures.max(n("doc_write_failures"));
+        });
+    }
     let rev_of = |l: &Option<Value>| {
         l.as_ref()
             .and_then(|l| l.get("_rev"))
@@ -565,6 +596,7 @@ pub async fn run(
         src_rev: rev_of(&src_log),
         tgt_rev: rev_of(&tgt_log),
         history,
+        by_doc_ids: spec.doc_ids.is_some(),
     };
     let _ = src_info;
     let mut last = None;
@@ -602,6 +634,22 @@ pub async fn run(
         }
     }
     let s = progress.stats.lock().expect("lock").clone();
+    // nothing new since the last checkpoint: its record, marked (couch_replicator_scheduler_job)
+    if last.is_none() && !spec.continuous {
+        if let Some(Value::Object(log)) = &src_log {
+            if log.get("source_last_seq") == Some(&since) {
+                let mut out = Map::new();
+                out.insert("ok".into(), json!(true));
+                out.insert("no_changes".into(), json!(true));
+                for (k, v) in log {
+                    if !k.starts_with('_') {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+                return Ok(Value::Object(out));
+            }
+        }
+    }
     let rec = match last {
         Some(r) if *progress.checkpointed_seq.lock().expect("lock") == since => r,
         _ => cp.save(src, tgt, &since, &s).await?,
@@ -611,6 +659,34 @@ pub async fn run(
         o.extend(r);
     }
     Ok(out)
+}
+
+/// A replication id with a filter function's source in it.
+async fn with_filter_code(src: &dyn Transport, rep_id: &str, filter: &str) -> Result<String, RepError> {
+    let (ddoc, name) = filter
+        .split_once('/')
+        .ok_or_else(|| RepError::Bad(format!("Invalid filter. Must match `ddocname/filtername`: {filter}")))?;
+    let path = format!("/_design/{}", query_value(ddoc));
+    let code = get_json(src, &path)
+        .await?
+        .and_then(|d| {
+            d.get("filters")
+                .and_then(|f| f.get(name))
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .ok_or_else(|| {
+            RepError::NotFound(format!(
+                "Couldn't find filter `{name}` in design document `_design/{ddoc}`"
+            ))
+        })?;
+    let (base, suffix) = match rep_id.find('+') {
+        Some(i) => rep_id.split_at(i),
+        None => (rep_id, ""),
+    };
+    let digest = Md5::digest(format!("{base}\n{code}").as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{hex}{suffix}"))
 }
 
 /// One batch of changes: `_revs_diff`, fetch, `_bulk_docs`.

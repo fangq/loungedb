@@ -131,9 +131,10 @@ async fn local_replication_and_checkpoints() {
             Some(json!({"source": "src", "target": "dst", "create_target": true})),
         )
         .await;
-    assert_eq!(again["history"][0]["start_last_seq"], v["source_last_seq"]);
-    assert_eq!(again["history"][0]["docs_written"], 0);
-    assert_eq!(again["history"].as_array().unwrap().len(), 2);
+    // nothing new: the last checkpoint, marked no_changes
+    assert_eq!(again["no_changes"], true, "{again}");
+    assert_eq!(again["source_last_seq"], v["source_last_seq"]);
+    assert_eq!(again["history"].as_array().unwrap().len(), 1);
     // new changes only
     t.ok("PUT", "/src/late", Some(json!({"late": true}))).await;
     let third = t
@@ -143,8 +144,10 @@ async fn local_replication_and_checkpoints() {
             Some(json!({"source": "src", "target": "dst", "create_target": true})),
         )
         .await;
-    assert_eq!(third["history"][0]["docs_written"], 1);
-    assert_eq!(third["history"][0]["missing_checked"], 1);
+    // the counts go on from the last session's, as CouchDB's do
+    assert_eq!(third["history"][0]["start_last_seq"], v["source_last_seq"]);
+    assert_eq!(third["history"][0]["docs_written"], 34);
+    assert_eq!(third["history"].as_array().unwrap().len(), 2);
     // a missing source or target
     let (s, v) = t
         .call("POST", "/_replicate", Some(json!({"source": "nope", "target": "dst"})))

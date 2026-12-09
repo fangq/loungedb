@@ -65,6 +65,9 @@ async fn handle(State(couch): State<Arc<Couch>>, request: Request) -> Response {
         }
     };
     resp.headers_mut().insert("x-couch-request-id", rid);
+    // the time spent reading the request body, in ms (chttpd's X-CouchDB-Body-Time)
+    resp.headers_mut()
+        .insert("x-couchdb-body-time", axum::http::HeaderValue::from_static("0"));
     if let Some((method, uri, t0)) = log {
         eprintln!(
             "{method} {uri} {} {}ms",

@@ -203,7 +203,25 @@ impl ViewIndex {
             (Some(false), _) | (None, None) => None,
             (_, Some(r)) => Some(r.clone()),
         };
-        // couch_mrview_util:validate_args/1: a range that is upside down for its direction
+        // couch_mrview_util:validate_args/1: keys go alone, and with a reduce only grouped
+        if let Some(keys) = &q.keys {
+            let alone = match (keys.as_slice(), &q.start_key, &q.end_key) {
+                (_, None, None) | ([], _, _) => true,
+                ([k], Some(a), Some(b)) => a == k && b == k,
+                _ => false,
+            };
+            if !alone {
+                return Err(Error::BadRequest(
+                    "`keys` is incompatible with `key`, `start_key` and `end_key`".into(),
+                ));
+            }
+            if reduce.is_some() && !q.group {
+                return Err(Error::BadRequest(
+                    "Multi-key fetches for reduce views must use `group=true`".into(),
+                ));
+            }
+        }
+        // a range that is upside down for its direction
         if let (None, Some(sk), Some(ek)) = (&q.keys, &q.start_key, &q.end_key) {
             let o = lounge_collate::compare_with(sk, ek, def.collation).then_with(|| {
                 match (&q.start_docid, &q.end_docid) {
@@ -235,18 +253,25 @@ impl ViewIndex {
         };
         let r = db.read_txn()?;
         // one range, or one per key
+        // one range per key, in the keys' order (reversed when descending); the doc id
+        // bounds apply within each key
         let ranges: Vec<ViewQuery> = match &q.keys {
-            Some(keys) => keys
-                .iter()
-                .map(|k| ViewQuery {
-                    start_key: Some(k.clone()),
-                    end_key: Some(k.clone()),
-                    inclusive_end: true,
-                    start_docid: None,
-                    end_docid: None,
-                    ..q.clone()
-                })
-                .collect(),
+            Some(keys) => {
+                let mut list: Vec<ViewQuery> = keys
+                    .iter()
+                    .map(|k| ViewQuery {
+                        start_key: Some(k.clone()),
+                        end_key: Some(k.clone()),
+                        inclusive_end: true,
+                        keys: None,
+                        ..q.clone()
+                    })
+                    .collect();
+                if q.descending {
+                    list.reverse();
+                }
+                list
+            }
             None => vec![q.clone()],
         };
         let out = match reduce {
