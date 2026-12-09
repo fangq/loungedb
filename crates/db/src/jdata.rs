@@ -34,7 +34,8 @@ pub const BLOB_REF: u64 = 0x6c_6f_75_6e_67_65; // "lounge"
 /// Payloads smaller than this (decoded) stay in the body.
 pub const MIN_PAYLOAD: usize = 256;
 
-fn blob_ref(id: &BlobId, len: u64) -> JValue {
+/// A reference to a stored blob.
+pub fn blob_ref(id: &BlobId, len: u64) -> JValue {
     let mut bytes = id.0.to_vec();
     bytes.extend_from_slice(&len.to_be_bytes());
     JValue::Ext { kind: BLOB_REF, bytes }
@@ -314,5 +315,45 @@ fn annotate_in(v: &mut JValue, key: Option<&str>) {
         // items of a keyword's list keep the keyword's rule (tiles of _ArrayZipData_)
         JValue::Array(a) => a.iter_mut().for_each(|x| annotate_in(x, key.filter(|k| is_keyword(k)))),
         _ => {}
+    }
+}
+
+impl crate::Database {
+    /// Stores array data (a tile) and returns the reference to put in a document.
+    pub fn put_payload(&self, data: &[u8]) -> Result<JValue, Error> {
+        let mut w = self.store().write()?;
+        let id = lounge_blobstore::put(&mut w, data)?;
+        w.commit()?;
+        Ok(blob_ref(&id, data.len() as u64))
+    }
+
+    /// The bytes of a payload in any of its forms: a blob reference, base64 text, or a byte
+    /// array.
+    pub fn payload_data(&self, v: &JValue) -> Result<Vec<u8>, Error> {
+        if let Some((id, _)) = as_blob_ref(v) {
+            let r = self.store().read()?;
+            return lounge_blobstore::get(&r, &id)?
+                .ok_or_else(|| Error::Corrupt(format!("array data {} is gone", id.hex())));
+        }
+        match v {
+            JValue::Str(s) => STANDARD
+                .decode(&**s)
+                .map_err(|_| Error::BadRequest("a payload that is not base64".into())),
+            JValue::NdArray(a) if matches!(a.dtype, lounge_jvalue::DType::UInt8 | lounge_jvalue::DType::Byte) => {
+                Ok(a.data.clone())
+            }
+            _ => Err(Error::BadRequest("not an array payload".into())),
+        }
+    }
+
+    /// A value from a stored document, made ready for a response: references expanded
+    /// (base64, or byte arrays with `binary`), and for JSON typed arrays as JData annotations.
+    pub fn render_value(&self, v: &mut JValue, binary: bool) -> Result<(), Error> {
+        let r = self.store().read()?;
+        expand(&r, v, binary)?;
+        if !binary {
+            annotate(v);
+        }
+        Ok(())
     }
 }

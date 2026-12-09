@@ -711,6 +711,7 @@ dependencies = [
  "lounge-bjdata",
  "lounge-changes",
  "lounge-db",
+ "lounge-jdata",
  "lounge-jvalue",
  "lounge-revtree",
  "md-5",

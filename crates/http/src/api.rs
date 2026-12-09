@@ -62,6 +62,9 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                     Err(ApiError::not_found(format!("unsupported endpoint {special}")))
                 }
                 [id] => doc_req(couch, &h, id, &req),
+                [id, "_jpath", p @ ..] if !id.starts_with('_') => crate::ndarray::jpath(&h, id, &p.join("/"), &req),
+                [id, "_region", p @ ..] if !id.starts_with('_') => crate::ndarray::region(&h, id, &p.join("/"), &req),
+                ["_design", name, "_jpath", p @ ..] => crate::ndarray::jpath(&h, &format!("_design/{name}"), &p.join("/"), &req),
                 ["_design", name, att @ ..] if !att[0].starts_with('_') => {
                     att_req(&h, &format!("_design/{name}"), &att.join("/"), &req)
                 }
@@ -226,7 +229,7 @@ fn revs_limit(h: &DbHandle, req: &Req) -> ApiResult {
     }
 }
 
-fn parse_rev(text: &str) -> Result<Rev, ApiError> {
+pub(crate) fn parse_rev(text: &str) -> Result<Rev, ApiError> {
     Rev::parse(text).map_err(|_| ApiError::bad_request("Invalid rev format"))
 }
 
@@ -318,7 +321,7 @@ fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
 }
 
 /// The revision a request names outside its body: `?rev=`, or an `If-Match` ETag.
-fn explicit_rev(req: &Req) -> Result<Option<Rev>, ApiError> {
+pub(crate) fn explicit_rev(req: &Req) -> Result<Option<Rev>, ApiError> {
     let q = req.param("rev").map(parse_rev).transpose()?;
     let h = req
         .header("if-match")
@@ -436,7 +439,7 @@ fn to_bytes(v: &JValue) -> Vec<u8> {
 }
 
 /// A response with a body of a given type.
-fn raw(status: u16, content_type: &str, body: Vec<u8>) -> axum::response::Response {
+pub(crate) fn raw(status: u16, content_type: &str, body: Vec<u8>) -> axum::response::Response {
     let mut r = axum::response::Response::new(axum::body::Body::from(body));
     *r.status_mut() = axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::OK);
     if let Ok(v) = HeaderValue::from_str(content_type) {

@@ -9,6 +9,7 @@ mod auth;
 mod changes;
 pub mod couch;
 mod multipart;
+mod ndarray;
 mod util;
 
 use std::sync::Arc;
