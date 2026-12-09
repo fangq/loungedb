@@ -806,6 +806,7 @@ dependencies = [
  "lounge-db",
  "lounge-js",
  "lounge-jvalue",
+ "lounge-mango",
  "pbkdf2",
  "serde_json",
  "sha1",

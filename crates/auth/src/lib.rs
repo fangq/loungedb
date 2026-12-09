@@ -210,6 +210,9 @@ pub struct DdocValidator {
     /// The `_security` object as stored, for the functions' `secObj`.
     pub sec_json: JValue,
     pub db: String,
+    /// Query-language design documents' `validate_doc_update` selectors, matched against
+    /// `{"newDoc": ..., "oldDoc": ...}` (`mango_native_proc`).
+    pub selectors: Vec<(String, lounge_mango::Selector)>,
 }
 
 impl DdocValidator {
@@ -222,8 +225,17 @@ impl DdocValidator {
                 _ => None,
             })
             .collect();
+        let selectors = ddocs
+            .iter()
+            .filter(|(_, body)| body.get("language").and_then(JValue::as_str) == Some("query"))
+            .filter_map(|(id, body)| match body.get("validate_doc_update") {
+                Some(v @ JValue::Object(_)) => lounge_mango::Selector::parse(v).ok().map(|s| (id.clone(), s)),
+                _ => None,
+            })
+            .collect();
         DdocValidator {
             funcs,
+            selectors,
             user,
             security: Security::from_json(&sec_json),
             sec_json,
@@ -242,6 +254,15 @@ impl Validator for DdocValidator {
     fn validate(&self, new: &Doc, old: Option<&Doc>) -> Result<(), Error> {
         if new.id.starts_with("_design/") {
             return self.security.check_admin(&self.user);
+        }
+        if !self.selectors.is_empty() {
+            let mut o = Object::new();
+            o.insert("newDoc".into(), doc_json(new));
+            o.insert("oldDoc".into(), old.map_or(JValue::Null, doc_json));
+            let both = JValue::Object(o);
+            if self.selectors.iter().any(|(_, s)| !s.matches(&both)) {
+                return Err(Error::Forbidden("document is not valid".into()));
+            }
         }
         if self.funcs.is_empty() {
             return Ok(());
@@ -348,6 +369,40 @@ mod tests {
         // no functions: anything goes
         let none = DdocValidator::new("db", &[], user("ann", &[]), JValue::Null);
         none.validate(&doc("a", serde_json::json!({})), None).unwrap();
+    }
+
+    #[test]
+    fn mango_validation() {
+        let ddoc = |v: serde_json::Value| -> Object {
+            match JValue::from(v) {
+                JValue::Object(o) => o,
+                _ => unreachable!(),
+            }
+        };
+        let ddocs = vec![
+            (
+                "_design/q".to_string(),
+                ddoc(
+                    serde_json::json!({"language": "query", "validate_doc_update": {"newDoc": {"year": {"$lt": 2026}}, "oldDoc": {"$or": [{"locked": {"$exists": false}}]}}}),
+                ),
+            ),
+            // a selector in a javascript design document is not a validation
+            (
+                "_design/js".to_string(),
+                ddoc(serde_json::json!({"validate_doc_update": {"newDoc": {"never": true}}})),
+            ),
+        ];
+        let v = DdocValidator::new("db", &ddocs, user("u", &[]), JValue::Object(Object::new()));
+        assert_eq!(v.selectors.len(), 1);
+        v.validate(&doc("a", serde_json::json!({"year": 1994})), None).unwrap();
+        let e = v
+            .validate(&doc("a", serde_json::json!({"year": 2094})), None)
+            .unwrap_err();
+        assert_eq!((e.status(), e.reason()), (403, "document is not valid".to_string()));
+        let locked = doc("a", serde_json::json!({"year": 1, "locked": true}));
+        assert!(v
+            .validate(&doc("a", serde_json::json!({"year": 2})), Some(&locked))
+            .is_err());
     }
 
     #[test]
