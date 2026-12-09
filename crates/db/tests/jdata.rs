@@ -180,3 +180,21 @@ fn replicated_documents_keep_their_form() {
     want["_id"] = json!("d");
     same(&body(get(&a, "d")), &want);
 }
+
+#[test]
+fn typed_arrays_render_as_jdai_writes_jdata_json() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/bjdata/out");
+    let typed = lounge_bjdata::decode(&std::fs::read(out.join("typed.bjd")).unwrap()).unwrap();
+    let want: Value = serde_json::from_slice(&std::fs::read(out.join("typed.jdata.json")).unwrap()).unwrap();
+    let db = Database::in_memory("t").unwrap();
+    let mut o = typed.as_object().unwrap().clone();
+    o.insert("_id".into(), JValue::Str("typed".into()));
+    let doc = Doc::from_json(JValue::Object(o)).unwrap();
+    db.update_docs(vec![doc], UpdateOptions::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let mut got = body(get(&db, "typed"));
+    got.as_object_mut().unwrap().shift_remove("_id");
+    same(&got, &want);
+}

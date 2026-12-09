@@ -95,6 +95,8 @@ pub struct OpenOptions {
     /// For attachments whose data is wanted, say `"follows": true` instead of inlining it
     /// (the caller sends the data in a multipart body, in `_attachments` order).
     pub att_follows: bool,
+    /// JData array payloads as byte arrays (for BJData responses) instead of base64.
+    pub binary: bool,
 }
 
 /// A database.
@@ -494,7 +496,10 @@ pub(crate) fn doc_json(
     }
     // array payloads stored apart read back as the base64 they came as
     let mut v = JValue::Object(out);
-    crate::jdata::expand(r, &mut v)?;
+    crate::jdata::expand(r, &mut v, o.binary)?;
+    if !o.binary {
+        crate::jdata::annotate(&mut v);
+    }
     let JValue::Object(out) = v else {
         unreachable!("an object stays an object")
     };

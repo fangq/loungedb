@@ -26,4 +26,6 @@ done
 for b in out/*.bjd; do
   "$J" --raw -t json "$b" "${b%.bjd}.expect.json"
 done
+# jdai's JData JSON of the typed arrays (annotations, not --raw lists)
+"$J" -t json out/typed.bjd out/typed.jdata.json
 "$J" --version > out/VERSION

@@ -9,6 +9,7 @@ authors.workspace = true
 [dependencies]
 lounge-jvalue.workspace = true
 lounge-db.workspace = true
+lounge-bjdata.workspace = true
 lounge-revtree.workspace = true
 lounge-changes.workspace = true
 axum.workspace = true
@@ -24,6 +25,7 @@ futures-util = "0.3"
 memchr = "2"
 
 [dev-dependencies]
+lounge-bjdata.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

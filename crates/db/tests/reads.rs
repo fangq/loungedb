@@ -162,7 +162,7 @@ fn all_docs_offset_like_couchdb() {
 fn all_docs_keys() {
     let (db, revs) = five();
     let r = db
-        .all_docs_keys(&["3".into(), "1".into(), "nope".into(), "3".into()], true, false)
+        .all_docs_keys(&["3".into(), "1".into(), "nope".into(), "3".into()], true, false, false)
         .unwrap();
     assert_eq!(r.rows.len(), 4);
     assert_eq!((r.rows[0].id.as_str(), r.rows[0].deleted), ("3", false));

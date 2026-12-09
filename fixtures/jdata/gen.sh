@@ -13,5 +13,7 @@ json.dump({"_id": "vol", "subject": "sub-01", "meta": {"units": "mm", "voxel": [
 "$J" -n -z zlib --chunks 16,16,16 plain.json vol_zlib_chunks.json
 "$J" -n -z zstd --chunks 16,16,16 --shuffle plain.json vol_zstd_chunks.json
 "$J" -n -z zlib -m 0 plain.json vol_zlib_single.json
+# the same document in BJData: _ArrayZipData_ as byte arrays instead of base64
+"$J" -n -z zlib --chunks 16,16,16 plain.json vol_zlib_chunks.bjd
 rm plain.json
 "$J" --version > VERSION

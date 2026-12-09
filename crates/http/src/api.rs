@@ -361,6 +361,7 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         attachments: req.flag_or("attachments", false)?,
         atts_since: rev_list_param(req, "atts_since")?,
         att_follows: false,
+        binary: req.wants_bjdata(),
     };
     if let Some(open_revs) = req.param("open_revs") {
         let which = if open_revs == "all" {
@@ -415,7 +416,7 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
                 Err(rev) => obj(vec![("missing", s(rev.to_string()))]),
             })
             .collect();
-        return Ok(json(200, &JValue::Array(list)));
+        return Ok(req.reply(200, &JValue::Array(list)));
     }
     let wants_data = o.attachments || o.atts_since.is_some();
     if wants_data && multipart::is_type(req.header("accept").unwrap_or_default(), "multipart/related") {
@@ -427,7 +428,7 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
     }
     let d = h.db.open_doc(id, &o)?;
     let rev = d.get("_rev").and_then(JValue::as_str).unwrap_or_default().to_string();
-    Ok(with_etag(json(200, &JValue::Object(d)), &rev))
+    Ok(with_etag(req.reply(200, &JValue::Object(d)), &rev))
 }
 
 fn to_bytes(v: &JValue) -> Vec<u8> {
@@ -841,6 +842,7 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
     let base = OpenOptions {
         revs: req.flag_or("revs", false)?,
         attachments: req.flag_or("attachments", false)?,
+        binary: req.wants_bjdata(),
         ..Default::default()
     };
     let latest = req.flag_or("latest", false)?;
@@ -899,7 +901,7 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
         };
         results.push(obj(vec![("id", s(id)), ("docs", JValue::Array(found))]));
     }
-    Ok(json(200, &obj(vec![("results", JValue::Array(results))])))
+    Ok(req.reply(200, &obj(vec![("results", JValue::Array(results))])))
 }
 
 // ---- _all_docs --------------------------------------------------------------------------------
@@ -999,15 +1001,12 @@ fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
                 rows,
             }
         } else {
-            h.db.all_docs_keys(&ids, include_docs, conflicts)?
+            h.db.all_docs_keys(&ids, include_docs, conflicts, req.wants_bjdata())?
         };
         if let Some(l) = limit {
             res.rows.truncate(l as usize);
         }
-        return Ok(json(
-            200,
-            &all_docs_json(h, &res, Some(&keys), include_docs, listing, false)?,
-        ));
+        return Ok(req.reply(200, &all_docs_json(h, &res, Some(&keys), include_docs, listing, false)?));
     }
     let key = key_param(req, &body, &["key"])?;
     let mut q = AllDocsQuery {
@@ -1019,6 +1018,7 @@ fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
         limit,
         include_docs,
         conflicts,
+        binary: req.wants_bjdata(),
     };
     if listing == Listing::Design {
         // _design_docs: the range within _design/...
@@ -1039,10 +1039,7 @@ fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
         h.db.all_docs(&q)?
     };
     let with_seq = bool_of("update_seq", false)?;
-    Ok(json(
-        200,
-        &all_docs_json(h, &res, None, include_docs, listing, with_seq)?,
-    ))
+    Ok(req.reply(200, &all_docs_json(h, &res, None, include_docs, listing, with_seq)?))
 }
 
 fn all_docs_json(

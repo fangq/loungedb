@@ -62,6 +62,28 @@ pub fn json(status: u16, v: &JValue) -> Response {
     r
 }
 
+/// The media types of BJData bodies (jdai defines none; these are loungedb's).
+pub const BJDATA_TYPES: [&str; 2] = ["application/bjdata", "application/x-bjdata"];
+
+fn is_bjdata(content_type: &str) -> bool {
+    BJDATA_TYPES.iter().any(|t| crate::multipart::is_type(content_type, t))
+}
+
+/// A BJData response.
+pub fn bjdata(status: u16, v: &JValue) -> Response {
+    let body = match lounge_bjdata::encode(v, &lounge_bjdata::WriteOptions::storage()) {
+        Ok(b) => b,
+        Err(e) => return ApiError::new(500, "internal_server_error", e.to_string()).into_response(),
+    };
+    let mut r = Response::new(Body::from(body));
+    *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    r.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/bjdata"));
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("must-revalidate"));
+    r
+}
+
 /// `{"ok": true}` plus members.
 pub fn ok_with(members: Vec<(&str, JValue)>) -> JValue {
     let mut o = Object::new();
@@ -137,10 +159,32 @@ impl Req {
         }
     }
 
-    /// The body as JSON; `bad_request` when it is not.
+    /// Whether the client asks for BJData responses (`Accept: application/bjdata`).
+    pub fn wants_bjdata(&self) -> bool {
+        self.header("accept").is_some_and(is_bjdata)
+    }
+
+    /// A response in the format the client accepts: BJData when it asks for it, else JSON.
+    pub fn reply(&self, status: u16, v: &JValue) -> Response {
+        if self.wants_bjdata() {
+            bjdata(status, v)
+        } else {
+            json(status, v)
+        }
+    }
+
+    /// The body as a value: BJData when its Content-Type says so, else JSON; `bad_request`
+    /// when it is neither.
     pub fn json_body(&self) -> Result<JValue, ApiError> {
         if self.body.is_empty() {
             return Err(ApiError::bad_request("Request body must be a JSON object"));
+        }
+        if self.header("content-type").is_some_and(is_bjdata) {
+            let v = lounge_bjdata::decode(&self.body).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            if lounge_db::jdata::has_blob_refs(&v) {
+                return Err(ApiError::bad_request("BJData extension type reserved by loungedb"));
+            }
+            return Ok(v);
         }
         serde_json::from_slice::<serde_json::Value>(&self.body)
             .map(JValue::from)

@@ -26,6 +26,8 @@ pub struct AllDocsQuery {
     pub include_docs: bool,
     /// With `include_docs`, add `_conflicts`.
     pub conflicts: bool,
+    /// With `include_docs`, JData payloads as byte arrays (BJData responses).
+    pub binary: bool,
 }
 
 impl Default for AllDocsQuery {
@@ -39,6 +41,7 @@ impl Default for AllDocsQuery {
             limit: None,
             include_docs: false,
             conflicts: false,
+            binary: false,
         }
     }
 }
@@ -209,6 +212,7 @@ impl Database {
         if q.include_docs {
             let o = OpenOptions {
                 conflicts: q.conflicts,
+                binary: q.binary,
                 ..Default::default()
             };
             for row in &mut rows {
@@ -224,7 +228,13 @@ impl Database {
 
     /// `_all_docs` with `keys`: one row per key, in the order given; deleted documents are
     /// listed as such, unknown ids without a revision.
-    pub fn all_docs_keys(&self, keys: &[String], include_docs: bool, conflicts: bool) -> Result<AllDocs, Error> {
+    pub fn all_docs_keys(
+        &self,
+        keys: &[String],
+        include_docs: bool,
+        conflicts: bool,
+        binary: bool,
+    ) -> Result<AllDocs, Error> {
         let r = self.store().read()?;
         let total_rows = self.info()?.doc_count;
         let mut rows = Vec::with_capacity(keys.len());
@@ -235,6 +245,7 @@ impl Database {
                     let doc = if include_docs && !deleted {
                         let o = OpenOptions {
                             conflicts,
+                            binary,
                             ..Default::default()
                         };
                         Some(self.open_doc(id, &o)?)

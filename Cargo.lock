@@ -708,6 +708,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "http-body-util",
+ "lounge-bjdata",
  "lounge-changes",
  "lounge-db",
  "lounge-jvalue",

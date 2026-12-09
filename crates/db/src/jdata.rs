@@ -54,9 +54,9 @@ pub fn as_blob_ref(v: &JValue) -> Option<(BlobId, u64)> {
 /// Whether an object is a JData array whose payload could be stored apart.
 fn is_jdata_array(o: &Object) -> bool {
     matches!(o.get("_ArrayType_"), Some(JValue::Str(_)))
-        && matches!(o.get("_ArraySize_"), Some(JValue::Array(_)))
+        && matches!(o.get("_ArraySize_"), Some(JValue::Array(_) | JValue::NdArray(_)))
         && match o.get("_ArrayZipData_") {
-            Some(JValue::Str(_)) => true,
+            Some(JValue::Str(_) | JValue::NdArray(_)) => true,
             Some(JValue::Array(a)) => !a.is_empty(),
             _ => false,
         }
@@ -66,6 +66,34 @@ fn is_jdata_array(o: &Object) -> bool {
 fn canonical(s: &str) -> Option<Vec<u8>> {
     let bytes = STANDARD.decode(s).ok()?;
     (bytes.len() >= MIN_PAYLOAD && STANDARD.encode(&bytes) == s).then_some(bytes)
+}
+
+/// A payload's bytes: canonical base64 in JSON, or (from BJData) a 1-D byte array, which is
+/// how JData writes `_ArrayZipData_` there.
+fn payload_bytes(v: &JValue) -> Option<std::borrow::Cow<'_, [u8]>> {
+    match v {
+        JValue::Str(s) => canonical(s).map(std::borrow::Cow::Owned),
+        JValue::NdArray(a)
+            if matches!(a.dtype, lounge_jvalue::DType::UInt8 | lounge_jvalue::DType::Byte)
+                && a.dims.len() == 1
+                && !a.complex
+                && a.data.len() >= MIN_PAYLOAD =>
+        {
+            Some(std::borrow::Cow::Borrowed(&a.data))
+        }
+        _ => None,
+    }
+}
+
+/// The JData BJData form of a payload: a 1-D uint8 array.
+fn byte_array(bytes: Vec<u8>) -> JValue {
+    JValue::NdArray(Box::new(lounge_jvalue::NdArray {
+        dtype: lounge_jvalue::DType::UInt8,
+        dims: vec![bytes.len() as u64],
+        order: lounge_jvalue::Order::RowMajor,
+        complex: false,
+        data: bytes,
+    }))
 }
 
 /// Moves the JData payloads of `v` to the blobstore. References already there (a document
@@ -83,9 +111,8 @@ pub fn externalize(w: &mut WriteTxn, v: &mut JValue) -> Result<(), Error> {
                 let decoded: Option<Vec<Option<Vec<u8>>>> = items
                     .iter()
                     .map(|x| match &**x {
-                        JValue::Str(s) => canonical(s).map(Some),
                         x if as_blob_ref(x).is_some() => Some(None),
-                        _ => None,
+                        x => payload_bytes(x).map(|b| Some(b.into_owned())),
                     })
                     .collect();
                 if let Some(decoded) = decoded {
@@ -115,17 +142,22 @@ pub fn externalize(w: &mut WriteTxn, v: &mut JValue) -> Result<(), Error> {
     }
 }
 
-/// Replaces blob references with their base64 text.
-pub fn expand(r: &impl Reader, v: &mut JValue) -> Result<(), Error> {
+/// Replaces blob references with their data: base64 text (JSON), or with `binary` byte
+/// arrays (BJData).
+pub fn expand(r: &impl Reader, v: &mut JValue, binary: bool) -> Result<(), Error> {
     if let Some((id, _)) = as_blob_ref(v) {
         let bytes =
             lounge_blobstore::get(r, &id)?.ok_or_else(|| Error::Corrupt(format!("array data {} is gone", id.hex())))?;
-        *v = JValue::Str(STANDARD.encode(bytes).into());
+        *v = if binary {
+            byte_array(bytes)
+        } else {
+            JValue::Str(STANDARD.encode(bytes).into())
+        };
         return Ok(());
     }
     match v {
-        JValue::Object(o) => o.iter_mut().try_for_each(|(_, x)| expand(r, x)),
-        JValue::Array(a) => a.iter_mut().try_for_each(|x| expand(r, x)),
+        JValue::Object(o) => o.iter_mut().try_for_each(|(_, x)| expand(r, x, binary)),
+        JValue::Array(a) => a.iter_mut().try_for_each(|x| expand(r, x, binary)),
         _ => Ok(()),
     }
 }
@@ -158,7 +190,7 @@ pub fn payload_len(v: &JValue) -> usize {
                     .iter()
                     .map(|x| match x {
                         JValue::Str(s) => canonical(s).map(|_| s.len()),
-                        _ => None,
+                        x => payload_bytes(x).map(|b| b.len()),
                     })
                     .collect();
                 own = lens.map_or(0, |l| l.iter().sum());
@@ -179,4 +211,108 @@ pub fn has_blob_refs(v: &JValue) -> bool {
     let mut s = HashSet::new();
     blob_refs(v, &mut s);
     !s.is_empty()
+}
+
+/// JData's name of an element type (`dtype_name`; bytes are `uint8`).
+fn type_name(t: lounge_jvalue::DType) -> &'static str {
+    use lounge_jvalue::DType::*;
+    match t {
+        Int8 => "int8",
+        UInt8 | Byte => "uint8",
+        Int16 => "int16",
+        UInt16 => "uint16",
+        Int32 => "int32",
+        UInt32 => "uint32",
+        Int64 => "int64",
+        UInt64 => "uint64",
+        Float16 => "half",
+        Float32 => "single",
+        Float64 => "double",
+        Bool => "logical",
+        Char => "char",
+    }
+}
+
+/// A number as JData's JSON writer puts it: whole floats as integers, and NaN and the
+/// infinities as `_NaN_`, `_Inf_`, `-_Inf_`.
+fn jdata_number(v: JValue) -> JValue {
+    match v {
+        JValue::Float(f) if f.is_nan() => JValue::Str("_NaN_".into()),
+        JValue::Float(f) if f.is_infinite() => JValue::Str(if f > 0.0 { "_Inf_" } else { "-_Inf_" }.into()),
+        JValue::Float(f) if f == f.trunc() && f.abs() < 9007199254740992.0 => JValue::Int(f as i64),
+        JValue::Bool(b) => JValue::Int(b as i64),
+        v => v,
+    }
+}
+
+/// A typed array as a JData annotation object (jdai's `annotate()`): `_ArrayType_`,
+/// `_ArraySize_`, `_ArrayOrder_` (column-major), `_ArrayIsComplex_`, then the flat
+/// `_ArrayData_` in storage order (complex: a row of real parts and a row of imaginary ones).
+fn annotation(a: &lounge_jvalue::NdArray) -> JValue {
+    let mut m = Object::new();
+    m.insert("_ArrayType_".into(), JValue::Str(type_name(a.dtype).into()));
+    m.insert(
+        "_ArraySize_".into(),
+        JValue::Array(a.dims.iter().map(|&d| JValue::Int(d as i64)).collect()),
+    );
+    if a.order == lounge_jvalue::Order::ColMajor && a.dims.len() > 1 {
+        m.insert("_ArrayOrder_".into(), JValue::Str("c".into()));
+    }
+    let n = a.len() as usize;
+    let data = if a.complex {
+        m.insert("_ArrayIsComplex_".into(), JValue::Bool(true));
+        let plain = lounge_jvalue::NdArray {
+            complex: false,
+            dims: vec![2 * n as u64],
+            ..a.clone()
+        };
+        let (re, im): (Vec<JValue>, Vec<JValue>) = (0..n)
+            .map(|k| {
+                let get = |i| jdata_number(plain.element(i).unwrap_or(JValue::Null));
+                (get(2 * k), get(2 * k + 1))
+            })
+            .unzip();
+        JValue::Array(vec![JValue::Array(re), JValue::Array(im)])
+    } else {
+        JValue::Array(
+            (0..n)
+                .map(|k| jdata_number(a.element(k).unwrap_or(JValue::Null)))
+                .collect(),
+        )
+    };
+    m.insert("_ArrayData_".into(), data);
+    JValue::Object(m)
+}
+
+/// Whether a member name is a JData keyword (`_ArraySize_`, `_ArrayZipData_`, ...), whose
+/// typed values are written as plain lists.
+fn is_keyword(k: &str) -> bool {
+    k.len() > 2 && k.starts_with('_') && k.ends_with('_')
+}
+
+/// Prepares a document read from BJData for JSON: typed arrays become JData annotation
+/// objects (plain lists under JData keywords), and payload byte arrays left in the body
+/// become base64, as jdai writes JSON.
+pub fn annotate(v: &mut JValue) {
+    annotate_in(v, None);
+}
+
+fn annotate_in(v: &mut JValue, key: Option<&str>) {
+    match v {
+        JValue::NdArray(a) => {
+            *v = match key {
+                Some("_ArrayZipData_")
+                    if matches!(a.dtype, lounge_jvalue::DType::UInt8 | lounge_jvalue::DType::Byte) =>
+                {
+                    JValue::Str(STANDARD.encode(&a.data).into())
+                }
+                Some(k) if is_keyword(k) => a.to_nested().unwrap_or(JValue::Null),
+                _ => annotation(a),
+            }
+        }
+        JValue::Object(o) => o.iter_mut().for_each(|(k, x)| annotate_in(x, Some(k))),
+        // items of a keyword's list keep the keyword's rule (tiles of _ArrayZipData_)
+        JValue::Array(a) => a.iter_mut().for_each(|x| annotate_in(x, key.filter(|k| is_keyword(k)))),
+        _ => {}
+    }
 }
