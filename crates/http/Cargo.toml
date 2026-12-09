@@ -15,6 +15,7 @@ lounge-views.workspace = true
 lounge-mango.workspace = true
 lounge-js.workspace = true
 lounge-auth.workspace = true
+lounge-replicator.workspace = true
 lounge-collate.workspace = true
 lounge-revtree.workspace = true
 lounge-changes.workspace = true
@@ -29,6 +30,8 @@ hmac = "0.12"
 sha2 = "0.10"
 futures-util = "0.3"
 memchr = "2"
+http-body-util = "0.1"
+reqwest = { version = "0.12", default-features = false }
 
 [dev-dependencies]
 lounge-bjdata.workspace = true

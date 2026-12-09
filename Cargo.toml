@@ -20,6 +20,7 @@ lounge-blobstore = { path = "crates/blobstore" }
 lounge-jdata = { path = "crates/jdata" }
 lounge-js = { path = "crates/js" }
 lounge-auth = { path = "crates/auth" }
+lounge-replicator = { path = "crates/replicator" }
 lounge-views = { path = "crates/views" }
 lounge-mango = { path = "crates/mango" }
 lounge-changes = { path = "crates/changes" }

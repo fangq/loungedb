@@ -65,6 +65,10 @@ pub struct Couch {
     pub(crate) pw_cache: Mutex<HashMap<String, (String, [u8; 32])>>,
     /// The validation functions of each database, with the design revisions they come from.
     pub(crate) vdus: Mutex<HashMap<String, (Vec<(String, String)>, Arc<Vec<(String, lounge_jvalue::Object)>>)>>,
+    /// The running replications.
+    pub replicator: lounge_replicator::Scheduler,
+    /// This server, for tasks that outlive a request.
+    pub(crate) me: std::sync::Weak<Couch>,
 }
 
 /// `couch_db:validate_dbname/1`: a letter first, then a-z 0-9 _ $ ( ) + - /; or one of the
@@ -122,6 +126,8 @@ impl Couch {
             counter: AtomicU64::new(0),
             pw_cache: Mutex::new(HashMap::new()),
             vdus: Mutex::new(HashMap::new()),
+            replicator: lounge_replicator::Scheduler::new(),
+            me: std::sync::Weak::new(),
         };
         // kept in the data directory, so they survive restarts
         let persistent = |file: &str| -> std::io::Result<String> {
@@ -142,7 +148,12 @@ impl Couch {
         };
         let uuid = persistent(".server_uuid")?;
         let secret = persistent(".secret")?;
-        Ok(Arc::new(Couch { uuid, secret, ..couch }))
+        Ok(Arc::new_cyclic(|me| Couch {
+            uuid,
+            secret,
+            me: me.clone(),
+            ..couch
+        }))
     }
 
     /// A server with everything in memory, for tests.

@@ -76,6 +76,7 @@ async fn main() {
             }
         }
     }
+    lounge_http::start_replications(&couch);
     let listener = match tokio::net::TcpListener::bind(bind).await {
         Ok(l) => l,
         Err(e) => {

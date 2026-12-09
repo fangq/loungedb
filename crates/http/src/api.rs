@@ -21,6 +21,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         [] => welcome(couch, &req),
         ["_up"] => only(&req, &[Method::GET], || Ok(json(200, &obj(vec![("status", s("ok"))])))),
         ["_uuids"] => uuids(couch, &req),
+        ["_active_tasks"] | ["_scheduler", ..] => crate::replicate::scheduler(couch, &path, &req),
         ["_all_dbs"] => only(&req, &[Method::GET], || {
             access::check_server_admin(&req)?;
             Ok(json(200, &JValue::Array(couch.all_dbs().into_iter().map(s).collect())))

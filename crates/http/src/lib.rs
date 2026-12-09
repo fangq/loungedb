@@ -12,6 +12,7 @@ pub mod couch;
 mod find;
 mod multipart;
 mod ndarray;
+mod replicate;
 mod util;
 mod views;
 
@@ -26,6 +27,11 @@ pub use couch::{Config, Couch, DbHandle};
 pub use util::ApiError;
 use util::{split_path, Req};
 
+/// Starts the jobs of the `_replicator` documents (at server start).
+pub fn start_replications(couch: &Arc<Couch>) {
+    replicate::sync_all(couch);
+}
+
 /// The axum router of a server.
 pub fn router(couch: Arc<Couch>) -> Router {
     Router::new().fallback(handle).with_state(couch)
@@ -39,7 +45,7 @@ async fn handle(State(couch): State<Arc<Couch>>, request: Request) -> Response {
             std::time::Instant::now(),
         )
     });
-    let resp = match handle_inner(couch, request).await {
+    let resp = match handle_inner(couch, request, None).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
     };
@@ -53,7 +59,20 @@ async fn handle(State(couch): State<Arc<Couch>>, request: Request) -> Response {
     resp
 }
 
-async fn handle_inner(couch: Arc<Couch>, request: Request) -> Result<Response, ApiError> {
+/// Answers a request as a given user, without authenticating it (the replicator's own
+/// requests to this server's databases).
+pub async fn handle_as(couch: Arc<Couch>, request: Request, user: lounge_auth::UserCtx) -> Response {
+    match handle_inner(couch, request, Some(user)).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn handle_inner(
+    couch: Arc<Couch>,
+    request: Request,
+    as_user: Option<lounge_auth::UserCtx>,
+) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
     let limit = couch.config.max_http_request_size;
     let body = axum::body::to_bytes(Body::new(body), limit)
@@ -77,8 +96,22 @@ async fn handle_inner(couch: Arc<Couch>, request: Request) -> Result<Response, A
         user: Default::default(),
     };
     let mut req = req;
-    let (user, via) = auth::authenticate(&couch, &req)?;
-    req.user = user;
+    let via = match as_user {
+        Some(u) => {
+            req.user = u;
+            auth::Via::Default
+        }
+        None => {
+            let (user, via) = auth::authenticate(&couch, &req)?;
+            req.user = user;
+            via
+        }
+    };
+    if let [first] = req.path.as_slice() {
+        if first == "_replicate" {
+            return replicate::replicate(couch, req).await;
+        }
+    }
     if req.path.len() == 1 && req.path[0] == "_session" {
         return auth::session(&couch, &req, via);
     }

@@ -128,6 +128,15 @@ pub fn update(
     opts: UpdateOptions,
 ) -> Result<Vec<Result<Rev, lounge_db::Error>>, ApiError> {
     let v = validator(couch, h, req)?;
+    if crate::replicate::is_replicator_db(h.db.name()) {
+        let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
+        let r = h.db.update_docs_with(docs, opts, &v)?;
+        if let Ok(i) = h.db.info() {
+            h.notifier.notify(i.update_seq);
+        }
+        crate::replicate::after_update(couch, h.db.name(), &ids);
+        return Ok(r);
+    }
     if h.db.name() != users::DB {
         return Ok(h.db.update_docs_with(docs, opts, &v)?);
     }

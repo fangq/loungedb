@@ -13,9 +13,9 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `GET /_all_dbs` | 3 | done | chttpd_misc |
 | `GET/POST /_dbs_info` | 3 | todo | chttpd_misc |
 | `/_session` (admins and `_users`, cookie + Basic) | 6 | done | chttpd_auth |
-| `POST /_replicate` | 6 | todo | chttpd_misc |
-| `/_scheduler/jobs`, `/_scheduler/docs` | 6 | todo | couch_replicator_httpd |
-| `/_active_tasks` | 6 | todo | chttpd_misc |
+| `POST /_replicate` (one-shot, continuous, cancel; doc_ids, selector, filter + query_params, create_target, since_seq) | 6 | done | couch_replicator_httpd |
+| `/_scheduler/jobs`, `/_scheduler/docs`, `_replicator` documents | 6 | done | couch_replicator_httpd, doc_processor |
+| `/_active_tasks` | 6 | done (replications) | chttpd_misc |
 | `/_db_updates` | 6 | todo | global_changes |
 | `/_node/{node}/_config`, `_stats`, `_system`, `_prometheus` | 6 | todo | chttpd_node |
 | `/_utils` (Fauxton) | – | won't (yet) | |
