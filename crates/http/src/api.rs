@@ -184,8 +184,9 @@ fn db_req(couch: &Couch, db: &str, req: &Req) -> ApiResult {
                 body.insert("_id".into(), s(couch.new_uuid()));
             }
             let id = body.get("_id").and_then(JValue::as_str).unwrap_or_default().to_string();
-            let len = req.body.len();
-            put_doc(couch, &h, &id, Doc::from_json(JValue::Object(body))?, len, req, None)
+            let body = JValue::Object(body);
+            let len = req.body.len().saturating_sub(lounge_db::jdata::payload_len(&body));
+            put_doc(couch, &h, &id, Doc::from_json(body)?, len, req, None)
         }
         _ => Err(ApiError::method_not_allowed("DELETE,GET,HEAD,POST,PUT")),
     }
@@ -610,7 +611,10 @@ fn get_att(h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
 fn doc_from_put(req: &Req) -> Result<(Doc, usize), ApiError> {
     let ct = req.header("content-type").unwrap_or_default();
     if !multipart::is_type(ct, "multipart/related") {
-        return Ok((Doc::from_json(req.json_body()?)?, req.body.len()));
+        let v = req.json_body()?;
+        // JData array payloads are stored apart: the limit is for the rest
+        let len = req.body.len().saturating_sub(lounge_db::jdata::payload_len(&v));
+        return Ok((Doc::from_json(v)?, len));
     }
     let boundary =
         multipart::boundary(ct).ok_or_else(|| ApiError::bad_request("multipart/related without a boundary"))?;
@@ -620,7 +624,9 @@ fn doc_from_put(req: &Req) -> Result<(Doc, usize), ApiError> {
         .ok_or_else(|| ApiError::bad_request("an empty multipart body"))?;
     let json: serde_json::Value = serde_json::from_slice(first.body)
         .map_err(|_| ApiError::bad_request("the first part must be the JSON document"))?;
-    let mut doc = Doc::from_json(json.into())?;
+    let json: JValue = json.into();
+    let json_len = first.body.len().saturating_sub(lounge_db::jdata::payload_len(&json));
+    let mut doc = Doc::from_json(json)?;
     let mut in_order = doc
         .atts
         .iter()
@@ -640,7 +646,7 @@ fn doc_from_put(req: &Req) -> Result<(Doc, usize), ApiError> {
         .ok_or_else(|| ApiError::bad_request("a multipart part matches no attachment that follows"))?;
         doc.atts[i].data = AttData::Inline(part.body.to_vec());
     }
-    Ok((doc, first.body.len()))
+    Ok((doc, json_len))
 }
 
 #[allow(clippy::too_many_arguments)]

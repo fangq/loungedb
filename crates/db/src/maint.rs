@@ -386,6 +386,7 @@ impl Database {
                 &mut |_, v| match crate::atts::StoredBody::decode(v) {
                     Ok(b) => {
                         live.extend(b.atts.iter().map(|a| a.blob));
+                        crate::jdata::blob_refs(&JValue::Object(b.fields), &mut live);
                         true
                     }
                     Err(e) => {

@@ -492,6 +492,12 @@ pub(crate) fn doc_json(
     if !doc.atts.is_empty() {
         out.insert("_attachments".into(), JValue::Object(atts_json(r, doc, o)?));
     }
+    // array payloads stored apart read back as the base64 they came as
+    let mut v = JValue::Object(out);
+    crate::jdata::expand(r, &mut v)?;
+    let JValue::Object(out) = v else {
+        unreachable!("an object stays an object")
+    };
     Ok(out)
 }
 
@@ -630,10 +636,13 @@ fn prepare_body(
 ) -> Result<(StoredBody, Vec<u8>), Error> {
     let disk = ancestor_atts(w, &doc.id, &doc.revs, skip, &doc.atts)?;
     let atts = atts::resolve(w, &doc.id, &doc.atts, disk.as_deref(), new_revpos)?;
-    let body = StoredBody {
-        fields: doc.body.clone(),
-        atts,
+    // JData array payloads go to the blobstore; the body keeps references
+    let mut fields = JValue::Object(doc.body.clone());
+    crate::jdata::externalize(w, &mut fields)?;
+    let JValue::Object(fields) = fields else {
+        unreachable!("an object stays an object")
     };
+    let body = StoredBody { fields, atts };
     let bytes = body.encode()?;
     Ok((body, bytes))
 }

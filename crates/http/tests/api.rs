@@ -401,3 +401,23 @@ async fn cookie_sessions() {
     assert_eq!(s, 200);
     assert!(h.get("set-cookie").unwrap().to_str().unwrap().contains("Max-Age=0"));
 }
+
+#[tokio::test]
+async fn jdata_payloads_do_not_count_against_the_size_limit() {
+    let couch = Couch::new(lounge_http::Config {
+        max_document_size: 10_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let t = T { app: router(couch) };
+    t.put("/db", json!(null)).await;
+    let tile = "QUJD".repeat(5000); // 20 KB of canonical base64
+    let arr = json!({"_ArrayType_":"uint8","_ArraySize_":[15000],"_ArrayZipType_":"zlib","_ArrayZipData_":[tile.clone(), tile.clone()]});
+    let (s, _) = t.put("/db/vol", json!({"vol": arr})).await;
+    assert_eq!(s, 201, "40 KB of array data in a document limited to 10 KB");
+    let (_, v) = t.get("/db/vol").await;
+    assert_eq!(v["vol"]["_ArrayZipData_"][1], json!(tile));
+    // the same bytes as a plain string still count
+    let (s, v) = t.put("/db/str", json!({"s": tile})).await;
+    assert_eq!((s, v["error"].as_str()), (413, Some("document_too_large")));
+}

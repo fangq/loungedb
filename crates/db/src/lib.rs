@@ -6,6 +6,7 @@ pub mod atts;
 mod db;
 pub mod doc;
 pub mod info;
+pub mod jdata;
 mod maint;
 mod reads;
 

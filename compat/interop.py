@@ -16,6 +16,7 @@ server reaches loungedb (from inside a container, say); it defaults to LOUNGE_UR
 """
 
 import base64
+import os
 import json
 import sys
 import urllib.error
@@ -159,6 +160,17 @@ def main():
         "notes.txt": {"stub": True}, "blob.bin": {"stub": True},
         "big.dat": {"content_type": "application/x-big", "data": base64.b64encode(big).decode()},
     }})["rev"]
+    # JData documents: jdaiconv's fixtures, and a 3 MB volume in 12 tiles
+    import os
+    fx = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures", "jdata")
+    for f in sorted(os.listdir(fx)):
+        if f.endswith(".json"):
+            d = json.load(open(os.path.join(fx, f)))
+            d["_id"] = "jdata_" + f[:-5]
+            couch.put(f"/interop_src/{d['_id']}", d)
+    tiles = [base64.b64encode(os.urandom(256 * 1024)).decode() for _ in range(12)]
+    couch.put("/interop_src/jdata_big", {"vol": {"_ArrayType_": "uint8", "_ArraySize_": [192, 128, 128],
+        "_ArrayZipType_": "zlib", "_ArrayChunks_": [64, 64, 64], "_ArrayZipData_": tiles}})
     couch.put("/interop_src/onlyone", {"_attachments": {"a.json": {"content_type": "application/json", "data": base64.b64encode(b'{"x": 1}').decode()}}})
     couch.post(
         "/interop_src/_bulk_docs",
@@ -187,6 +199,9 @@ def main():
     lounge.put("/interop_dst/new_on_lounge", {"made": "here", "_attachments": {"l.txt": {"content_type": "text/plain", "data": base64.b64encode(b"from lounge").decode()}}})
     d = lounge.get("/interop_dst/withatts")
     lounge.req("DELETE", f"/interop_dst/withatts/blob.bin?rev={d['_rev']}")
+    d = lounge.get("/interop_dst/jdata_big")
+    d["vol"]["_ArrayZipData_"][5] = base64.b64encode(os.urandom(256 * 1024)).decode()
+    lounge.put(f"/interop_dst/jdata_big?rev={d['_rev']}", d)
     d = lounge.get("/interop_dst/onlyone")
     lounge.put(f"/interop_dst/onlyone?rev={d['_rev']}", {"edited": True, "_attachments": {"a.json": {"stub": True}, "b.bin": {"data": base64.b64encode(b"\x00\x01").decode()}}})
     lounge.post("/interop_dst/_bulk_docs", {"new_edits": False, "docs": [{"_id": "plain3", "_rev": "2-" + "f" * 32, "fork": True}]})
