@@ -89,19 +89,22 @@ fn parse_admin(s: &str) -> Result<(String, String), String> {
     }
 }
 
-fn parse_args() -> Result<(Config, SocketAddr), String> {
+/// The settings from the command line (and `LOUNGEDB_ADMINS`).
+fn parse_args(
+    mut args: impl Iterator<Item = String>,
+    env_admins: Option<String>,
+) -> Result<(Config, SocketAddr), String> {
     let mut config = Config {
         data_dir: Some(PathBuf::from("data")),
         ..Config::default()
     };
     let mut bind: Option<SocketAddr> = None;
     let (mut host, mut port) = ("127.0.0.1".to_string(), 5984u16);
-    if let Ok(list) = std::env::var("LOUNGEDB_ADMINS") {
+    if let Some(list) = env_admins {
         for a in list.split(',').filter(|a| !a.is_empty()) {
             config.admins.push(parse_admin(a)?);
         }
     }
-    let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{a} needs a value\n{USAGE}"));
         match a.as_str() {
@@ -132,11 +135,18 @@ fn parse_args() -> Result<(Config, SocketAddr), String> {
 
 #[tokio::main]
 async fn main() {
-    let (config, bind) = match parse_args() {
+    let (config, bind) = match parse_args(std::env::args().skip(1), std::env::var("LOUNGEDB_ADMINS").ok()) {
         Ok(x) => x,
         Err(msg) => {
             eprintln!("{msg}");
             std::process::exit(2);
+        }
+    };
+    let listener = match tokio::net::TcpListener::bind(bind).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("loungedb: cannot listen on {bind}: {e}");
+            std::process::exit(1);
         }
     };
     let party = config.admins.is_empty();
@@ -158,13 +168,7 @@ async fn main() {
         }
     }
     lounge_http::start_replications(&couch);
-    let listener = match tokio::net::TcpListener::bind(bind).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("loungedb: cannot listen on {bind}: {e}");
-            std::process::exit(1);
-        }
-    };
+    let bind = listener.local_addr().unwrap_or(bind);
     eprintln!(
         "loungedb {} listening on http://{bind} (data in {}{})",
         env!("CARGO_PKG_VERSION"),
@@ -212,6 +216,49 @@ mod tests {
         let bad = parse_ini("[chttpd]\nport = x").unwrap();
         assert!(apply_ini(&mut c, &mut h, &mut p, &bad).is_err());
         assert_eq!(parse_admin("a:b").unwrap(), ("a".to_string(), "b".to_string()));
+    }
+
+    fn args(a: &[&str]) -> std::vec::IntoIter<String> {
+        a.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn command_line() {
+        let (c, b) = parse_args(args(&[]), None).unwrap();
+        assert_eq!(
+            (c.data_dir, b),
+            (Some(PathBuf::from("data")), "127.0.0.1:5984".parse().unwrap())
+        );
+        let (c, b) = parse_args(
+            args(&["--data", "/d", "--bind", "0.0.0.0:1", "--admin", "a:b", "--log"]),
+            Some("x:y,,z:w".into()),
+        )
+        .unwrap();
+        assert_eq!(c.data_dir, Some(PathBuf::from("/d")));
+        assert_eq!(b, "0.0.0.0:1".parse().unwrap());
+        assert_eq!(c.admins.len(), 3);
+        assert!(c.log_requests);
+        let dir = std::env::temp_dir().join(format!("lounge-ini-{}", std::process::id()));
+        std::fs::write(&dir, "[chttpd]\nbind_address = ::1\nport = 7000\n").unwrap();
+        let (_, b) = parse_args(args(&["--config", dir.to_str().unwrap()]), None).unwrap();
+        assert_eq!(b, "[::1]:7000".parse().unwrap());
+        std::fs::write(&dir, "[chttpd]\nbind_address = no such host\n").unwrap();
+        assert!(parse_args(args(&["--config", dir.to_str().unwrap()]), None).is_err());
+        std::fs::write(&dir, "[x\n").unwrap();
+        assert!(parse_args(args(&["--config", dir.to_str().unwrap()]), None).is_err());
+        std::fs::remove_file(&dir).unwrap();
+        for bad in [
+            &["--help"][..],
+            &["-V"],
+            &["--nope"],
+            &["--data"],
+            &["--bind", "x"],
+            &["--admin", "noseparator"],
+            &["--config", "/no/such/file.ini"],
+        ] {
+            assert!(parse_args(args(bad), None).is_err(), "{bad:?}");
+        }
+        assert!(parse_args(args(&[]), Some(":bad".into())).is_err());
         assert!(parse_admin(":b").is_err());
     }
 }
