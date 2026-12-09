@@ -165,7 +165,9 @@ async fn handle_inner(
     as_user: Option<lounge_auth::UserCtx>,
 ) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
-    let limit = couch.config.max_http_request_size;
+    let limit = node::setting(&couch, "chttpd", "max_http_request_size")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(couch.config.max_http_request_size);
     let body = axum::body::to_bytes(Body::new(body), limit)
         .await
         .map_err(|_| ApiError::new(413, "too_large", "the request entity is too large"))?;

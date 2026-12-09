@@ -34,6 +34,8 @@ pub fn initial(couch: &Couch) -> Ini {
     if let Some(d) = &c.data_dir {
         set("couchdb", "database_dir", d.display().to_string());
     }
+    set("chttpd", "port", c.port.to_string());
+    set("chttpd", "bind_address", c.bind_address.clone());
     set("chttpd", "max_http_request_size", c.max_http_request_size.to_string());
     set("chttpd", "require_valid_user", c.require_valid_user.to_string());
     set("chttpd_auth", "iterations", c.iterations.to_string());
@@ -78,6 +80,39 @@ pub fn setting_bool(couch: &Couch, section: &str, key: &str, default: bool) -> b
         _ => default,
     }
 }
+
+/// What `[admins]` holds for a name now: `None` when it is not an admin (never was, or deleted
+/// since); the startup entry when the listing only shows `-hashed-` for it.
+pub fn admin_entry(couch: &Couch, name: &str) -> Option<String> {
+    let v = setting(couch, "admins", name)?;
+    if v == "-hashed-" {
+        return couch
+            .config
+            .admins
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, p)| p.clone());
+    }
+    Some(v)
+}
+
+/// Whether there is any admin (else "admin party").
+pub fn has_admins(couch: &Couch) -> bool {
+    with_ini(couch, |ini| ini.get("admins").is_some_and(|m| !m.is_empty()))
+}
+
+/// Sections the HTTP API may not change (`couch_util:check_config_blacklist/1`).
+const READ_ONLY: [&str; 9] = [
+    "daemons",
+    "external",
+    "httpd_design_handlers",
+    "httpd_db_handlers",
+    "httpd_global_handlers",
+    "native_query_servers",
+    "os_daemons",
+    "query_servers",
+    "feature_flags",
+];
 
 fn section_json(sec: &BTreeMap<String, String>) -> JValue {
     let mut o = Object::new();
@@ -151,9 +186,22 @@ fn config(couch: &Couch, path: &[&str], req: &Req) -> ApiResult {
                 None => Err(ApiError::not_found("unknown_config_value")),
             })
         }
+        (Method::POST, ["_reload"]) => Ok(json(200, &obj(vec![("ok", JValue::Bool(true))]))),
+        (_, ["_reload"]) => Err(ApiError::method_not_allowed("POST")),
+        (Method::PUT | Method::DELETE, [sec, _]) if READ_ONLY.contains(sec) => Err(ApiError::new(
+            403,
+            "forbidden",
+            "Config section blacklisted for modification over HTTP API.",
+        )),
         (Method::PUT, [sec, key]) => {
             let JValue::Str(v) = req.json_body()? else {
-                return Err(ApiError::bad_request("values must be strings"));
+                return Err(ApiError::bad_request("a JSON string expected"));
+            };
+            // admins' passwords are kept hashed (couch_passwords via config's sensitive set)
+            let v: Box<str> = if *sec == "admins" && !v.starts_with("-pbkdf2") && !v.starts_with("-hashed-") {
+                lounge_auth::password::hash_admin(v.trim(), couch.config.iterations).into()
+            } else {
+                v.trim().into()
             };
             let old = with_ini(couch, |ini| {
                 ini.entry(sec.to_string())

@@ -132,6 +132,8 @@ fn parse_args(
             .or_else(|_| format!("[{host}]:{port}").parse())
             .map_err(|e| format!("bad bind address {host}:{port}: {e}"))?,
     };
+    config.port = bind.port();
+    config.bind_address = bind.ip().to_string();
     Ok((config, bind))
 }
 

@@ -111,12 +111,9 @@ pub fn design_docs(couch: &Couch, h: &DbHandle) -> Result<Arc<Vec<(String, Objec
 /// The validator of a write by this request.
 pub fn validator(couch: &Couch, h: &DbHandle, req: &Req) -> Result<DdocValidator, ApiError> {
     let ddocs = design_docs(couch, h)?;
-    let v = DdocValidator::new(h.db.name(), &ddocs, req.user.clone(), sec_json(h)?);
-    Ok(if couch.is_users_db(h.db.name()) {
-        v.with("_users", users::VALIDATE)
-    } else {
-        v
-    })
+    // the users rules are _design/_auth's (Couch::ensure_auth_ddoc)
+    let _ = couch;
+    Ok(DdocValidator::new(h.db.name(), &ddocs, req.user.clone(), sec_json(h)?))
 }
 
 /// The validation functions, after the checks a design document gets (`couch_mrview:validate/2`:

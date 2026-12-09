@@ -48,6 +48,8 @@ struct Args {
     limit: Option<u64>,
     descending: bool,
     include_docs: bool,
+    /// With `include_docs`: attachment data inline.
+    attachments: bool,
     conflicts: bool,
     style: ChangesStyle,
     filter: Filter,
@@ -179,6 +181,7 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
         limit: req.uint("limit")?,
         descending: req.flag_or("descending", false)?,
         include_docs: req.flag_or("include_docs", false)?,
+        attachments: req.flag_or("attachments", false)?,
         conflicts: req.flag_or("conflicts", false)?,
         style,
         filter,
@@ -310,6 +313,7 @@ fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiE
             let o = OpenOptions {
                 rev: c.revs.first().cloned(),
                 conflicts: a.conflicts,
+                attachments: a.attachments,
                 ..Default::default()
             };
             let doc = h.db.open_doc(&c.id, &o).map_or(JValue::Null, JValue::Object);

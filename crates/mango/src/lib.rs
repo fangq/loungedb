@@ -83,6 +83,11 @@ pub fn split_field(name: &str) -> Vec<String> {
     out
 }
 
+/// The document's own `_id` (not a nested one).
+fn is_id(path: &[String]) -> bool {
+    matches!(path, [p] if p == "_id")
+}
+
 fn is_operator_object(o: &Object) -> bool {
     !o.is_empty() && o.keys().all(|k| k.starts_with('$'))
 }
@@ -117,6 +122,7 @@ impl Selector {
             Selector::Or(s) => s.iter().any(|x| x.matches(doc)),
             Selector::Nor(s) => !s.iter().any(|x| x.matches(doc)),
             Selector::Not(s) => !s.matches(doc),
+            Selector::Field(path, c) if is_id(path) => c.matches_id(get(doc, path)),
             Selector::Field(path, c) => c.matches(get(doc, path)),
         }
     }
@@ -129,6 +135,7 @@ impl Selector {
             Selector::Or(s) => s.iter().any(|x| x.matches_with(get)),
             Selector::Nor(s) => !s.iter().any(|x| x.matches_with(get)),
             Selector::Not(s) => !s.matches_with(get),
+            Selector::Field(path, c) if is_id(path) => c.matches_id(get(path).as_ref()),
             Selector::Field(path, c) => c.matches(get(path).as_ref()),
         }
     }
@@ -302,13 +309,27 @@ fn type_name(v: &JValue) -> &'static str {
 impl Cond {
     /// Whether the value (`None`: the field is missing) meets the condition.
     pub fn matches(&self, v: Option<&JValue>) -> bool {
+        self.matches_in(v, false)
+    }
+
+    /// [`Cond::matches`] for a document's own `_id`: strings compare by their bytes, as
+    /// `_all_docs` orders them (CouchDB 3.5's mango does the same).
+    pub fn matches_id(&self, v: Option<&JValue>) -> bool {
+        self.matches_in(v, true)
+    }
+
+    fn matches_in(&self, v: Option<&JValue>, raw: bool) -> bool {
         if let Cond::Exists(b) = self {
             return v.is_some() == *b;
         }
         if let Cond::And(cs) = self {
-            return cs.iter().all(|c| c.matches(v));
+            return cs.iter().all(|c| c.matches_in(v, raw));
         }
         let Some(v) = v else { return false };
+        let compare = |a: &JValue, b: &JValue| match (raw, a, b) {
+            (true, JValue::Str(x), JValue::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+            _ => compare(a, b),
+        };
         match self {
             Cond::Eq(a) => eq(v, a),
             Cond::Ne(a) => !eq(v, a),

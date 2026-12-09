@@ -45,7 +45,16 @@ pub(crate) fn absolute_uri(couch: &Couch, req: &Req, path: &str) -> Option<Heade
 
 /// Answers every request but the streaming `_changes` feeds.
 pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
-    let path: Vec<&str> = req.path.iter().map(String::as_str).collect();
+    // `/db/_design%2Fname/...` is `/db/_design/name/...` (with more after the id)
+    let split: Option<Vec<&str>> = match req.path.as_slice() {
+        [db, id, rest @ ..] if !rest.is_empty() && id.starts_with("_design/") && id.len() > 8 => {
+            let mut p = vec![db.as_str(), "_design", &id[8..]];
+            p.extend(rest.iter().map(String::as_str));
+            Some(p)
+        }
+        _ => None,
+    };
+    let path: Vec<&str> = split.unwrap_or_else(|| req.path.iter().map(String::as_str).collect());
     match path.as_slice() {
         [] => welcome(couch, &req),
         ["_up"] => only(&req, &[Method::GET], || Ok(json(200, &obj(vec![("status", s("ok"))])))),

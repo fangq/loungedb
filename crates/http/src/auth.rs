@@ -54,6 +54,8 @@ struct Known {
 /// A user document from the authentication database, if there is one.
 fn user_doc(couch: &Couch, name: &str) -> Option<Object> {
     let h = couch.get_db(&couch.users_db()).ok()?;
+    // an authentication database gets its validation function once it is used
+    couch.ensure_auth_ddoc(&h);
     let doc = h.db.get_doc(&format!("{}{name}", users::PREFIX), None).ok()?;
     if doc.deleted {
         return None;
@@ -63,7 +65,8 @@ fn user_doc(couch: &Couch, name: &str) -> Option<Object> {
 
 /// The admin or user named, as the server knows them now.
 fn lookup(couch: &Couch, name: &str) -> Option<Known> {
-    if let Some((_, stored)) = couch.config.admins.iter().find(|(n, _)| n == name) {
+    if let Some(stored) = crate::node::admin_entry(couch, name) {
+        let stored = &stored;
         let salt = match stored.strip_prefix("-pbkdf2") {
             Some(rest) => rest.split(',').nth(1).unwrap_or_default().to_string(),
             None => String::new(),
@@ -148,7 +151,7 @@ pub enum Via {
 /// (wrong ones are an error) or a session cookie (a stale or forged one just leaves the
 /// request anonymous, as in CouchDB), else anonymous.
 pub fn authenticate(couch: &Couch, req: &Req) -> Result<(UserCtx, Via), ApiError> {
-    if couch.config.admins.is_empty() {
+    if !crate::node::has_admins(couch) {
         return Ok((UserCtx::admin(""), Via::Default));
     }
     let mut found = (UserCtx::default(), Via::Default);

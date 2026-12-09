@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lounge_changes::Notifier;
-use lounge_db::Database;
+use lounge_db::{Database, Doc};
+use lounge_jvalue::JValue;
 
 use crate::ApiError;
 
@@ -29,6 +30,9 @@ pub struct Config {
     pub public_fields: Vec<String>,
     /// `[chttpd] require_valid_user`: refuse anonymous requests (but `/_session`, `/_up`).
     pub require_valid_user: bool,
+    /// `[chttpd] port` and `bind_address`, as the server listens.
+    pub port: u16,
+    pub bind_address: String,
     /// This node's name in `/_membership` and `/_node/{name}` (`[couchdb] node_name`; CouchDB
     /// takes it from vm.args).
     pub node_name: String,
@@ -46,6 +50,8 @@ impl Default for Config {
             public_fields: Vec::new(),
             require_valid_user: false,
             node_name: crate::node::NODE.to_string(),
+            port: 5984,
+            bind_address: "127.0.0.1".into(),
         }
     }
 }
@@ -181,8 +187,42 @@ impl Couch {
             .unwrap_or_else(|| lounge_auth::users::DB.to_string())
     }
 
+    /// Whether a database gets the users rules (`fabric_util:is_users_db/1`): the
+    /// authentication database, or one whose last path segment is `_users`.
     pub fn is_users_db(&self, name: &str) -> bool {
-        name == lounge_auth::users::DB || name == self.users_db()
+        name == self.users_db() || name.rsplit('/').next() == Some(lounge_auth::users::DB)
+    }
+
+    /// Makes sure an authentication database has `_design/_auth` with the users validation
+    /// function (`chttpd_auth_cache:ensure_auth_ddoc_exists/2`).
+    pub fn ensure_auth_ddoc(&self, h: &DbHandle) {
+        const ID: &str = "_design/_auth";
+        let vdu = lounge_auth::users::VALIDATE;
+        let current = h.db.get_doc(ID, None).ok().filter(|d| !d.deleted);
+        if current
+            .as_ref()
+            .is_some_and(|d| d.body.get("validate_doc_update").and_then(JValue::as_str) == Some(vdu))
+        {
+            return;
+        }
+        let mut doc = current.unwrap_or_else(|| Doc {
+            id: ID.into(),
+            ..Default::default()
+        });
+        if let Some(r) = doc.rev() {
+            doc.revs = lounge_db::Revs {
+                start: r.pos,
+                ids: vec![r.id],
+            };
+        }
+        doc.body.insert("language".into(), JValue::Str("javascript".into()));
+        doc.body.insert("validate_doc_update".into(), JValue::Str(vdu.into()));
+        // a conflict means another request made it first
+        if h.db.update_docs(vec![doc], Default::default()).is_ok() {
+            if let Ok(i) = h.db.info() {
+                h.notifier.notify(i.update_seq);
+            }
+        }
     }
 
     pub fn new_uuid(&self) -> String {
@@ -240,6 +280,10 @@ impl Couch {
         };
         let h = Couch::handle(db)?;
         dbs.insert(name.into(), h.clone());
+        drop(dbs);
+        if self.is_users_db(name) {
+            self.ensure_auth_ddoc(&h);
+        }
         Ok(h)
     }
 
