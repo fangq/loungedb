@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replication between a real CouchDB and loungedb, run by CouchDB's own replicator.
 
-    compat/interop.py COUCH_URL LOUNGE_URL [LOUNGE_URL_AS_SEEN_BY_COUCH]
+    compat/interop.py COUCH_URL LOUNGE_URL [LOUNGE_URL_AS_SEEN_BY_COUCH [COUCH_URL_AS_SEEN_BY_LOUNGE]]
 
 URLs carry credentials, e.g. http://adm:pass@127.0.0.1:15984. The third URL is how the CouchDB
 server reaches loungedb (from inside a container, say); it defaults to LOUNGE_URL.
@@ -13,6 +13,8 @@ server reaches loungedb (from inside a container, say); it defaults to LOUNGE_UR
 4. Documents are then edited, added, deleted and put in conflict on loungedb, and CouchDB pulls
    them back. The two sides must agree again.
 5. A second replication in each direction must find nothing to do.
+6. loungedb's own replicator then pulls the CouchDB database and pushes its own back to new
+   CouchDB databases; again both sides must agree, and a second run must find nothing to do.
 """
 
 import base64
@@ -132,12 +134,13 @@ def main():
         return 2
     couch_url, lounge_url = sys.argv[1], sys.argv[2]
     lounge_from_couch = sys.argv[3] if len(sys.argv) > 3 else lounge_url
+    couch_from_lounge = sys.argv[4] if len(sys.argv) > 4 else couch_url
     couch, lounge = Server(couch_url), Server(lounge_url)
     # how the CouchDB server reaches itself, with the same credentials
     cp = urllib.parse.urlsplit(couch_url)
     local = f"http://{cp.username}:{cp.password}@127.0.0.1:5984" if cp.username else "http://127.0.0.1:5984"
     print("couch: ", couch.get("/")["version"], " lounge:", lounge.get("/")["vendor"])
-    for s, db in ((couch, "interop_src"), (lounge, "interop_dst")):
+    for s, db in ((couch, "interop_src"), (lounge, "interop_dst"), (lounge, "interop_lpull"), (couch, "interop_lpush")):
         s.req("DELETE", f"/{db}", ok=(200, 404))
     couch.put("/interop_src", None)
 
@@ -219,6 +222,20 @@ def main():
     new2 = 0 if nc2 else w2 - pulled
     print(f"second round: {new1} and {new2} more written")
     ok &= new1 == 0 and new2 == 0
+
+    # 6. loungedb's replicator, both ways
+    written, failures, _ = replicate(lounge, f"{couch_from_lounge}/interop_src", "interop_lpull", create_target=True)
+    print(f"lounge pulls from couch: {written} written, {failures} failures")
+    ok &= failures == 0
+    ok &= compare(snapshot(couch, "interop_src"), snapshot(lounge, "interop_lpull"), "after lounge pull")
+    written, failures, _ = replicate(lounge, "interop_dst", f"{couch_from_lounge}/interop_lpush", create_target=True)
+    print(f"lounge pushes to couch: {written} written, {failures} failures")
+    ok &= failures == 0
+    ok &= compare(snapshot(couch, "interop_lpush"), snapshot(lounge, "interop_dst"), "after lounge push")
+    w1, _, _ = replicate(lounge, f"{couch_from_lounge}/interop_src", "interop_lpull", create_target=True)
+    w2, _, _ = replicate(lounge, "interop_dst", f"{couch_from_lounge}/interop_lpush", create_target=True)
+    print(f"lounge second round: {w1} and {w2} written")
+    ok &= w1 == 0 and w2 == 0
     print("INTEROP OK" if ok else "INTEROP FAILED")
     return 0 if ok else 1
 

@@ -39,4 +39,4 @@ done
 for db in _users _replicator; do
     curl -s -u adm:pass -X PUT "http://127.0.0.1:$CPORT/$db" >/dev/null
 done
-python3 -I compat/interop.py "http://adm:pass@127.0.0.1:$CPORT" "http://adm:pass@127.0.0.1:$LPORT" "http://adm:pass@lounge:5985"
+python3 -I compat/interop.py "http://adm:pass@127.0.0.1:$CPORT" "http://adm:pass@127.0.0.1:$LPORT" "http://adm:pass@lounge:5985" "http://adm:pass@couch:5984"
