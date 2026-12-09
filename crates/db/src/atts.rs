@@ -44,8 +44,11 @@ pub struct Att {
     pub length: Option<u64>,
     /// MD5 digest, when given or known.
     pub digest: Option<[u8; 16]>,
-    /// The bytes that follow or are inline are gzip-encoded (`"encoding": "gzip"`).
+    /// The data is gzip-encoded (`"encoding": "gzip"`): data that follows in a multipart
+    /// request, or what is stored.
     pub gzip: bool,
+    /// The length of the gzip-encoded data (`encoded_length`), when it is encoded.
+    pub encoded_length: Option<u64>,
     pub data: AttData,
 }
 
@@ -55,9 +58,15 @@ pub struct StoredAtt {
     pub name: String,
     pub content_type: String,
     pub revpos: u64,
+    /// The length of the decoded data.
     pub length: u64,
+    /// MD5 of the bytes stored (the gzip-encoded ones when `gzip`), as CouchDB's digest is.
     pub digest: [u8; 16],
     pub blob: BlobId,
+    /// The blob holds the data gzip-encoded (CouchDB's compressible types).
+    pub gzip: bool,
+    /// The blob's length (`encoded_length`); `length` when not encoded.
+    pub encoded_length: u64,
 }
 
 impl StoredAtt {
@@ -73,7 +82,8 @@ impl StoredAtt {
             revpos: Some(self.revpos),
             length: Some(self.length),
             digest: Some(self.digest),
-            gzip: false,
+            gzip: self.gzip,
+            encoded_length: self.gzip.then_some(self.encoded_length),
             data: AttData::Stored(self.blob),
         }
     }
@@ -129,6 +139,7 @@ pub fn atts_from_json(v: &JValue) -> Result<Vec<Att>, Error> {
             digest,
             // inline data is identity in JSON; only data that follows may come encoded
             gzip: gzip && data == AttData::Follows,
+            encoded_length: num("encoded_length"),
             data,
         });
     }
@@ -143,15 +154,95 @@ fn gunzip(name: &str, data: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// `[attachments] compression_level` and `compressible_types`: which attachments are stored
+/// gzip-encoded, as CouchDB stores them (`couch_db:with_stream/3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttCompression {
+    /// 1 (fastest) to 9 (smallest); 0 stores everything as it comes.
+    pub level: u32,
+    /// MIME types, `*` matching anything (`text/*`).
+    pub types: Vec<String>,
+}
+
+impl Default for AttCompression {
+    fn default() -> Self {
+        AttCompression {
+            level: 8,
+            types: [
+                "text/*",
+                "application/javascript",
+                "application/json",
+                "application/xml",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+
+impl AttCompression {
+    /// From the settings' text (`text/*, application/json`), CouchDB's defaults when unset.
+    pub fn from_settings(level: Option<&str>, types: Option<&str>) -> AttCompression {
+        let d = AttCompression::default();
+        AttCompression {
+            level: level
+                .and_then(|l| l.trim().parse().ok())
+                .map_or(d.level, |l: u32| l.min(9)),
+            types: types.map_or(d.types, |t| {
+                t.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            }),
+        }
+    }
+
+    /// `couch_db:compressible_att_type/1`: the type (parameters aside) matches one of the
+    /// patterns, case aside.
+    pub fn compressible(&self, content_type: &str) -> bool {
+        if self.level == 0 {
+            return false;
+        }
+        let ty = content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        self.types.iter().any(|pat| {
+            let pat = pat.to_ascii_lowercase();
+            match pat.split_once('*') {
+                Some((pre, post)) => ty.len() >= pre.len() + post.len() && ty.starts_with(pre) && ty.ends_with(post),
+                None => ty == pat,
+            }
+        })
+    }
+
+    fn gzip(&self, data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(self.level));
+        e.write_all(data).expect("writing to memory");
+        e.finish().expect("writing to memory")
+    }
+}
+
+/// The decoded data of gzip-encoded bytes.
+pub fn gunzip_data(name: &str, data: &[u8]) -> Result<Vec<u8>, Error> {
+    gunzip(name, data)
+}
+
 /// Turns a document's attachments into stored ones: data is stored (in `w`), stubs take the
 /// attachment of the same name from `disk` (the closest stored ancestor's), and new data gets
-/// `new_revpos` when given (interactive edits) or the revpos it came with.
+/// `new_revpos` when given (interactive edits) or the revpos it came with. Data of a
+/// compressible type is stored gzip-encoded; encoded data that comes (a replication's) is
+/// kept as it is.
 pub fn resolve(
     w: &mut WriteTxn,
     doc_id: &str,
     atts: &[Att],
     disk: Option<&[StoredAtt]>,
     new_revpos: Option<u64>,
+    comp: &AttCompression,
 ) -> Result<Vec<StoredAtt>, Error> {
     let missing = |name: &str| Error::MissingStub(format!("Invalid attachment stub in {doc_id} for {name}"));
     let mut out = Vec::with_capacity(atts.len());
@@ -170,16 +261,43 @@ pub fn resolve(
                 return Err(Error::BadRequest(format!("attachment {} has no data", a.name)));
             }
             AttData::Inline(bytes) => {
-                let bytes = if a.gzip { gunzip(&a.name, bytes)? } else { bytes.clone() };
-                let blob = lounge_blobstore::put(w, &bytes).map_err(Error::from)?;
-                let digest = a.digest.unwrap_or_else(|| Md5::digest(&bytes).into());
+                // (stored bytes, decoded length, digest of the stored bytes, encoded)
+                let (stored, length, digest, gzip) = if a.gzip {
+                    // encoded already: checked, measured and kept; the digest is the
+                    // encoded data's, as the sender's is
+                    let plain_len = gunzip(&a.name, bytes)?.len() as u64;
+                    let digest = a.digest.unwrap_or_else(|| Md5::digest(bytes).into());
+                    (bytes.clone(), plain_len, digest, true)
+                } else if comp.compressible(&a.content_type) {
+                    let z = comp.gzip(bytes);
+                    let digest = match (new_revpos, a.digest) {
+                        // an edit's digest is of the decoded data (couch_util:check_md5), and
+                        // the stored one the encoded data's
+                        (Some(_), Some(d)) if d != <[u8; 16]>::from(Md5::digest(bytes)) => {
+                            return Err(Error::BadRequest(format!(
+                                "The attachment {} does not match its digest",
+                                a.name
+                            )));
+                        }
+                        // a replicated revision keeps the digest it has on its source
+                        (None, Some(d)) => d,
+                        _ => Md5::digest(&z).into(),
+                    };
+                    (z, bytes.len() as u64, digest, true)
+                } else {
+                    let digest = a.digest.unwrap_or_else(|| Md5::digest(bytes).into());
+                    (bytes.clone(), bytes.len() as u64, digest, false)
+                };
+                let blob = lounge_blobstore::put(w, &stored).map_err(Error::from)?;
                 StoredAtt {
                     name: a.name.clone(),
                     content_type: a.content_type.clone(),
                     revpos: new_revpos.or(a.revpos).unwrap_or(0),
-                    length: bytes.len() as u64,
+                    length,
                     digest,
                     blob,
+                    gzip,
+                    encoded_length: stored.len() as u64,
                 }
             }
             AttData::Stored(blob) => StoredAtt {
@@ -189,6 +307,8 @@ pub fn resolve(
                 length: a.length.unwrap_or(0),
                 digest: a.digest.unwrap_or_default(),
                 blob: *blob,
+                gzip: a.gzip,
+                encoded_length: a.encoded_length.or(a.length).unwrap_or(0),
             },
         };
         out.push(stored);
@@ -219,7 +339,8 @@ impl StoredBody {
             if let Ok(z) = zstd::bulk::compress(&plain[1..], 3) {
                 if z.len() * 10 <= (plain.len() - 1) * 9 {
                     let mut out = Vec::with_capacity(z.len() + 9);
-                    out.push(3u8);
+                    // 3: a compressed version 2, 5: a compressed version 4
+                    out.push(if plain[0] == 4 { 5u8 } else { 3u8 });
                     put_varint(&mut out, (plain.len() - 1) as u64);
                     out.extend(z);
                     return Ok(out);
@@ -229,14 +350,17 @@ impl StoredBody {
         Ok(plain)
     }
 
-    /// The uncompressed form (version 2), which revision ids hash.
+    /// The uncompressed form, which revision ids hash: version 2, or version 4 when an
+    /// attachment is gzip-encoded (each attachment then ends with a flag byte, 1 for gzip, and
+    /// the encoded length). Bodies without encoded attachments keep version 2's bytes.
     pub fn encode_plain(&self) -> Result<Vec<u8>, Error> {
         let fields = lounge_bjdata::encode(
             &JValue::Object(self.fields.clone()),
             &lounge_bjdata::WriteOptions::storage(),
         )
         .map_err(|e| Error::Corrupt(e.to_string()))?;
-        let mut out = vec![2u8];
+        let v4 = self.atts.iter().any(|a| a.gzip);
+        let mut out = vec![if v4 { 4u8 } else { 2u8 }];
         put_varint(&mut out, fields.len() as u64);
         out.extend(fields);
         put_varint(&mut out, self.atts.len() as u64);
@@ -247,6 +371,10 @@ impl StoredBody {
             put_varint(&mut out, a.length);
             out.extend_from_slice(&a.digest);
             out.extend_from_slice(&a.blob.0);
+            if v4 {
+                out.push(u8::from(a.gzip));
+                put_varint(&mut out, a.encoded_length);
+            }
         }
         Ok(out)
     }
@@ -258,7 +386,7 @@ impl StoredBody {
         let bad = |e: &str| Error::Corrupt(e.to_string());
         match b.first() {
             Some(1) => Ok(Cow::Borrowed(&b[1..])),
-            Some(2) => {
+            Some(2 | 4) => {
                 let mut r = ByteReader { b, at: 1 };
                 let n = r.varint()? as usize;
                 let at = r.at;
@@ -267,7 +395,7 @@ impl StoredBody {
                 }
                 Ok(Cow::Borrowed(&b[at..at + n]))
             }
-            Some(3) => {
+            Some(3 | 5) => {
                 let mut r = ByteReader { b, at: 1 };
                 let n = r.varint()? as usize;
                 if n > crate::atts::MAX_BODY {
@@ -294,13 +422,13 @@ impl StoredBody {
             Err(e) => Err(bad(e.to_string())),
         };
         match b.first() {
-            Some(3) => {
+            Some(v @ (3 | 5)) => {
                 let mut r = ByteReader { b, at: 1 };
                 let n = r.varint()? as usize;
                 if n > crate::atts::MAX_BODY {
                     return Err(bad("a compressed body too large".into()));
                 }
-                let mut plain = vec![2u8];
+                let mut plain = vec![if *v == 5 { 4u8 } else { 2u8 }];
                 plain.extend(zstd::bulk::decompress(&b[r.at..], n).map_err(|e| bad(e.to_string()))?);
                 if plain.len() != n + 1 {
                     return Err(bad("a compressed body of the wrong size".into()));
@@ -311,7 +439,7 @@ impl StoredBody {
                 fields: object(&b[1..])?,
                 atts: Vec::new(),
             }),
-            Some(2) => {
+            Some(v @ (2 | 4)) => {
                 let mut r = ByteReader { b, at: 1 };
                 let n = r.varint()? as usize;
                 let fields = object(r.bytes(n)?)?;
@@ -328,6 +456,15 @@ impl StoredBody {
                     let length = r.varint()?;
                     let digest = r.bytes(16)?.try_into().expect("16 bytes");
                     let blob = BlobId(r.bytes(32)?.try_into().expect("32 bytes"));
+                    let (gzip, encoded_length) = if *v == 4 {
+                        let flag = r.bytes(1)?[0];
+                        if flag > 1 {
+                            return Err(bad("an unknown attachment encoding".into()));
+                        }
+                        (flag == 1, r.varint()?)
+                    } else {
+                        (false, length)
+                    };
                     atts.push(StoredAtt {
                         name,
                         content_type,
@@ -335,6 +472,8 @@ impl StoredBody {
                         length,
                         digest,
                         blob,
+                        gzip,
+                        encoded_length,
                     });
                 }
                 if r.at != b.len() {
@@ -405,6 +544,8 @@ mod tests {
                 length: 9,
                 digest: [7; 16],
                 blob: BlobId([1; 32]),
+                gzip: false,
+                encoded_length: 9,
             }],
         };
         let bytes = b.encode().unwrap();

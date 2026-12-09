@@ -41,7 +41,7 @@ impl T {
             .req(
                 method,
                 path,
-                &[("content-type", "application/json")],
+                &[("content-type", "application/json"), ("accept", "application/json")],
                 body.map_or(Vec::new(), |v| v.to_string().into_bytes()),
             )
             .await;
@@ -56,6 +56,13 @@ fn b64(s: &str) -> String {
 #[tokio::test]
 async fn inline_and_standalone() {
     let t = T::new().await;
+    // stored as they come here (gzip-encoded storage has its own test)
+    t.json(
+        "PUT",
+        "/_node/_local/_config/attachments/compression_level",
+        Some(json!("0")),
+    )
+    .await;
     let (s, v) = t
         .json("PUT", "/db/d", Some(json!({"_attachments":{"foo.txt":{"content_type":"text/plain","data":b64("This is a base64 encoded text")}}})))
         .await;
@@ -327,4 +334,125 @@ async fn bulk_get_and_stubs() {
         )
         .await;
     assert_eq!((s, v["error"].as_str()), (412, Some("missing_stub")));
+}
+
+#[tokio::test]
+async fn gzip_encoded_attachments() {
+    let t = T::new().await;
+    let text = "a line of text that compresses well\n".repeat(50);
+    let (s, _) = t
+        .json(
+            "PUT",
+            "/db/d",
+            Some(json!({"_attachments":{"t.txt":{"content_type":"text/plain","data":b64(&text)}}})),
+        )
+        .await;
+    assert_eq!(s, 201);
+    // stubs say nothing of the encoding unless asked
+    let (_, d) = t.json("GET", "/db/d", None).await;
+    assert!(d["_attachments"]["t.txt"].get("encoding").is_none());
+    assert_eq!(d["_attachments"]["t.txt"]["length"], text.len());
+    let (_, d) = t.json("GET", "/db/d?att_encoding_info=true", None).await;
+    let enc_len = d["_attachments"]["t.txt"]["encoded_length"].as_u64().unwrap();
+    assert_eq!(d["_attachments"]["t.txt"]["encoding"], "gzip");
+    assert!(enc_len < text.len() as u64);
+    // decoded for a client that does not take gzip, as stored for one that does
+    let (s, h, body) = t.req("GET", "/db/d/t.txt", &[], Vec::new()).await;
+    assert_eq!((s, body), (200, text.as_bytes().to_vec()));
+    assert!(h.get("content-encoding").is_none());
+    let (_, h, body) = t
+        .req(
+            "GET",
+            "/db/d/t.txt",
+            &[("accept-encoding", "deflate, gzip;q=0.8")],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(h["content-encoding"], "gzip");
+    assert_eq!(body.len() as u64, enc_len);
+    let mut plain = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&body[..]), &mut plain).unwrap();
+    assert_eq!(plain, text);
+    let (_, h, _) = t
+        .req("GET", "/db/d/t.txt", &[("accept-encoding", "gzip;q=0")], Vec::new())
+        .await;
+    assert!(h.get("content-encoding").is_none());
+    // ranges are of the decoded data
+    let (s, _, body) = t
+        .req(
+            "GET",
+            "/db/d/t.txt",
+            &[("range", "bytes=2-5"), ("accept-encoding", "gzip")],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!((s, body), (206, b"line".to_vec()));
+    // _changes, views and _bulk_get tell the encoding with att_encoding_info
+    let (_, c) = t
+        .json("GET", "/db/_changes?include_docs=true&att_encoding_info=true", None)
+        .await;
+    assert_eq!(c["results"][0]["doc"]["_attachments"]["t.txt"]["encoding"], "gzip");
+    let (_, c) = t
+        .json("GET", "/db/_changes?include_docs=true&attachments=true", None)
+        .await;
+    assert_eq!(c["results"][0]["doc"]["_attachments"]["t.txt"]["data"], b64(&text));
+    t.json(
+        "PUT",
+        "/db/_design/v",
+        Some(json!({"views":{"all":{"map":"function(d){emit(d._id)}"}}})),
+    )
+    .await;
+    let (_, v) = t
+        .json(
+            "GET",
+            "/db/_design/v/_view/all?include_docs=true&att_encoding_info=true&key=%22d%22",
+            None,
+        )
+        .await;
+    assert_eq!(v["rows"][0]["doc"]["_attachments"]["t.txt"]["encoding"], "gzip");
+    let (_, b) = t
+        .json(
+            "POST",
+            "/db/_bulk_get?att_encoding_info=true",
+            Some(json!({"docs":[{"id":"d"}]})),
+        )
+        .await;
+    assert_eq!(
+        b["results"][0]["docs"][0]["ok"]["_attachments"]["t.txt"]["encoding"],
+        "gzip"
+    );
+    // a standalone PUT with Content-Encoding: gzip is stored as sent
+    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut z, b"zipped").unwrap();
+    let z = z.finish().unwrap();
+    let (s, _, _) = t
+        .req(
+            "PUT",
+            "/db/e/z.txt",
+            &[("content-type", "text/plain"), ("content-encoding", "gzip")],
+            z.clone(),
+        )
+        .await;
+    assert_eq!(s, 201);
+    let (_, _, body) = t.req("GET", "/db/e/z.txt", &[], Vec::new()).await;
+    assert_eq!(body, b"zipped");
+    let (_, _, body) = t
+        .req("GET", "/db/e/z.txt", &[("accept-encoding", "gzip")], Vec::new())
+        .await;
+    assert_eq!(body, z);
+    // open_revs as multipart always sends it encoded, and says so (as chttpd_db does)
+    let (_, h, body) = t
+        .req(
+            "GET",
+            "/db/d?open_revs=all&attachments=true",
+            &[("accept", "multipart/mixed")],
+            Vec::new(),
+        )
+        .await;
+    assert!(h["content-type"].to_str().unwrap().starts_with("multipart/mixed"));
+    let out = String::from_utf8_lossy(&body);
+    assert!(
+        body.len() < text.len() && out.contains("\"encoding\":\"gzip\""),
+        "{out}"
+    );
 }

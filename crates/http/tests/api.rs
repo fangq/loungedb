@@ -27,6 +27,10 @@ impl T {
         headers: &[(&str, &str)],
     ) -> (u16, Value, axum::http::HeaderMap) {
         let mut b = Request::builder().method(method).uri(path);
+        // a JSON client says so (with no Accept, CouchDB may answer multipart)
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+            b = b.header("accept", "application/json");
+        }
         for (k, v) in headers {
             b = b.header(*k, *v);
         }

@@ -216,6 +216,24 @@ impl Req {
         }
     }
 
+    /// `mochiweb_request:accepts_content_type/1`: `Accept` names the type, its `type/*` or
+    /// `*/*` with a q above 0; no `Accept` at all is `*/*`.
+    pub fn accepts(&self, ty: &str) -> bool {
+        let header = self.header("accept").unwrap_or("*/*");
+        let main = ty.split('/').next().unwrap_or_default();
+        header.split(',').any(|item| {
+            let mut parts = item.split(';').map(str::trim);
+            let t = parts.next().unwrap_or_default();
+            let q = parts
+                .find_map(|p| p.strip_prefix("q="))
+                .map_or(1.0, |q| q.parse::<f32>().unwrap_or(0.0));
+            q > 0.0
+                && (t.eq_ignore_ascii_case(ty)
+                    || t == "*/*"
+                    || t.strip_suffix("/*").is_some_and(|m| m.eq_ignore_ascii_case(main)))
+        })
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }

@@ -146,6 +146,11 @@ pub fn update(
     opts: UpdateOptions,
 ) -> Result<Vec<Result<Rev, lounge_db::Error>>, ApiError> {
     let v = Checked(validator(couch, h, req)?);
+    // [attachments]: which attachments are stored gzip-encoded
+    h.db.set_att_compression(lounge_db::AttCompression::from_settings(
+        crate::node::setting(couch, "attachments", "compression_level").as_deref(),
+        crate::node::setting(couch, "attachments", "compressible_types").as_deref(),
+    ));
     if crate::replicate::is_replicator_db(h.db.name()) {
         let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
         let r = h.db.update_docs_with(docs, opts, &v)?;

@@ -437,16 +437,33 @@ impl Database {
                 length: a.length.unwrap_or(0),
                 digest: a.digest.unwrap_or_default(),
                 blob,
+                gzip: a.gzip,
+                encoded_length: a.encoded_length.or(a.length).unwrap_or(0),
             }),
             _ => Err(Error::Corrupt("a stored attachment without data".into())),
         }
     }
 
-    /// The bytes of an attachment, or `start..end` of them.
+    /// The (decoded) bytes of an attachment, or `start..end` of them.
     pub fn attachment_data(&self, a: &StoredAtt, range: Option<(u64, u64)>) -> Result<Vec<u8>, Error> {
         let r = self.store().read()?;
+        if a.gzip {
+            let raw = lounge_blobstore::get(&r, &a.blob)?
+                .ok_or_else(|| Error::Corrupt(format!("attachment {} lost its data", a.name)))?;
+            let plain = crate::atts::gunzip_data(&a.name, &raw)?;
+            let (lo, hi) = range.unwrap_or((0, plain.len() as u64));
+            let hi = (hi as usize).min(plain.len());
+            return Ok(plain[(lo as usize).min(hi)..hi].to_vec());
+        }
         let (lo, hi) = range.unwrap_or((0, a.length));
         Ok(lounge_blobstore::get_range(&r, &a.blob, lo, hi)?)
+    }
+
+    /// The bytes of an attachment as stored: gzip-encoded when `a.gzip`.
+    pub fn attachment_raw(&self, a: &StoredAtt) -> Result<Vec<u8>, Error> {
+        let r = self.store().read()?;
+        lounge_blobstore::get(&r, &a.blob)?
+            .ok_or_else(|| Error::Corrupt(format!("attachment {} lost its data", a.name)))
     }
 
     /// How many documents changed after `seq` (`pending` in a `_changes` response).

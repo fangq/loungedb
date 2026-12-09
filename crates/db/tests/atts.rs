@@ -41,13 +41,13 @@ fn b64(s: &str) -> String {
 #[test]
 fn inline_stub_and_data() {
     let db = Database::in_memory("t").unwrap();
-    let r1 = put(&db, json!({"_id":"d","_attachments":{"foo.txt":{"content_type":"text/plain","data":b64("This is a base64 encoded text")}}}))
+    let r1 = put(&db, json!({"_id":"d","_attachments":{"foo.txt":{"content_type":"application/x-test","data":b64("This is a base64 encoded text")}}}))
         .unwrap();
     let d = get(&db, "d", OpenOptions::default());
     // the stub, with the md5 of the data as digest
     assert_eq!(
         d["_attachments"]["foo.txt"],
-        json!({"content_type":"text/plain","revpos":1,"digest":"md5-aEI7pOYCRBLTRQvvqYrrJQ==","length":29,"stub":true})
+        json!({"content_type":"application/x-test","revpos":1,"digest":"md5-aEI7pOYCRBLTRQvvqYrrJQ==","length":29,"stub":true})
     );
     let d = get(
         &db,
@@ -70,7 +70,7 @@ fn inline_stub_and_data() {
         &db,
         json!({"_id":"d","_rev":r1.to_string(),"_attachments":{
         "foo.txt":{"stub":true},
-        "bar.txt":{"content_type":"text/plain","data":b64("bar")}}}),
+        "bar.txt":{"content_type":"application/x-test","data":b64("bar")}}}),
     )
     .unwrap();
     let d = get(&db, "d", OpenOptions::default());
@@ -248,4 +248,117 @@ fn compaction_frees_attachment_data() {
     );
     drop(db);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn compressible_types_are_stored_gzip_encoded() {
+    use lounge_db::AttCompression;
+    let db = Database::in_memory("t").unwrap();
+    let text = "This is a base64 encoded text, ".repeat(40);
+    put(
+        &db,
+        json!({"_id":"d","_attachments":{
+            "a.txt":{"content_type":"text/plain; charset=utf-8","data":b64(&text)},
+            "b.bin":{"content_type":"image/png","data":b64("raw")}
+        }}),
+    )
+    .unwrap();
+    let a = db.attachment("d", None, "a.txt").unwrap();
+    let raw = db.attachment_raw(&a).unwrap();
+    assert!(a.gzip && a.encoded_length == raw.len() as u64 && raw.len() < text.len());
+    assert_eq!(a.length, text.len() as u64);
+    // the digest is the stored (encoded) bytes', as CouchDB's is
+    let md5: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&raw).into();
+    assert_eq!(a.digest, md5);
+    assert_eq!(db.attachment_data(&a, None).unwrap(), text.as_bytes());
+    assert_eq!(db.attachment_data(&a, Some((5, 7))).unwrap(), b"is");
+    let b = db.attachment("d", None, "b.bin").unwrap();
+    assert!(!b.gzip && b.encoded_length == 3);
+    // the encoding is told only with att_encoding_info; inline data is decoded
+    let plain = get(&db, "d", OpenOptions::default());
+    assert!(plain["_attachments"]["a.txt"].get("encoding").is_none());
+    let info = get(
+        &db,
+        "d",
+        OpenOptions {
+            att_encoding_info: true,
+            attachments: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(info["_attachments"]["a.txt"]["encoding"], "gzip");
+    assert_eq!(info["_attachments"]["a.txt"]["encoded_length"], raw.len());
+    assert_eq!(info["_attachments"]["a.txt"]["data"], b64(&text));
+    assert!(info["_attachments"]["b.bin"].get("encoding").is_none());
+    // a stub keeps the encoded attachment as it is
+    let rev = plain["_rev"].as_str().unwrap();
+    put(
+        &db,
+        json!({"_id":"d","_rev":rev,"x":1,"_attachments":{"a.txt":{"stub":true},"b.bin":{"stub":true}}}),
+    )
+    .unwrap();
+    assert_eq!(db.attachment("d", None, "a.txt").unwrap(), a);
+    // data that comes encoded (a replication's) is kept, with the sender's digest
+    let z = db.attachment_raw(&a).unwrap();
+    let mut d = doc(
+        json!({"_id":"e","_attachments":{"z.txt":{"follows":true,"content_type":"text/plain","encoding":"gzip","length":text.len()}}}),
+    );
+    d.atts[0].data = lounge_db::AttData::Inline(z.clone());
+    db.update_docs(vec![d], UpdateOptions::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let e = db.attachment("e", None, "z.txt").unwrap();
+    assert!(e.gzip && e.length == text.len() as u64);
+    assert_eq!(db.attachment_raw(&e).unwrap(), z);
+    // bad gzip data is refused
+    let mut bad = doc(json!({"_id":"f","_attachments":{"z.txt":{"follows":true,"encoding":"gzip"}}}));
+    bad.atts[0].data = lounge_db::AttData::Inline(b"not gzip".to_vec());
+    assert!(db
+        .update_docs(vec![bad], UpdateOptions::default())
+        .unwrap()
+        .remove(0)
+        .is_err());
+    // a digest given with identity data must match it
+    let wrong = put(
+        &db,
+        json!({"_id":"g","_attachments":{"t.txt":{"content_type":"text/plain","data":b64("hi"),"digest":"md5-AAAAAAAAAAAAAAAAAAAAAA=="}}}),
+    );
+    assert!(wrong.is_err());
+    // compression off: stored as it comes
+    db.set_att_compression(AttCompression::from_settings(Some("0"), None));
+    put(
+        &db,
+        json!({"_id":"h","_attachments":{"t.txt":{"content_type":"text/plain","data":b64("hello")}}}),
+    )
+    .unwrap();
+    assert!(!db.attachment("h", None, "t.txt").unwrap().gzip);
+    // only the listed types
+    db.set_att_compression(AttCompression::from_settings(
+        Some("5"),
+        Some("application/x-*, text/csv"),
+    ));
+    put(
+        &db,
+        json!({"_id":"i","_attachments":{
+            "t.txt":{"content_type":"text/plain","data":b64("hello")},
+            "c.csv":{"content_type":"TEXT/CSV","data":b64("a,b")},
+            "x.x":{"content_type":"application/x-thing","data":b64("x")}
+        }}),
+    )
+    .unwrap();
+    let gz = |n: &str| db.attachment("i", None, n).unwrap().gzip;
+    assert_eq!((gz("t.txt"), gz("c.csv"), gz("x.x")), (false, true, true));
+}
+
+#[test]
+fn compression_settings() {
+    use lounge_db::AttCompression;
+    let d = AttCompression::default();
+    assert!(d.compressible("text/html") && d.compressible("application/json; charset=utf-8"));
+    assert!(!d.compressible("application/octet-stream") && !d.compressible("image/png"));
+    let c = AttCompression::from_settings(Some(" 12 "), Some(" , text/x-* , "));
+    assert_eq!((c.level, c.types.clone()), (9, vec!["text/x-*".to_string()]));
+    assert!(c.compressible("text/x-log") && !c.compressible("text/"));
+    assert_eq!(AttCompression::from_settings(Some("junk"), None), d);
 }

@@ -50,6 +50,19 @@ pub trait Transport: Send + Sync {
         body: Option<Vec<u8>>,
     ) -> BoxFuture<'a, Result<Response, RepError>>;
 
+    /// A request with headers of its own (they replace the defaults of the same name).
+    /// Transports that cannot send them send the plain request.
+    fn request_with<'a>(
+        &'a self,
+        method: &'a str,
+        path: &'a str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> BoxFuture<'a, Result<Response, RepError>> {
+        let _ = headers;
+        self.request(method, path, body)
+    }
+
     /// How the endpoint shows in ids and task lists (a URL without credentials, or a name).
     fn display(&self) -> String;
 }
@@ -139,17 +152,31 @@ impl Transport for Remote {
         path: &'a str,
         body: Option<Vec<u8>>,
     ) -> BoxFuture<'a, Result<Response, RepError>> {
+        self.request_with(method, path, Vec::new(), body)
+    }
+
+    fn request_with<'a>(
+        &'a self,
+        method: &'a str,
+        path: &'a str,
+        extra: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> BoxFuture<'a, Result<Response, RepError>> {
         Box::pin(async move {
             let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| RepError::Bad(e.to_string()))?;
-            let mut rb = self
-                .client
-                .request(m, format!("{}{path}", self.url))
-                .header("accept", "application/json");
-            for (k, v) in &self.headers {
+            let has = |n: &str| extra.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+            let mut rb = self.client.request(m, format!("{}{path}", self.url));
+            if !has("accept") {
+                rb = rb.header("accept", "application/json");
+            }
+            for (k, v) in self.headers.iter().chain(extra.iter()) {
                 rb = rb.header(k, v);
             }
             if let Some(b) = body {
-                rb = rb.header("content-type", "application/json").body(b);
+                if !has("content-type") {
+                    rb = rb.header("content-type", "application/json");
+                }
+                rb = rb.body(b);
             }
             let resp = rb.send().await.map_err(|e| RepError::Http(e.to_string()))?;
             let status = resp.status().as_u16();
@@ -161,6 +188,11 @@ impl Transport for Remote {
     fn display(&self) -> String {
         format!("{}/", self.url)
     }
+}
+
+/// An attachment of a document as a path (`/{doc}/{name}`).
+pub fn att_path(id: &str, name: &str) -> String {
+    format!("{}/{}", doc_path(id), encode_seg(name))
 }
 
 /// A document id as a path segment (`_design/` and `_local/` keep their slash).

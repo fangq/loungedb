@@ -50,6 +50,7 @@ struct Args {
     include_docs: bool,
     /// With `include_docs`: attachment data inline.
     attachments: bool,
+    att_encoding_info: bool,
     conflicts: bool,
     style: ChangesStyle,
     filter: Filter,
@@ -182,6 +183,7 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
         descending: req.flag_or("descending", false)?,
         include_docs: req.flag_or("include_docs", false)?,
         attachments: req.flag_or("attachments", false)?,
+        att_encoding_info: req.flag_or("att_encoding_info", false)?,
         conflicts: req.flag_or("conflicts", false)?,
         style,
         filter,
@@ -314,6 +316,7 @@ fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiE
                 rev: c.revs.first().cloned(),
                 conflicts: a.conflicts,
                 attachments: a.attachments,
+                att_encoding_info: a.att_encoding_info,
                 ..Default::default()
             };
             let doc = h.db.open_doc(&c.id, &o).map_or(JValue::Null, JValue::Object);

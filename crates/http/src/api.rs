@@ -502,6 +502,7 @@ fn form_post(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
             length: Some(p.body.len() as u64),
             digest: None,
             gzip: false,
+            encoded_length: None,
             data: AttData::Inline(p.body.to_vec()),
         };
         match doc.atts.iter().position(|a| a.name == name) {
@@ -609,6 +610,7 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         atts_since: rev_list_param(req, "atts_since")?,
         att_follows: false,
         binary: req.wants_bjdata(),
+        att_encoding_info: req.flag_or("att_encoding_info", false)?,
     };
     if let Some(open_revs) = req.param("open_revs") {
         let which = if open_revs == "all" {
@@ -631,8 +633,7 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         };
         o.rev = None;
         let latest = req.flag_or("latest", false)?;
-        let accept = req.header("accept").unwrap_or_default();
-        if multipart::is_type(accept, "multipart/mixed") {
+        if req.accepts("multipart/mixed") {
             // send_docs_multipart: each revision with its attachments' data following
             o.attachments = true;
             o.att_follows = true;
@@ -666,7 +667,7 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         return Ok(req.reply(200, &JValue::Array(list)));
     }
     let wants_data = o.attachments || o.atts_since.is_some();
-    if wants_data && multipart::is_type(req.header("accept").unwrap_or_default(), "multipart/related") {
+    if wants_data && req.accepts("multipart/related") {
         o.att_follows = true;
         let d = h.db.open_doc(id, &o)?;
         let rev = d.get("_rev").and_then(JValue::as_str).unwrap_or_default().to_string();
@@ -714,7 +715,12 @@ fn related_doc(h: &DbHandle, id: &str, d: &Object, boundary: &str) -> Result<(St
         for (name, a) in list {
             if a.get("follows") == Some(&JValue::Bool(true)) {
                 let stored = h.db.attachment(id, rev.as_ref(), name)?;
-                let data = h.db.attachment_data(&stored, None)?;
+                // encoded when the document says so (att_encoding_info), else decoded
+                let data = if a.get("encoding").is_some() {
+                    h.db.attachment_raw(&stored)?
+                } else {
+                    h.db.attachment_data(&stored, None)?
+                };
                 atts.push((name.to_string(), stored.content_type, data));
             }
         }
@@ -780,7 +786,11 @@ fn att_req(couch: &Couch, h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiR
                     revpos: None,
                     length: Some(req.body.len() as u64),
                     digest: None,
-                    gzip: false,
+                    // a body sent gzip-encoded is stored as it is (couch_db:with_stream/3)
+                    gzip: req
+                        .header("content-encoding")
+                        .is_some_and(|e| e.trim().eq_ignore_ascii_case("gzip")),
+                    encoded_length: None,
                     data: AttData::Inline(req.body.to_vec()),
                 };
                 match existing {
@@ -833,6 +843,19 @@ fn byte_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> 
     Ok(Some((lo, hi)))
 }
 
+/// Whether `Accept-Encoding` takes gzip (and does not refuse it with `q=0`).
+fn accepts_gzip(req: &Req) -> bool {
+    req.header("accept-encoding").is_some_and(|v| {
+        v.split(',').any(|e| {
+            let mut parts = e.split(';').map(str::trim);
+            let coding = parts.next().unwrap_or_default();
+            let refused =
+                parts.any(|p| matches!(p.strip_prefix("q="), Some(q) if q.parse::<f32>().is_ok_and(|q| q == 0.0)));
+            (coding.eq_ignore_ascii_case("gzip") || coding == "*") && !refused
+        })
+    })
+}
+
 fn get_att(h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
     let rev = req.param("rev").map(parse_rev).transpose()?;
     let a = h.db.attachment(id, rev.as_ref(), name)?;
@@ -858,6 +881,13 @@ fn get_att(h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
             if let Ok(v) = HeaderValue::from_str(&format!("bytes {lo}-{}/{}", hi - 1, a.length)) {
                 r.headers_mut().insert(header::CONTENT_RANGE, v);
             }
+            r
+        }
+        // a client that takes gzip gets the stored bytes (chttpd_db:db_attachment_req/4)
+        Ok(None) if a.gzip && accepts_gzip(req) => {
+            let mut r = raw(200, &a.content_type, h.db.attachment_raw(&a)?);
+            r.headers_mut()
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
             r
         }
         Ok(None) => raw(200, &a.content_type, h.db.attachment_data(&a, None)?),
@@ -1146,6 +1176,7 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
     let base = OpenOptions {
         revs: req.flag_or("revs", false)?,
         attachments: req.flag_or("attachments", false)?,
+        att_encoding_info: req.flag_or("att_encoding_info", false)?,
         binary: req.wants_bjdata(),
         ..Default::default()
     };

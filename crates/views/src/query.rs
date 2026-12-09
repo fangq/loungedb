@@ -39,6 +39,8 @@ pub struct ViewQuery {
     pub conflicts: bool,
     /// With `include_docs`: attachment data inline.
     pub attachments: bool,
+    /// With `include_docs`: which attachments are stored gzip-encoded.
+    pub att_encoding_info: bool,
     /// `None`: reduce when the view has a reduce function.
     pub reduce: Option<bool>,
     pub group: bool,
@@ -64,6 +66,7 @@ impl Default for ViewQuery {
             include_docs: false,
             conflicts: false,
             attachments: false,
+            att_encoding_info: false,
             reduce: None,
             group: false,
             group_level: None,
@@ -308,7 +311,7 @@ impl ViewIndex {
                 drop(r);
                 if q.include_docs {
                     for row in &mut rows {
-                        row.doc = Some(linked_doc(db, row, q.conflicts, q.attachments)?);
+                        row.doc = Some(linked_doc(db, row, q)?);
                     }
                 }
                 ViewResult::Map {
@@ -435,7 +438,7 @@ fn group_key(key: &JValue, level: Option<u64>) -> JValue {
 }
 
 /// `include_docs`: the row's document, or the one its value links to (`{"_id": ...}`).
-fn linked_doc(db: &Database, row: &Row, conflicts: bool, attachments: bool) -> Result<JValue, Error> {
+fn linked_doc(db: &Database, row: &Row, q: &ViewQuery) -> Result<JValue, Error> {
     let (id, rev) = match &row.value {
         // {"_id": ...} links another document; a "_rev" (with or without "_id") picks the revision
         JValue::Object(o) if o.contains_key("_id") || o.contains_key("_rev") => (
@@ -450,8 +453,9 @@ fn linked_doc(db: &Database, row: &Row, conflicts: bool, attachments: bool) -> R
         &id,
         &OpenOptions {
             rev,
-            conflicts,
-            attachments,
+            conflicts: q.conflicts,
+            attachments: q.attachments,
+            att_encoding_info: q.att_encoding_info,
             ..Default::default()
         },
     ) {

@@ -405,7 +405,7 @@ async fn fetch(src: &dyn Transport, wanted: &[(String, Vec<String>, Vec<String>)
     }
     let r = post_json(
         src,
-        "/_bulk_get?revs=true&attachments=true&latest=true",
+        "/_bulk_get?revs=true&attachments=true&att_encoding_info=true&latest=true",
         &json!({ "docs": list }),
     )
     .await?;
@@ -426,7 +426,7 @@ async fn fetch(src: &dyn Transport, wanted: &[(String, Vec<String>, Vec<String>)
     }
     for (id, revs, ancestors) in wanted {
         let mut q = format!(
-            "{}?revs=true&latest=true&attachments=true&open_revs={}",
+            "{}?revs=true&latest=true&attachments=true&att_encoding_info=true&open_revs={}",
             doc_path(id),
             query_value(&json!(revs).to_string())
         );
@@ -444,6 +444,102 @@ async fn fetch(src: &dyn Transport, wanted: &[(String, Vec<String>, Vec<String>)
         }
     }
     Ok(out)
+}
+
+/// Whether a fetched revision has inline attachments the source stores gzip-encoded.
+fn has_encoded_atts(doc: &Value) -> bool {
+    doc.get("_attachments").and_then(Value::as_object).is_some_and(|m| {
+        m.values()
+            .any(|a| a.get("data").is_some() && a.get("encoding").is_some())
+    })
+}
+
+/// Pushes a revision whose attachments the source stores gzip-encoded as they are stored, as
+/// CouchDB's replicator does: their bytes are read encoded and sent as `multipart/related`
+/// parts marked `"encoding": "gzip"`, keeping digest and encoding. `Ok(None)` when the source
+/// does not give the encoded bytes (the caller then sends the decoded data).
+async fn push_encoded(src: &dyn Transport, tgt: &dyn Transport, mut doc: Value) -> Result<Option<bool>, RepError> {
+    let id = doc.get("_id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let rev = doc.get("_rev").and_then(Value::as_str).unwrap_or_default().to_string();
+    let mut parts: Vec<(String, String, Vec<u8>)> = Vec::new();
+    if let Some(Value::Object(atts)) = doc.get_mut("_attachments") {
+        for (name, a) in atts.iter_mut() {
+            let Value::Object(a) = a else { continue };
+            if a.get("encoding").is_none() {
+                continue;
+            }
+            let Some(data) = a.remove("data") else { continue };
+            let plain_len = data.as_str().map_or(0, |d| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, d).map_or(0, |b| b.len())
+            });
+            let path = format!("{}?rev={}", crate::att_path(&id, name), query_value(&rev));
+            let r = src
+                .request_with("GET", &path, vec![("accept-encoding".into(), "gzip".into())], None)
+                .await?;
+            if r.status != 200 || !r.body.starts_with(&[0x1f, 0x8b]) {
+                return Ok(None);
+            }
+            a.insert("follows".into(), json!(true));
+            a.insert("length".into(), json!(plain_len));
+            a.insert("encoded_length".into(), json!(r.body.len()));
+            let ct = a
+                .get("content_type")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            parts.push((name.clone(), ct, r.body));
+        }
+    }
+    // a boundary the encoded data cannot be expected to hold
+    let boundary: String = Md5::digest(doc.to_string().as_bytes())
+        .iter()
+        .chain(Md5::digest(parts.iter().map(|p| p.2.len() as u8).collect::<Vec<u8>>()).iter())
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/json\r\n\r\n").as_bytes());
+    body.extend_from_slice(doc.to_string().as_bytes());
+    for (name, ct, data) in &parts {
+        body.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+                name.replace('"', "\\\""),
+                data.len()
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(data);
+    }
+    body.extend_from_slice(format!("\r\n--{boundary}--").as_bytes());
+    let r = tgt
+        .request_with(
+            "PUT",
+            &format!("{}?new_edits=false", crate::doc_path(&id)),
+            vec![(
+                "content-type".into(),
+                format!("multipart/related; boundary=\"{boundary}\""),
+            )],
+            Some(body),
+        )
+        .await?;
+    Ok(Some(r.ok()))
+}
+
+/// A fetched revision whose inline attachments are decoded data: those the source stores
+/// gzip-encoded lose their digest (the encoded bytes'), which the target makes again, and
+/// a target that checks digests against the data (CouchDB) accepts them.
+fn decoded_atts(mut doc: Value) -> Value {
+    if let Some(Value::Object(atts)) = doc.get_mut("_attachments") {
+        for a in atts.values_mut() {
+            if let Value::Object(a) = a {
+                if a.contains_key("data") && a.remove("encoding").is_some() {
+                    a.remove("encoded_length");
+                    a.remove("digest");
+                }
+            }
+        }
+    }
+    doc
 }
 
 struct Checkpointer {
@@ -756,17 +852,38 @@ async fn replicate_batch(
         if docs.is_empty() {
             continue;
         }
-        let r = post_json(tgt, "/_bulk_docs", &json!({"docs": docs, "new_edits": false})).await?;
-        if !r.ok() {
-            return Err(refused("target _bulk_docs", &r));
+        // revisions with gzip-encoded attachments go as they are stored, one by one; the rest
+        // (and those whose encoded bytes cannot be had) in one _bulk_docs
+        let mut plain = Vec::with_capacity(docs.len());
+        let (mut written, mut failed) = (0u64, 0u64);
+        for d in docs {
+            if has_encoded_atts(&d) {
+                match push_encoded(src, tgt, d.clone()).await? {
+                    Some(true) => written += 1,
+                    Some(false) => failed += 1,
+                    None => plain.push(decoded_atts(d)),
+                }
+            } else {
+                plain.push(d);
+            }
         }
-        let failures = r
-            .json()?
-            .as_array()
-            .map_or(0, |a| a.iter().filter(|e| e.get("error").is_some()).count() as u64);
+        if !plain.is_empty() {
+            let m = plain.len() as u64;
+            let r = post_json(tgt, "/_bulk_docs", &json!({"docs": plain, "new_edits": false})).await?;
+            if !r.ok() {
+                return Err(refused("target _bulk_docs", &r));
+            }
+            let failures = r
+                .json()?
+                .as_array()
+                .map_or(0, |a| a.iter().filter(|e| e.get("error").is_some()).count() as u64);
+            written += m - failures.min(m);
+            failed += failures;
+        }
+        let _ = n;
         progress.add(|s| {
-            s.docs_written += n - failures.min(n);
-            s.doc_write_failures += failures;
+            s.docs_written += written;
+            s.doc_write_failures += failed;
         });
     }
     Ok(())
@@ -775,6 +892,19 @@ async fn replicate_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_attachments_lose_their_digest() {
+        let d = decoded_atts(json!({"_id": "a", "_attachments": {
+            "t.txt": {"data": "aGk=", "digest": "md5-x", "encoding": "gzip", "encoded_length": 22},
+            "b.bin": {"data": "aGk=", "digest": "md5-y"},
+            "s": {"stub": true, "digest": "md5-z", "encoding": "gzip"}
+        }}));
+        assert_eq!(d["_attachments"]["t.txt"], json!({"data": "aGk="}));
+        assert_eq!(d["_attachments"]["b.bin"]["digest"], "md5-y");
+        assert_eq!(d["_attachments"]["s"]["digest"], "md5-z");
+        assert_eq!(decoded_atts(json!(1)), json!(1));
+    }
 
     #[test]
     fn dates() {

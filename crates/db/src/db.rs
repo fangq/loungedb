@@ -143,6 +143,9 @@ pub struct OpenOptions {
     pub att_follows: bool,
     /// JData array payloads as byte arrays (for BJData responses) instead of base64.
     pub binary: bool,
+    /// `att_encoding_info`: say which attachments are stored gzip-encoded; data that follows
+    /// is then sent encoded.
+    pub att_encoding_info: bool,
 }
 
 /// A database.
@@ -150,6 +153,8 @@ pub struct Database {
     name: String,
     /// Shared by transactions; taken exclusively to compact the file.
     store: RwLock<Store>,
+    /// Which attachments are stored gzip-encoded.
+    att_compression: RwLock<crate::atts::AttCompression>,
 }
 
 pub(crate) fn u64_be(b: Option<Vec<u8>>) -> u64 {
@@ -240,11 +245,20 @@ impl Database {
         Ok(Database {
             name: name.into(),
             store: RwLock::new(store),
+            att_compression: RwLock::new(Default::default()),
         })
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Which attachments later writes store gzip-encoded (`[attachments]` settings).
+    pub fn set_att_compression(&self, c: crate::atts::AttCompression) {
+        let mut g = self.att_compression.write().unwrap_or_else(|e| e.into_inner());
+        if *g != c {
+            *g = c;
+        }
     }
 
     /// A read snapshot of the database's store (for indexes kept in the same file).
@@ -353,15 +367,16 @@ impl Database {
         }
 
         // prepare against the stored trees
+        let comp = self.att_compression.read().unwrap_or_else(|e| e.into_inner()).clone();
         let mut old_infos: HashMap<String, FullDocInfo> = HashMap::new();
         let mut prepared: HashMap<String, Vec<Prepared>> = HashMap::new();
         for id in &order {
             let old = load_info(&w, id)?;
             let group = groups.remove(id).expect("grouped");
             let p = if opts.new_edits {
-                prep_interactive(&mut w, old.as_ref(), group, opts.all_or_nothing, v, &mut results)?
+                prep_interactive(&mut w, old.as_ref(), group, opts.all_or_nothing, v, &comp, &mut results)?
             } else {
-                prep_replicated(&mut w, old.as_ref(), group, v, &mut results)?
+                prep_replicated(&mut w, old.as_ref(), group, v, &comp, &mut results)?
             };
             prepared.insert(id.clone(), p);
             old_infos.insert(id.clone(), old.unwrap_or_else(|| FullDocInfo::new(id)));
@@ -637,9 +652,24 @@ fn atts_json(r: &impl Reader, doc: &Doc, o: &OpenOptions) -> Result<Object, Erro
         } else {
             let bytes = lounge_blobstore::get(r, blob)?
                 .ok_or_else(|| Error::Corrupt(format!("attachment {} lost its data", a.name)))?;
+            // inline data is always decoded (couch_att:to_json/4)
+            let bytes = if a.gzip {
+                crate::atts::gunzip_data(&a.name, &bytes)?
+            } else {
+                bytes
+            };
             p.insert(
                 "data".into(),
                 JValue::Str(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes).into()),
+            );
+        }
+        // the encoding is told when asked for (att_encoding_info), and always with data that
+        // follows, which then goes out encoded (chttpd_db's multipart responses)
+        if (o.att_encoding_info || o.att_follows) && a.gzip {
+            p.insert("encoding".into(), JValue::Str("gzip".into()));
+            p.insert(
+                "encoded_length".into(),
+                JValue::Int(a.encoded_length.unwrap_or(0) as i64),
             );
         }
         m.insert(a.name.as_str().into(), JValue::Object(p));
@@ -720,9 +750,10 @@ fn prepare_body(
     doc: &Doc,
     skip: usize,
     new_revpos: Option<u64>,
+    comp: &crate::atts::AttCompression,
 ) -> Result<(StoredBody, Vec<u8>), Error> {
     let disk = ancestor_atts(w, &doc.id, &doc.revs, skip, &doc.atts)?;
-    let atts = atts::resolve(w, &doc.id, &doc.atts, disk.as_deref(), new_revpos)?;
+    let atts = atts::resolve(w, &doc.id, &doc.atts, disk.as_deref(), new_revpos, comp)?;
     // JData array payloads go to the blobstore; the body keeps references
     let mut fields = JValue::Object(doc.body.clone());
     crate::jdata::externalize(w, &mut fields)?;
@@ -743,6 +774,7 @@ fn prep_interactive(
     group: Vec<(usize, Doc)>,
     allow_conflict: bool,
     v: &dyn Validator,
+    comp: &crate::atts::AttCompression,
     results: &mut [Option<Result<Rev, Error>>],
 ) -> Result<Vec<Prepared>, Error> {
     let leaf_revs: HashSet<Rev> = old
@@ -776,7 +808,7 @@ fn prep_interactive(
         }
         // stubs refer to the revision edited: the first of doc.revs
         let start = doc.revs.start + 1;
-        let (body, bytes) = match prepare_body(w, &doc, 0, Some(start)) {
+        let (body, bytes) = match prepare_body(w, &doc, 0, Some(start), comp) {
             Ok(b) => b,
             Err(e) if e.is_document_error() => {
                 results[idx] = Some(Err(e));
@@ -806,6 +838,7 @@ fn prep_replicated(
     old: Option<&FullDocInfo>,
     group: Vec<(usize, Doc)>,
     v: &dyn Validator,
+    comp: &crate::atts::AttCompression,
     results: &mut [Option<Result<Rev, Error>>],
 ) -> Result<Vec<Prepared>, Error> {
     let mut out = Vec::new();
@@ -816,7 +849,7 @@ fn prep_replicated(
             results[idx] = Some(Err(e));
             return Ok(());
         }
-        match prepare_body(w, &doc, 1, None) {
+        match prepare_body(w, &doc, 1, None, comp) {
             Ok(b) => {
                 let revs = doc.revs.clone();
                 out.push(Prepared {

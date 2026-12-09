@@ -43,14 +43,28 @@ impl Transport for Local {
         path: &'a str,
         body: Option<Vec<u8>>,
     ) -> BoxFuture<'a, Result<lounge_replicator::Response, RepError>> {
+        self.request_with(method, path, Vec::new(), body)
+    }
+
+    fn request_with<'a>(
+        &'a self,
+        method: &'a str,
+        path: &'a str,
+        extra: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> BoxFuture<'a, Result<lounge_replicator::Response, RepError>> {
         Box::pin(async move {
             let uri = format!("/{}{path}", encode_db(&self.db));
-            let mut b = axum::http::Request::builder()
-                .method(method)
-                .uri(uri)
-                .header("accept", "application/json");
-            if body.is_some() {
+            let has = |n: &str| extra.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+            let mut b = axum::http::Request::builder().method(method).uri(uri);
+            if !has("accept") {
+                b = b.header("accept", "application/json");
+            }
+            if body.is_some() && !has("content-type") {
                 b = b.header("content-type", "application/json");
+            }
+            for (k, v) in &extra {
+                b = b.header(k.as_str(), v.as_str());
             }
             let req = b
                 .body(Body::from(body.unwrap_or_default()))
