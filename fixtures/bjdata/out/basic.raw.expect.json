@@ -1,0 +1,1 @@
+{"_id":"doc1","type":"subject","age":42,"weight":70.5,"active":true,"deleted":false,"note":null,"tags":["a","bb","ccc"],"nested":{"level":{"deeper":{"deepest":[1,{"k":"v"},[2,[3,[4]]]]}}},"empty_obj":{},"empty_arr":[],"mixed":[1,"two",3.5,null,true,{"x":[]}]}
