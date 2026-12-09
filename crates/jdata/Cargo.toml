@@ -1,0 +1,23 @@
+[package]
+name = "lounge-jdata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+lounge-jvalue.workspace = true
+base64 = "0.22"
+flate2 = "1"
+zstd = "0.14"
+lz4_flex = "0.14"
+thiserror.workspace = true
+
+[dev-dependencies]
+base64 = "0.22"
+serde_json.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
