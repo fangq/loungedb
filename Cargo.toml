@@ -20,6 +20,7 @@ lounge-blobstore = { path = "crates/blobstore" }
 lounge-jdata = { path = "crates/jdata" }
 lounge-js = { path = "crates/js" }
 lounge-views = { path = "crates/views" }
+lounge-mango = { path = "crates/mango" }
 lounge-changes = { path = "crates/changes" }
 lounge-http = { path = "crates/http" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }

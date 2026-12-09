@@ -1,1 +1,410 @@
-//! lounge-mango: see docs/plan.md. (stub)
+//! lounge-mango: Mango selectors (`mango_selector`): parsing into a normalized form, and
+//! matching documents. Comparisons follow CouchDB's collation, across types as within them.
+//!
+//! Operators: `$and $or $nor $not`; `$eq $ne $gt $gte $lt $lte $exists $type $in $nin $size $mod
+//! $regex $all $elemMatch $allMatch $keyMapMatch $beginsWith`, and field-level `$not`.
+//! `{"a": {"b": 1}}` means `a.b == 1`; a numeric path step indexes an array (`a.0.b`).
+
+use std::cmp::Ordering;
+
+use lounge_collate::compare;
+use lounge_jvalue::{JValue, Object};
+use regex::Regex;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct Error(pub String);
+
+fn err<T>(m: impl Into<String>) -> Result<T, Error> {
+    Err(Error(m.into()))
+}
+
+/// A condition on one value.
+#[derive(Clone, Debug)]
+pub enum Cond {
+    Eq(JValue),
+    Ne(JValue),
+    Gt(JValue),
+    Gte(JValue),
+    Lt(JValue),
+    Lte(JValue),
+    Exists(bool),
+    Type(String),
+    In(Vec<JValue>),
+    Nin(Vec<JValue>),
+    Size(u64),
+    Mod(i64, i64),
+    Regex(Regex),
+    All(Vec<JValue>),
+    ElemMatch(Box<Selector>),
+    AllMatch(Box<Selector>),
+    KeyMapMatch(Box<Selector>),
+    BeginsWith(String),
+    Not(Box<Cond>),
+    And(Vec<Cond>),
+}
+
+/// A normalized selector.
+#[derive(Clone, Debug)]
+pub enum Selector {
+    And(Vec<Selector>),
+    Or(Vec<Selector>),
+    Nor(Vec<Selector>),
+    Not(Box<Selector>),
+    /// A condition on the value at a field path (empty: the value itself).
+    Field(Vec<String>, Cond),
+}
+
+/// A field name as path steps: `a.b`, with `\.` for a dot within a name.
+pub fn split_field(name: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut esc = false;
+    for c in name.chars() {
+        match (esc, c) {
+            (false, '\\') => esc = true,
+            (false, '.') => out.push(String::new()),
+            (_, c) => {
+                out.last_mut().expect("non-empty").push(c);
+                esc = false;
+            }
+        }
+    }
+    out
+}
+
+fn is_operator_object(o: &Object) -> bool {
+    !o.is_empty() && o.keys().all(|k| k.starts_with('$'))
+}
+
+impl Selector {
+    /// Parses a selector (`{"selector": ...}`'s value).
+    pub fn parse(v: &JValue) -> Result<Selector, Error> {
+        match v {
+            JValue::Object(o) => parse_object(o, &[]),
+            _ => err("Selector must be a JSON object"),
+        }
+    }
+
+    /// An empty selector matches everything.
+    pub fn all() -> Selector {
+        Selector::And(Vec::new())
+    }
+
+    /// Whether a document (or value) matches.
+    pub fn matches(&self, doc: &JValue) -> bool {
+        match self {
+            Selector::And(s) => s.iter().all(|x| x.matches(doc)),
+            Selector::Or(s) => s.iter().any(|x| x.matches(doc)),
+            Selector::Nor(s) => !s.iter().any(|x| x.matches(doc)),
+            Selector::Not(s) => !s.matches(doc),
+            Selector::Field(path, c) => c.matches(get(doc, path)),
+        }
+    }
+
+    /// The top-level conjuncts: conditions that must all hold (for index selection).
+    pub fn conjuncts(&self) -> Vec<(&[String], &Cond)> {
+        let mut out = Vec::new();
+        fn walk<'a>(s: &'a Selector, out: &mut Vec<(&'a [String], &'a Cond)>) {
+            match s {
+                Selector::And(v) => v.iter().for_each(|x| walk(x, out)),
+                Selector::Field(p, Cond::And(cs)) => cs.iter().for_each(|c| out.push((p, c))),
+                Selector::Field(p, c) => out.push((p, c)),
+                _ => {}
+            }
+        }
+        walk(self, &mut out);
+        out
+    }
+}
+
+/// The value at a path: object members, and array items for numeric steps.
+pub fn get<'a>(v: &'a JValue, path: &[String]) -> Option<&'a JValue> {
+    let mut cur = v;
+    for p in path {
+        cur = match cur {
+            JValue::Object(o) => o.get(p.as_str())?,
+            JValue::Array(a) => a.get(p.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn parse_object(o: &Object, prefix: &[String]) -> Result<Selector, Error> {
+    let mut parts = Vec::new();
+    for (k, v) in o {
+        if k.starts_with('$') {
+            match (&**k, v) {
+                ("$and" | "$or" | "$nor", JValue::Array(list)) => {
+                    let subs = list
+                        .iter()
+                        .map(|x| match x {
+                            JValue::Object(so) => parse_object(so, prefix),
+                            _ => err(format!("{k} requires an array of selectors")),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    parts.push(match &**k {
+                        "$and" => Selector::And(subs),
+                        "$or" => Selector::Or(subs),
+                        _ => Selector::Nor(subs),
+                    });
+                }
+                ("$and" | "$or" | "$nor", _) => return err(format!("{k} requires an array of selectors")),
+                ("$not", JValue::Object(so)) => parts.push(Selector::Not(Box::new(parse_object(so, prefix)?))),
+                ("$not", _) => return err("$not requires a selector"),
+                _ if !prefix.is_empty() || o.len() == 1 || is_operator_object(o) => {
+                    // an operator on the value at `prefix` (or on the value itself)
+                    parts.push(Selector::Field(prefix.to_vec(), parse_cond(k, v)?));
+                }
+                _ => return err(format!("Invalid operator: {k}")),
+            }
+        } else {
+            let mut path = prefix.to_vec();
+            path.extend(split_field(k));
+            parts.push(match v {
+                JValue::Object(vo) if is_operator_object(vo) => parse_object(vo, &path)?,
+                JValue::Object(vo) if !vo.is_empty() => parse_object(vo, &path)?,
+                v => Selector::Field(path, Cond::Eq(v.clone())),
+            });
+        }
+    }
+    Ok(if parts.len() == 1 {
+        parts.pop().expect("one")
+    } else {
+        Selector::And(parts)
+    })
+}
+
+fn sub_selector(v: &JValue, op: &str) -> Result<Box<Selector>, Error> {
+    match v {
+        JValue::Object(o) => Ok(Box::new(parse_object(o, &[])?)),
+        _ => err(format!("{op} requires a selector")),
+    }
+}
+
+fn list(v: &JValue, op: &str) -> Result<Vec<JValue>, Error> {
+    match v {
+        JValue::Array(a) => Ok(a.clone()),
+        _ => err(format!("{op} requires an array")),
+    }
+}
+
+fn parse_cond(op: &str, v: &JValue) -> Result<Cond, Error> {
+    Ok(match op {
+        "$eq" => Cond::Eq(v.clone()),
+        "$ne" => Cond::Ne(v.clone()),
+        "$gt" => Cond::Gt(v.clone()),
+        "$gte" => Cond::Gte(v.clone()),
+        "$lt" => Cond::Lt(v.clone()),
+        "$lte" => Cond::Lte(v.clone()),
+        "$exists" => match v {
+            JValue::Bool(b) => Cond::Exists(*b),
+            _ => return err("$exists requires a boolean"),
+        },
+        "$type" => match v.as_str() {
+            Some(t @ ("null" | "boolean" | "number" | "string" | "array" | "object")) => Cond::Type(t.to_string()),
+            _ => return err("$type requires one of null, boolean, number, string, array, object"),
+        },
+        "$in" => Cond::In(list(v, op)?),
+        "$nin" => Cond::Nin(list(v, op)?),
+        "$all" => Cond::All(list(v, op)?),
+        "$size" => match v {
+            JValue::Int(n) if *n >= 0 => Cond::Size(*n as u64),
+            _ => return err("$size requires a non-negative integer"),
+        },
+        "$mod" => match v.as_array() {
+            Some([JValue::Int(d), JValue::Int(r)]) if *d != 0 => Cond::Mod(*d, *r),
+            _ => return err("$mod requires [divisor, remainder] integers, the divisor not 0"),
+        },
+        "$regex" => match v.as_str() {
+            Some(re) => Cond::Regex(Regex::new(re).map_err(|e| Error(format!("Invalid regular expression: {e}")))?),
+            None => return err("$regex requires a string"),
+        },
+        "$beginsWith" => match v.as_str() {
+            Some(p) => Cond::BeginsWith(p.to_string()),
+            None => return err("$beginsWith requires a string"),
+        },
+        "$elemMatch" => Cond::ElemMatch(sub_selector(v, op)?),
+        "$allMatch" => Cond::AllMatch(sub_selector(v, op)?),
+        "$keyMapMatch" => Cond::KeyMapMatch(sub_selector(v, op)?),
+        "$not" => match v {
+            JValue::Object(o) if is_operator_object(o) => {
+                let cs = o.iter().map(|(k, x)| parse_cond(k, x)).collect::<Result<Vec<_>, _>>()?;
+                Cond::Not(Box::new(if cs.len() == 1 {
+                    cs.into_iter().next().expect("one")
+                } else {
+                    Cond::And(cs)
+                }))
+            }
+            v => Cond::Not(Box::new(Cond::Eq(v.clone()))),
+        },
+        _ => return err(format!("Invalid operator: {op}")),
+    })
+}
+
+fn eq(a: &JValue, b: &JValue) -> bool {
+    compare(a, b) == Ordering::Equal
+}
+
+fn type_name(v: &JValue) -> &'static str {
+    match v {
+        JValue::Null | JValue::Ext { .. } => "null",
+        JValue::Bool(_) => "boolean",
+        JValue::Int(_) | JValue::UInt(_) | JValue::Float(_) | JValue::BigNum(_) => "number",
+        JValue::Str(_) => "string",
+        JValue::Array(_) | JValue::NdArray(_) => "array",
+        JValue::Object(_) => "object",
+    }
+}
+
+impl Cond {
+    /// Whether the value (`None`: the field is missing) meets the condition.
+    pub fn matches(&self, v: Option<&JValue>) -> bool {
+        if let Cond::Exists(b) = self {
+            return v.is_some() == *b;
+        }
+        if let Cond::Not(c) = self {
+            return !c.matches(v);
+        }
+        if let Cond::And(cs) = self {
+            return cs.iter().all(|c| c.matches(v));
+        }
+        let Some(v) = v else { return false };
+        match self {
+            Cond::Eq(a) => eq(v, a),
+            Cond::Ne(a) => !eq(v, a),
+            Cond::Gt(a) => compare(v, a) == Ordering::Greater,
+            Cond::Gte(a) => compare(v, a) != Ordering::Less,
+            Cond::Lt(a) => compare(v, a) == Ordering::Less,
+            Cond::Lte(a) => compare(v, a) != Ordering::Greater,
+            Cond::Type(t) => type_name(v) == t,
+            Cond::In(list) => match v {
+                JValue::Array(items) => list.iter().any(|a| eq(v, a) || items.iter().any(|i| eq(i, a))),
+                v => list.iter().any(|a| eq(v, a)),
+            },
+            Cond::Nin(list) => !Cond::In(list.clone()).matches(Some(v)),
+            Cond::Size(n) => matches!(v, JValue::Array(a) if a.len() as u64 == *n),
+            Cond::Mod(d, r) => match v {
+                JValue::Int(i) => i % d == *r,
+                _ => false,
+            },
+            Cond::Regex(re) => v.as_str().is_some_and(|s| re.is_match(s)),
+            Cond::BeginsWith(p) => v.as_str().is_some_and(|s| s.starts_with(p.as_str())),
+            Cond::All(list) => match v {
+                JValue::Array(items) => list.iter().all(|a| items.iter().any(|i| eq(i, a))),
+                _ => false,
+            },
+            Cond::ElemMatch(s) => matches!(v, JValue::Array(items) if items.iter().any(|i| s.matches(i))),
+            Cond::AllMatch(s) => {
+                matches!(v, JValue::Array(items) if !items.is_empty() && items.iter().all(|i| s.matches(i)))
+            }
+            Cond::KeyMapMatch(s) => match v {
+                JValue::Object(o) => o.keys().any(|k| s.matches(&JValue::Str(k.clone()))),
+                _ => false,
+            },
+            Cond::Exists(_) | Cond::Not(_) | Cond::And(_) => unreachable!("handled above"),
+        }
+    }
+
+    /// For index selection: the key range this condition allows (lower, upper), each with
+    /// whether it is inclusive.
+    pub fn range(&self) -> Option<(Option<(&JValue, bool)>, Option<(&JValue, bool)>)> {
+        Some(match self {
+            Cond::Eq(a) => (Some((a, true)), Some((a, true))),
+            Cond::Gt(a) => (Some((a, false)), None),
+            Cond::Gte(a) => (Some((a, true)), None),
+            Cond::Lt(a) => (None, Some((a, false))),
+            Cond::Lte(a) => (None, Some((a, true))),
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn j(t: &str) -> JValue {
+        serde_json::from_str::<serde_json::Value>(t).unwrap().into()
+    }
+
+    fn m(sel: &str, doc: &str) -> bool {
+        Selector::parse(&j(sel)).unwrap().matches(&j(doc))
+    }
+
+    #[test]
+    fn fields_and_combinations() {
+        let doc = r#"{"name":"Bob","age":42,"tags":["a","b"],"addr":{"city":"Boston","zip":"02115"},"dots.in.name":1,"pets":[{"k":"cat"},{"k":"dog"}]}"#;
+        assert!(m(r#"{"name":"Bob"}"#, doc));
+        assert!(!m(r#"{"name":"bob"}"#, doc), "case matters");
+        assert!(m(r#"{"addr.city":"Boston"}"#, doc));
+        assert!(m(r#"{"addr":{"city":"Boston","zip":{"$gt":"0"}}}"#, doc));
+        assert!(m(r#"{"dots\\.in\\.name":1}"#, doc));
+        assert!(m(r#"{"pets.1.k":"dog"}"#, doc));
+        assert!(m(r#"{"age":{"$gt":40,"$lt":50}}"#, doc));
+        assert!(!m(r#"{"age":{"$gt":40,"$lt":42}}"#, doc));
+        assert!(m(r#"{"$or":[{"age":1},{"name":"Bob"}]}"#, doc));
+        assert!(!m(r#"{"$nor":[{"age":1},{"name":"Bob"}]}"#, doc));
+        assert!(m(r#"{"$and":[{"age":42},{"$not":{"name":"Al"}}]}"#, doc));
+        assert!(m(r#"{}"#, doc));
+        assert!(m(
+            r#"{"age":{"$type":"number"},"tags":{"$type":"array"},"addr":{"$type":"object"}}"#,
+            doc
+        ));
+        assert!(m(r#"{"missing":{"$exists":false},"age":{"$exists":true}}"#, doc));
+        assert!(!m(r#"{"missing":{"$ne":1}}"#, doc), "a missing field is no match");
+        assert!(m(r#"{"missing":{"$not":{"$eq":1}}}"#, doc));
+        assert!(m(r#"{"age":42.0}"#, doc), "numbers compare by value");
+        // across types, by collation: strings sort after numbers
+        assert!(m(r#"{"name":{"$gt":1000}}"#, doc));
+    }
+
+    #[test]
+    fn operators() {
+        let doc = r#"{"n":7,"s":"hello world","a":[1,2,3],"o":{"x1":1,"y2":2},"e":[]}"#;
+        assert!(m(r#"{"n":{"$in":[1,7]}}"#, doc));
+        assert!(
+            m(r#"{"a":{"$in":[3,9]}}"#, doc),
+            "an array field matches by its elements"
+        );
+        assert!(m(r#"{"n":{"$nin":[1,2]}}"#, doc));
+        assert!(m(r#"{"a":{"$all":[3,1]}}"#, doc));
+        assert!(!m(r#"{"a":{"$all":[3,4]}}"#, doc));
+        assert!(m(r#"{"a":{"$size":3},"e":{"$size":0}}"#, doc));
+        assert!(m(r#"{"n":{"$mod":[3,1]}}"#, doc));
+        assert!(m(r#"{"s":{"$regex":"^hel+o"}}"#, doc));
+        assert!(m(r#"{"s":{"$beginsWith":"hello"}}"#, doc));
+        assert!(m(r#"{"a":{"$elemMatch":{"$gt":2}}}"#, doc));
+        assert!(!m(r#"{"a":{"$allMatch":{"$gt":2}}}"#, doc));
+        assert!(m(r#"{"a":{"$allMatch":{"$gt":0}}}"#, doc));
+        assert!(
+            !m(r#"{"e":{"$allMatch":{"$gt":0}}}"#, doc),
+            "an empty array has no element that matches"
+        );
+        assert!(m(r#"{"o":{"$keyMapMatch":{"$regex":"^y"}}}"#, doc));
+        assert!(m(r#"{"n":{"$not":{"$gt":10}}}"#, doc));
+        assert!(m(r#"{"$and":[{"n":{"$gte":7}},{"n":{"$lte":7}}]}"#, doc));
+    }
+
+    #[test]
+    fn bad_selectors() {
+        for bad in [
+            "[]",
+            r#"{"a":{"$bogus":1}}"#,
+            r#"{"$and":{}}"#,
+            r#"{"$not":1}"#,
+            r#"{"a":{"$exists":1}}"#,
+            r#"{"a":{"$type":"thing"}}"#,
+            r#"{"a":{"$in":1}}"#,
+            r#"{"a":{"$size":-1}}"#,
+            r#"{"a":{"$mod":[0,1]}}"#,
+            r#"{"a":{"$regex":"("}}"#,
+            r#"{"a":{"$elemMatch":1}}"#,
+        ] {
+            assert!(Selector::parse(&j(bad)).is_err(), "{bad}");
+        }
+        let s = Selector::parse(&j(r#"{"a":{"$gt":1,"$lt":5},"b":2,"$or":[{"c":1}]}"#)).unwrap();
+        let c: Vec<String> = s.conjuncts().iter().map(|(p, _)| p.join(".")).collect();
+        assert_eq!(c, ["a", "a", "b"], "$or is not a conjunct");
+    }
+}
