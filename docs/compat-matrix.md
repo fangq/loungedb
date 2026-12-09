@@ -1,0 +1,72 @@
+# CouchDB API compatibility matrix
+
+Status: `todo`, `partial`, `done`, `won't (yet)`. Phase numbers refer to docs/plan.md.
+Handler references are to apache/couchdb `src/chttpd/src/`.
+
+## Server
+
+| Endpoint | Phase | Status | CouchDB handler |
+|---|---|---|---|
+| `GET /` | 3 | todo | chttpd_misc:handle_welcome_req |
+| `GET /_up` | 3 | todo | chttpd_misc |
+| `GET /_uuids` | 3 | todo | chttpd_misc |
+| `GET /_all_dbs` | 3 | todo | chttpd_misc |
+| `GET/POST /_dbs_info` | 3 | todo | chttpd_misc |
+| `/_session` | 6 | todo | chttpd_auth |
+| `POST /_replicate` | 6 | todo | chttpd_misc |
+| `/_scheduler/jobs`, `/_scheduler/docs` | 6 | todo | couch_replicator_httpd |
+| `/_active_tasks` | 6 | todo | chttpd_misc |
+| `/_db_updates` | 6 | todo | global_changes |
+| `/_node/{node}/_config`, `_stats`, `_system`, `_prometheus` | 6 | todo | chttpd_node |
+| `/_utils` (Fauxton) | – | won't (yet) | |
+| `/_membership`, `/_cluster_setup`, `/_reshard` | 8 | won't (yet) | mem3, setup |
+| `/_search_analyze`, `/_nouveau_analyze` | – | won't (yet) | |
+
+## Database
+
+| Endpoint | Phase | Status | CouchDB handler (chttpd_db.erl) |
+|---|---|---|---|
+| `PUT/GET/HEAD/DELETE /{db}` | 3 | todo | db_req 690-767 |
+| `POST /{db}` | 3 | todo | db_req |
+| `_all_docs` (GET, POST, `/queries`) | 3 | todo | 954-993 |
+| `_design_docs`, `_local_docs` | 3 | todo | 954-993 |
+| `_bulk_docs` | 3 | todo | 791 |
+| `_bulk_get` | 3 | todo | 893 |
+| `_revs_diff` | 3 | todo | 1015 |
+| `_missing_revs` | 3 | todo | 995 |
+| `_changes` (normal, longpoll, continuous, eventsource) | 3 | todo | 119-130, handle_changes_req |
+| `_ensure_full_commit` | 3 | todo | 789 |
+| `_security` | 3 | todo | 1044-1059 |
+| `_revs_limit` | 3 | todo | 1061-1070 |
+| `_purge`, `_purged_infos`, `_purged_infos_limit` | 3 | todo | 912, 945, 1072 |
+| `_compact`, `_compact/{ddoc}`, `_view_cleanup` | 3/5 | todo | chttpd_httpd_handlers |
+| `_find`, `_index`, `_explain` | 5 | todo | mango_httpd |
+| `_time_seq`, `_auto_purge` | – | won't (yet) | 1089 |
+| `_partition/*`, `_temp_view` | – | won't (yet) | |
+
+## Documents
+
+| Endpoint | Phase | Status | Notes |
+|---|---|---|---|
+| `GET /{db}/{doc}` (rev, revs, revs_info, open_revs, conflicts, deleted_conflicts, latest, local_seq, meta, atts_since, attachments) | 3 | todo | db_doc_req 1210 |
+| `PUT /{db}/{doc}` (JSON and multipart/related, new_edits) | 3 | todo | 1340 |
+| `DELETE`, `COPY` | 3 | todo | 1199, 1421 |
+| `/{db}/{doc}/{att}` GET (Range), PUT, DELETE | 3 | todo | db_attachment_req 1860, 1978 |
+| `/{db}/_local/{id}` | 3 | todo | 1120-1126 |
+| `/{db}/_design/{ddoc}` | 5 | todo | 1113 |
+| `_design/{ddoc}/_view/{view}` | 5 | todo | couch_mrview_http |
+| `_design/{ddoc}/_info` | 5 | todo | |
+| `_design/{ddoc}/_update/{fn}` | 5 | todo | |
+| `_design/{ddoc}/_show`, `_list`, `_rewrite` | 5 | won't (yet) | deprecated in CouchDB |
+
+## loungedb extensions (Phase 4)
+
+| Endpoint | Status |
+|---|---|
+| `Accept: application/bjdata` on document reads | todo |
+| `GET /{db}/{doc}/_jpath/{path}` | todo |
+| `GET/PATCH /{db}/{doc}/_region/{path}?r=...` | todo |
+
+## Elixir suite (test/elixir/test) pass rate
+
+Not run yet; see Phase 7 in docs/plan.md.

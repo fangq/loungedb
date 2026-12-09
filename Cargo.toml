@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["Qianqian Fang"]
+
+[workspace.dependencies]
+lounge-jvalue = { path = "crates/jvalue" }
+lounge-bjdata = { path = "crates/bjdata" }
+lounge-collate = { path = "crates/collate" }
+lounge-revtree = { path = "crates/revtree" }
+indexmap = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+thiserror = "2"
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

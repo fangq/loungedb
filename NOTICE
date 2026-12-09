@@ -1,0 +1,13 @@
+loungedb
+Copyright 2026 Qianqian Fang
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software derived from Apache CouchDB
+(https://couchdb.apache.org/), Copyright 2009-2025 The Apache Software Foundation,
+licensed under the Apache License, Version 2.0. In particular, crates/revtree ports
+src/couch/src/couch_key_tree.erl and parts of couch_doc.erl, and its tests port
+couch_key_tree_tests.erl and couch_key_tree_prop_tests.erl.
+
+crates/bjdata is a port of the BJData reader and writer of jdai
+(https://github.com/NeuroJSON/jdai), by the same author.

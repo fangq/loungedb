@@ -1,0 +1,6 @@
+#!/bin/sh
+# Refuse a commit whose Rust code is not formatted; run `make pretty` to fix.
+if ! make -s check-format >/dev/null 2>&1; then
+  echo "pre-commit: Rust code is not formatted; run 'make pretty' and stage the result." >&2
+  exit 1
+fi
