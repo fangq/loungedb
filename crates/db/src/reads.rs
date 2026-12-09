@@ -319,6 +319,18 @@ impl Database {
         Ok(info.update_seq.max(last))
     }
 
+    /// How many documents changed after `seq` (`pending` in a `_changes` response).
+    pub fn pending_changes(&self, seq: u64) -> Result<u64, Error> {
+        let r = self.store().read()?;
+        let from = seq.saturating_add(1).to_be_bytes();
+        let mut n = 0u64;
+        r.scan(BY_SEQ, Bound::Included(&from), Bound::Unbounded, false, &mut |_, _| {
+            n += 1;
+            true
+        })?;
+        Ok(n)
+    }
+
     /// `open_revs`: the revisions asked for (with `latest`, the leaves under each), each as a
     /// document or as a missing revision. Found revisions come first, as in CouchDB.
     pub fn open_revs(

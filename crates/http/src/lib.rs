@@ -5,6 +5,7 @@
 //! synchronous).
 
 mod api;
+mod changes;
 pub mod couch;
 mod util;
 
@@ -53,6 +54,12 @@ async fn handle_inner(couch: Arc<Couch>, request: Request) -> Result<Response, A
         headers: parts.headers,
         body,
     };
+    if let [db, feed] = req.path.as_slice() {
+        if feed == "_changes" {
+            let db = db.clone();
+            return changes::changes(couch, db, req).await;
+        }
+    }
     tokio::task::spawn_blocking(move || api::dispatch(&couch, req))
         .await
         .map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?

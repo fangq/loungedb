@@ -1,0 +1,330 @@
+//! `GET/POST /{db}/_changes`: the normal, longpoll, continuous and eventsource feeds, as
+//! `chttpd_db:changes_callback/2` writes them.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::http::{header, HeaderValue, Method};
+use axum::response::Response;
+use lounge_changes::{format_seq, parse_since, Since};
+use lounge_db::{ChangesStyle, OpenOptions};
+use lounge_jvalue::{JValue, Object};
+use tokio::sync::mpsc;
+
+use crate::couch::{Couch, DbHandle};
+use crate::util::{obj, s, ApiError, Req};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Feed {
+    Normal,
+    Longpoll,
+    Continuous,
+    EventSource,
+}
+
+#[derive(Clone, Debug)]
+enum Filter {
+    None,
+    DocIds(Vec<String>),
+    Design,
+}
+
+/// A `_changes` request's arguments.
+#[derive(Clone, Debug)]
+struct Args {
+    feed: Feed,
+    since: u64,
+    limit: Option<u64>,
+    descending: bool,
+    include_docs: bool,
+    conflicts: bool,
+    style: ChangesStyle,
+    filter: Filter,
+    /// Heartbeat interval; with one, the feed runs until the client leaves.
+    heartbeat: Option<Duration>,
+    timeout: Duration,
+}
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
+    let feed = match req.param("feed").unwrap_or("normal") {
+        "normal" => Feed::Normal,
+        "longpoll" => Feed::Longpoll,
+        "continuous" | "live" => Feed::Continuous,
+        "eventsource" => Feed::EventSource,
+        _ => {
+            return Err(ApiError::bad_request(
+                "Supported `feed` types: normal, continuous, live, longpoll, eventsource",
+            ))
+        }
+    };
+    let since_text = req.header("last-event-id").or(req.param("since")).unwrap_or("0");
+    let since = match parse_since(since_text) {
+        Since::Seq(n) => n,
+        Since::Now => h.db.info()?.update_seq,
+    };
+    let style = match req.param("style").unwrap_or("main_only") {
+        "main_only" => ChangesStyle::MainOnly,
+        "all_docs" => ChangesStyle::AllDocs,
+        _ => return Err(ApiError::bad_request("Invalid style: use main_only or all_docs")),
+    };
+    let body = if req.method == Method::POST && !req.body.is_empty() {
+        req.json_object()?
+    } else {
+        Object::new()
+    };
+    let filter = match req.param("filter") {
+        None => Filter::None,
+        Some("_doc_ids") => {
+            let ids = match req.json_param("doc_ids")? {
+                Some(v) => Some(v),
+                None => body.get("doc_ids").cloned(),
+            };
+            match ids {
+                Some(JValue::Array(a)) if a.iter().all(|x| x.as_str().is_some()) => {
+                    Filter::DocIds(a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                }
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "`doc_ids` filter parameter is not a list of doc ids.",
+                    ))
+                }
+            }
+        }
+        Some("_design") => Filter::Design,
+        Some(f) => return Err(ApiError::bad_request(format!("filter `{f}` is not supported yet"))),
+    };
+    let ms = |name: &str| -> Result<Option<Duration>, ApiError> {
+        match req.param(name) {
+            None => Ok(None),
+            Some("true") => Ok(Some(DEFAULT_TIMEOUT)),
+            Some(v) => v
+                .parse::<u64>()
+                .map(|n| Some(Duration::from_millis(n.max(1))))
+                .map_err(|_| ApiError::bad_request(format!("Invalid {name}"))),
+        }
+    };
+    Ok(Args {
+        feed,
+        since,
+        limit: req.uint("limit")?,
+        descending: req.flag_or("descending", false)?,
+        include_docs: req.flag_or("include_docs", false)?,
+        conflicts: req.flag_or("conflicts", false)?,
+        style,
+        filter,
+        heartbeat: ms("heartbeat")?,
+        timeout: ms("timeout")?.unwrap_or(DEFAULT_TIMEOUT),
+    })
+}
+
+/// One batch of change rows after `since`.
+struct Batch {
+    rows: Vec<(u64, JValue)>,
+    /// The sequence to report or continue from.
+    last_seq: u64,
+    pending: u64,
+}
+
+fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiError> {
+    let mut found = Vec::new();
+    let mut last_seen = since;
+    let update_seq =
+        h.db.changes(if a.descending { 0 } else { since }, a.descending, a.style, &mut |c| {
+            if (found.len() as u64) >= limit {
+                return false;
+            }
+            last_seen = c.seq;
+            let keep = match &a.filter {
+                Filter::None => true,
+                Filter::DocIds(ids) => ids.contains(&c.id),
+                Filter::Design => c.id.starts_with("_design/"),
+            };
+            if keep {
+                found.push(c);
+            }
+            true
+        })?;
+    let limited = (found.len() as u64) >= limit;
+    let last_seq = if a.descending {
+        found.last().map_or(0, |c| c.seq)
+    } else if limited {
+        last_seen
+    } else {
+        update_seq.max(since)
+    };
+    let mut rows = Vec::with_capacity(found.len());
+    for c in found {
+        let mut row = vec![
+            ("seq", s(format_seq(c.seq))),
+            ("id", s(&c.id)),
+            (
+                "changes",
+                JValue::Array(c.revs.iter().map(|r| obj(vec![("rev", s(r.to_string()))])).collect()),
+            ),
+        ];
+        if c.deleted {
+            row.push(("deleted", JValue::Bool(true)));
+        }
+        if a.include_docs {
+            let o = OpenOptions {
+                rev: c.revs.first().cloned(),
+                conflicts: a.conflicts,
+                ..Default::default()
+            };
+            let doc = h.db.open_doc(&c.id, &o).map_or(JValue::Null, JValue::Object);
+            row.push(("doc", doc));
+        }
+        rows.push((c.seq, obj(row)));
+    }
+    let pending = if a.descending {
+        0
+    } else {
+        h.db.pending_changes(last_seq)?
+    };
+    Ok(Batch {
+        rows,
+        last_seq,
+        pending,
+    })
+}
+
+fn to_json(v: &JValue) -> String {
+    serde_json::to_string(&serde_json::Value::from(v)).expect("JSON values serialize")
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?
+}
+
+/// Answers a `_changes` request.
+pub async fn changes(couch: Arc<Couch>, db: String, req: Req) -> Result<Response, ApiError> {
+    if req.method != Method::GET && req.method != Method::POST && req.method != Method::HEAD {
+        return Err(ApiError::method_not_allowed("GET,POST,HEAD"));
+    }
+    let (h, args) = blocking(move || {
+        let h = couch.get_db(&db)?;
+        let a = parse_args(&h, &req)?;
+        Ok((h, a))
+    })
+    .await?;
+    if args.feed == Feed::Normal {
+        let (h2, a2) = (h.clone(), args.clone());
+        let b = blocking(move || collect(&h2, &a2, a2.since, a2.limit.unwrap_or(u64::MAX))).await?;
+        let rows: Vec<String> = b.rows.iter().map(|(_, r)| to_json(r)).collect();
+        let text = format!(
+            "{{\"results\":[\n{}\n],\n\"last_seq\":{},\"pending\":{}}}\n",
+            rows.join(",\n"),
+            to_json(&s(format_seq(b.last_seq))),
+            b.pending
+        );
+        return Ok(respond(Body::from(text), false));
+    }
+    let (tx, rx) = mpsc::channel::<Bytes>(64);
+    let eventsource = args.feed == Feed::EventSource;
+    tokio::spawn(feed(h, args, tx));
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|b| (Ok::<Bytes, std::convert::Infallible>(b), rx))
+    });
+    Ok(respond(Body::from_stream(stream), eventsource))
+}
+
+fn respond(body: Body, eventsource: bool) -> Response {
+    let mut r = Response::new(body);
+    let h = r.headers_mut();
+    let ct = if eventsource {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if eventsource { "no-cache" } else { "must-revalidate" }),
+    );
+    r
+}
+
+/// Streams a longpoll, continuous or eventsource feed until it is done or the client leaves.
+async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
+    let send = |t: String| {
+        let tx = tx.clone();
+        async move { tx.send(Bytes::from(t)).await.is_ok() }
+    };
+    let mut updates = h.notifier.subscribe();
+    updates.borrow_and_update();
+    let deadline = (a.heartbeat.is_none()).then(|| tokio::time::Instant::now() + a.timeout);
+    let mut since = a.since;
+    let mut sent = 0u64;
+    let limit = a.limit.unwrap_or(u64::MAX);
+    let mut last_seq = since;
+    let mut pending = 0;
+    if a.feed == Feed::Longpoll && !send("{\"results\":[\n".into()).await {
+        return;
+    }
+    'outer: loop {
+        let (h2, a2) = (h.clone(), a.clone());
+        let batch = match blocking(move || collect(&h2, &a2, since, limit - sent)).await {
+            Ok(b) => b,
+            Err(_) => break,
+        };
+        for (seq, row) in &batch.rows {
+            let line = match a.feed {
+                Feed::Continuous => format!("{}\n", to_json(row)),
+                Feed::EventSource => format!("data: {}\nid: {}\n\n", to_json(row), to_json(&s(format_seq(*seq)))),
+                _ => format!("{}{}", if sent > 0 { ",\n" } else { "" }, to_json(row)),
+            };
+            if !send(line).await {
+                return;
+            }
+            sent += 1;
+        }
+        since = batch.last_seq.max(since);
+        last_seq = since;
+        pending = batch.pending;
+        if sent >= limit || (a.feed == Feed::Longpoll && sent > 0) {
+            break;
+        }
+        // wait for an update, a heartbeat or the end
+        loop {
+            let beat = a.heartbeat.map(tokio::time::sleep);
+            let until = deadline.map(tokio::time::sleep_until);
+            tokio::select! {
+                r = updates.changed() => {
+                    if r.is_err() {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
+                _ = async { beat.expect("guarded").await }, if a.heartbeat.is_some() => {
+                    let hb = if a.feed == Feed::EventSource { "event: heartbeat\ndata: \n\n" } else { "\n" };
+                    if !send(hb.into()).await {
+                        return;
+                    }
+                }
+                _ = async { until.expect("guarded").await }, if deadline.is_some() => break 'outer,
+                _ = tx.closed() => return,
+            }
+        }
+    }
+    let end = match a.feed {
+        Feed::Continuous => format!(
+            "{{\"last_seq\":{},\"pending\":{}}}\n",
+            to_json(&s(format_seq(last_seq))),
+            pending
+        ),
+        Feed::Longpoll => format!(
+            "\n],\n\"last_seq\":{},\"pending\":{}}}\n",
+            to_json(&s(format_seq(last_seq))),
+            pending
+        ),
+        _ => String::new(),
+    };
+    if !end.is_empty() {
+        send(end).await;
+    }
+}

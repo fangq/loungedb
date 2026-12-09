@@ -33,6 +33,9 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_design_docs"] => all_docs(&h, &req, Listing::Design),
                 ["_local_docs"] => all_docs(&h, &req, Listing::Local),
                 ["_bulk_docs"] => only(&req, &[Method::POST], || bulk_docs(couch, &h, &req)),
+                ["_revs_diff"] => only(&req, &[Method::POST], || revs_diff(&h, &req, false)),
+                ["_missing_revs"] => only(&req, &[Method::POST], || revs_diff(&h, &req, true)),
+                ["_bulk_get"] => only(&req, &[Method::POST], || bulk_get(&h, &req)),
                 ["_security"] => security(&h, &req),
                 ["_revs_limit"] => revs_limit(&h, &req),
                 ["_ensure_full_commit"] => only(&req, &[Method::POST], || {
@@ -482,6 +485,117 @@ fn bulk_docs(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
 
 fn error_row(id: &str, e: &lounge_db::Error) -> JValue {
     obj(vec![("id", s(id)), ("error", s(e.error())), ("reason", s(e.reason()))])
+}
+
+// ---- replication ------------------------------------------------------------------------------
+
+/// `{id: [rev, ...]}` from a request body.
+fn id_revs(req: &Req) -> Result<Vec<(String, Vec<Rev>)>, ApiError> {
+    let body = req.json_object()?;
+    let mut out = Vec::with_capacity(body.len());
+    for (id, revs) in body {
+        let JValue::Array(revs) = revs else {
+            return Err(ApiError::bad_request("revs must be a list"));
+        };
+        let revs: Result<Vec<Rev>, ApiError> = revs
+            .iter()
+            .map(|r| {
+                r.as_str()
+                    .ok_or_else(|| ApiError::bad_request("Invalid rev format"))
+                    .and_then(parse_rev)
+            })
+            .collect();
+        out.push((id.to_string(), revs?));
+    }
+    Ok(out)
+}
+
+/// `_revs_diff` (and the older `_missing_revs`): the revisions this database lacks. Documents
+/// missing none are left out.
+fn revs_diff(h: &DbHandle, req: &Req, missing_revs_form: bool) -> ApiResult {
+    let mut out = Object::new();
+    for (id, revs) in id_revs(req)? {
+        let d = h.db.revs_diff(&id, &revs)?;
+        if d.missing.is_empty() {
+            continue;
+        }
+        let list = |v: &[Rev]| JValue::Array(v.iter().map(|r| s(r.to_string())).collect());
+        let entry = if missing_revs_form {
+            list(&d.missing)
+        } else {
+            let mut m = vec![("missing", list(&d.missing))];
+            if !d.possible_ancestors.is_empty() {
+                m.push(("possible_ancestors", list(&d.possible_ancestors)));
+            }
+            obj(m)
+        };
+        out.insert(id.as_str().into(), entry);
+    }
+    let body = if missing_revs_form {
+        obj(vec![("missing_revs", JValue::Object(out))])
+    } else {
+        JValue::Object(out)
+    };
+    Ok(json(200, &body))
+}
+
+/// `_bulk_get`: each `{id, rev}` as `{"ok": doc}` or `{"error": ...}`, grouped by request.
+fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
+    let body = req.json_object()?;
+    let Some(JValue::Array(docs)) = body.get("docs") else {
+        return Err(ApiError::bad_request("Missing JSON list of 'docs'."));
+    };
+    let o = OpenOptions {
+        revs: req.flag_or("revs", false)?,
+        ..Default::default()
+    };
+    let latest = req.flag_or("latest", false)?;
+    let mut results = Vec::with_capacity(docs.len());
+    for d in docs {
+        let id = d.get("id").and_then(JValue::as_str);
+        let rev = d.get("rev").and_then(JValue::as_str);
+        let err = |id: &str, rev: Option<&str>, e: &str, reason: &str| {
+            obj(vec![(
+                "error",
+                obj(vec![
+                    ("id", s(id)),
+                    ("rev", rev.map_or(JValue::Null, s)),
+                    ("error", s(e)),
+                    ("reason", s(reason)),
+                ]),
+            )])
+        };
+        let Some(id) = id else {
+            results.push(obj(vec![
+                ("id", JValue::Null),
+                (
+                    "docs",
+                    JValue::Array(vec![err("", rev, "bad_request", "document id missed")]),
+                ),
+            ]));
+            continue;
+        };
+        let found = match rev {
+            None => match h.db.open_doc(id, &o) {
+                Ok(doc) => vec![obj(vec![("ok", JValue::Object(doc))])],
+                Err(e) => vec![err(id, None, e.error(), &e.reason())],
+            },
+            Some(r) => match Rev::parse(r) {
+                Err(_) => vec![err(id, Some(r), "bad_request", "Invalid rev format")],
+                Ok(rev) => {
+                    h.db.open_revs(id, &OpenRevs::Revs(vec![rev]), latest, &o)?
+                        .into_iter()
+                        .map(|x| match x {
+                            Ok(doc) => obj(vec![("ok", JValue::Object(doc))]),
+                            Err(missing) => err(id, Some(&missing.to_string()), "not_found", "missing"),
+                        })
+                        .collect()
+                }
+            },
+        };
+        results.push(obj(vec![("id", s(id)), ("docs", JValue::Array(found))]));
+    }
+    Ok(json(200, &obj(vec![("results", JValue::Array(results))])))
 }
 
 // ---- _all_docs --------------------------------------------------------------------------------
