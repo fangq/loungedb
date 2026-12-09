@@ -139,21 +139,26 @@ impl NdArray {
         k as usize
     }
 
-    /// The array as nested JSON lists in logical (row-major) order, as jdai writes typed arrays
+    /// The array as nested lists in logical (row-major) order, as jdai writes typed arrays
     /// without JData annotations. Char arrays become strings along their last dimension.
     /// `None` for complex arrays.
-    pub fn to_nested_json(&self) -> Option<serde_json::Value> {
+    pub fn to_nested(&self) -> Option<JValue> {
         if self.complex {
             return None;
         }
         if self.dims.is_empty() {
-            return self.element(0).map(|v| serde_json::Value::from(&v));
+            return self.element(0);
         }
         let mut idx = vec![0u64; self.dims.len()];
         Some(self.nested(0, &mut idx))
     }
 
-    fn nested(&self, dim: usize, idx: &mut Vec<u64>) -> serde_json::Value {
+    /// [`NdArray::to_nested`] as JSON.
+    pub fn to_nested_json(&self) -> Option<serde_json::Value> {
+        self.to_nested().map(|v| serde_json::Value::from(&v))
+    }
+
+    fn nested(&self, dim: usize, idx: &mut Vec<u64>) -> JValue {
         let last = dim + 1 == self.dims.len();
         if last && self.dtype == DType::Char {
             let mut s = Vec::new();
@@ -161,19 +166,18 @@ impl NdArray {
                 idx[dim] = i;
                 s.push(self.data[self.storage_index(idx)]);
             }
-            return serde_json::Value::String(String::from_utf8_lossy(&s).into_owned());
+            return JValue::Str(String::from_utf8_lossy(&s).into());
         }
         let mut out = Vec::with_capacity(self.dims[dim] as usize);
         for i in 0..self.dims[dim] {
             idx[dim] = i;
             if last {
-                let v = self.element(self.storage_index(idx)).unwrap_or(JValue::Null);
-                out.push(serde_json::Value::from(&v));
+                out.push(self.element(self.storage_index(idx)).unwrap_or(JValue::Null));
             } else {
                 out.push(self.nested(dim + 1, idx));
             }
         }
-        serde_json::Value::Array(out)
+        JValue::Array(out)
     }
 
     /// Number of elements (product of dims; 1 for zero dims).
