@@ -403,6 +403,10 @@ dependencies = [
 [[package]]
 name = "lounge-storage"
 version = "0.1.0"
+dependencies = [
+ "redb",
+ "thiserror",
+]
 
 [[package]]
 name = "lounge-views"
@@ -526,6 +530,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core",
+]
+
+[[package]]
+name = "redb"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -1,1 +1,309 @@
-//! lounge-storage: see docs/plan.md. (stub)
+//! lounge-storage: the ordered key-value layer under loungedb, over redb.
+//!
+//! The interface is deliberately narrow, so that another engine (an append-only B-tree in the
+//! style of couch_btree, for instance) could take redb's place: named tables of byte keys and
+//! byte values, sorted by bytes; snapshot reads; one writer at a time, committed atomically.
+//!
+//! - [`Store`] is one database file (or an in-memory database, for tests).
+//! - [`ReadTxn`] sees the snapshot taken when it began, however long it lives.
+//! - [`WriteTxn`] sees its own changes; [`WriteTxn::commit`] makes them durable and visible to
+//!   later readers at once, and dropping it without committing discards them.
+//! - Both implement [`Reader`]: `get`, `scan` (forward or reverse over a key range), `len`.
+//!
+//! A table that was never written reads as empty.
+
+use std::ops::Bound;
+use std::path::Path;
+
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableError};
+
+/// A table: a name, constant for the life of the data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Table(pub &'static str);
+
+impl Table {
+    fn def(self) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
+        TableDefinition::new(self.0)
+    }
+}
+
+/// A storage failure (I/O, corruption, a database already open elsewhere, ...).
+#[derive(Debug, thiserror::Error)]
+#[error("storage: {0}")]
+pub struct Error(#[from] Box<redb::Error>);
+
+macro_rules! from_redb {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Error {
+            fn from(e: $t) -> Self {
+                Error(Box::new(e.into()))
+            }
+        }
+    )*};
+}
+from_redb!(
+    redb::Error,
+    redb::DatabaseError,
+    redb::TransactionError,
+    redb::TableError,
+    redb::StorageError,
+    redb::CommitError,
+    redb::CompactionError,
+    redb::SetDurabilityError
+);
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// One database file.
+pub struct Store {
+    db: redb::Database,
+}
+
+impl Store {
+    /// Opens the file at `path`, creating it when it does not exist.
+    pub fn open(path: impl AsRef<Path>) -> Result<Store> {
+        Ok(Store {
+            db: redb::Database::create(path)?,
+        })
+    }
+
+    /// A database held in memory, gone when dropped.
+    pub fn in_memory() -> Result<Store> {
+        let db = redb::Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        Ok(Store { db })
+    }
+
+    /// A snapshot of everything committed so far.
+    pub fn read(&self) -> Result<ReadTxn> {
+        Ok(ReadTxn {
+            txn: self.db.begin_read()?,
+        })
+    }
+
+    /// Starts the write transaction (waits while another one is open).
+    pub fn write(&self) -> Result<WriteTxn> {
+        Ok(WriteTxn {
+            txn: self.db.begin_write()?,
+        })
+    }
+
+    /// Gives free space back to the file system. False when there was nothing to do.
+    /// Needs exclusive access: no transaction may be open.
+    pub fn compact(&mut self) -> Result<bool> {
+        Ok(self.db.compact(redb::CompactionMode::Balanced)?)
+    }
+}
+
+/// Reading a table, in a read or a write transaction.
+pub trait Reader {
+    /// The value of `key`, or `None`.
+    fn get(&self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>>;
+
+    /// Calls `f(key, value)` for the entries with `lo <= key <= hi` (per the bounds), in key
+    /// order or, with `rev`, in reverse; stops when `f` returns false.
+    fn scan(
+        &self,
+        t: Table,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<()>;
+
+    /// Number of entries.
+    fn len(&self, t: Table) -> Result<u64>;
+
+    /// Whether the table has no entries.
+    fn is_empty(&self, t: Table) -> Result<bool> {
+        Ok(self.len(t)? == 0)
+    }
+
+    /// The last entry (highest key).
+    fn last(&self, t: Table) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let mut out = None;
+        self.scan(t, Bound::Unbounded, Bound::Unbounded, true, &mut |k, v| {
+            out = Some((k.to_vec(), v.to_vec()));
+            false
+        })?;
+        Ok(out)
+    }
+
+    /// Every entry with `lo <= key <= hi` (per the bounds), in order, up to `limit`.
+    fn collect(
+        &self,
+        t: Table,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        if limit > 0 {
+            self.scan(t, lo, hi, rev, &mut |k, v| {
+                out.push((k.to_vec(), v.to_vec()));
+                out.len() < limit
+            })?;
+        }
+        Ok(out)
+    }
+}
+
+/// Whether a range holds no key at all (redb rejects ranges whose start is past their end).
+fn empty_range(lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> bool {
+    match (lo, hi) {
+        (Bound::Included(a), Bound::Included(b)) => a > b,
+        (Bound::Included(a) | Bound::Excluded(a), Bound::Excluded(b)) | (Bound::Excluded(a), Bound::Included(b)) => {
+            a >= b
+        }
+        _ => false,
+    }
+}
+
+fn scan_table<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    table: &T,
+    lo: Bound<&[u8]>,
+    hi: Bound<&[u8]>,
+    rev: bool,
+    f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+) -> Result<()> {
+    if empty_range(lo, hi) {
+        return Ok(());
+    }
+    let range = table.range((lo, hi))?;
+    if rev {
+        for e in range.rev() {
+            let (k, v) = e?;
+            if !f(k.value(), v.value()) {
+                break;
+            }
+        }
+    } else {
+        for e in range {
+            let (k, v) = e?;
+            if !f(k.value(), v.value()) {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A read-only snapshot.
+pub struct ReadTxn {
+    txn: redb::ReadTransaction,
+}
+
+impl ReadTxn {
+    fn table(&self, t: Table) -> Result<Option<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>> {
+        match self.txn.open_table(t.def()) {
+            Ok(table) => Ok(Some(table)),
+            Err(TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Reader for ReadTxn {
+    fn get(&self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Some(table) = self.table(t)? else { return Ok(None) };
+        let v = table.get(key)?.map(|v| v.value().to_vec());
+        Ok(v)
+    }
+
+    fn scan(
+        &self,
+        t: Table,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<()> {
+        match self.table(t)? {
+            Some(table) => scan_table(&table, lo, hi, rev, f),
+            None => Ok(()),
+        }
+    }
+
+    fn len(&self, t: Table) -> Result<u64> {
+        match self.table(t)? {
+            Some(table) => Ok(table.len()?),
+            None => Ok(0),
+        }
+    }
+}
+
+/// The write transaction.
+pub struct WriteTxn {
+    txn: redb::WriteTransaction,
+}
+
+impl WriteTxn {
+    /// Sets the value of `key`.
+    pub fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<()> {
+        let mut table = self.txn.open_table(t.def())?;
+        table.insert(key, value)?;
+        Ok(())
+    }
+
+    /// Removes `key`; true when it was there.
+    pub fn delete(&mut self, t: Table, key: &[u8]) -> Result<bool> {
+        let mut table = self.txn.open_table(t.def())?;
+        let was = table.remove(key)?.is_some();
+        Ok(was)
+    }
+
+    /// Removes every entry of a table.
+    pub fn clear(&mut self, t: Table) -> Result<()> {
+        self.txn.delete_table(t.def())?;
+        Ok(())
+    }
+
+    /// Commits without waiting for the disk (for tests and bulk loads); a later durable commit
+    /// makes it durable too.
+    pub fn set_durable(&mut self, durable: bool) -> Result<()> {
+        self.txn.set_durability(if durable {
+            redb::Durability::Immediate
+        } else {
+            redb::Durability::None
+        })?;
+        Ok(())
+    }
+
+    /// Makes the changes durable and visible.
+    pub fn commit(self) -> Result<()> {
+        self.txn.commit()?;
+        Ok(())
+    }
+
+    /// Discards the changes (as dropping does).
+    pub fn abort(self) -> Result<()> {
+        self.txn.abort()?;
+        Ok(())
+    }
+}
+
+impl Reader for WriteTxn {
+    fn get(&self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let table = self.txn.open_table(t.def())?;
+        let v = table.get(key)?.map(|v| v.value().to_vec());
+        Ok(v)
+    }
+
+    fn scan(
+        &self,
+        t: Table,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<()> {
+        let table = self.txn.open_table(t.def())?;
+        scan_table(&table, lo, hi, rev, f)
+    }
+
+    fn len(&self, t: Table) -> Result<u64> {
+        let table = self.txn.open_table(t.def())?;
+        let n = table.len()?;
+        Ok(n)
+    }
+}

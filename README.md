@@ -15,6 +15,7 @@ Status: early. See [docs/plan.md](docs/plan.md) for the phased plan and
 | `lounge-bjdata` | BJData Draft 4 reader/writer (port of jdai) | usable; no SoA yet |
 | `lounge-revtree` | revision trees (port of `couch_key_tree`), revs, winner | complete |
 | `lounge-collate` | CouchDB collation (ICU/UCA and raw), byte-sortable keys | complete |
+| `lounge-storage` | ordered byte KV over redb: tables, snapshots, one writer | complete |
 | the rest | | stubs |
 
 ```sh
