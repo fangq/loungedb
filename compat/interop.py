@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Replication between a real CouchDB and loungedb, run by CouchDB's own replicator.
+
+    compat/interop.py COUCH_URL LOUNGE_URL [LOUNGE_URL_AS_SEEN_BY_COUCH]
+
+URLs carry credentials, e.g. http://adm:pass@127.0.0.1:15984. The third URL is how the CouchDB
+server reaches loungedb (from inside a container, say); it defaults to LOUNGE_URL.
+
+1. Fills a CouchDB database with plain, updated, deleted and conflicted documents, a design
+   document, and ids that need escaping.
+2. CouchDB pushes it to loungedb (POST /_replicate on CouchDB, create_target).
+3. Both sides must hold the same documents, revisions, conflicts and deletions.
+4. Documents are then edited, added, deleted and put in conflict on loungedb, and CouchDB pulls
+   them back. The two sides must agree again.
+5. A second replication in each direction must find nothing to do.
+"""
+
+import base64
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+def split_creds(url):
+    p = urllib.parse.urlsplit(url)
+    base = urllib.parse.urlunsplit((p.scheme, p.hostname + (f":{p.port}" if p.port else ""), "", "", ""))
+    auth = None
+    if p.username:
+        auth = base64.b64encode(f"{p.username}:{p.password}".encode()).decode()
+    return base, auth
+
+
+class Server:
+    def __init__(self, url):
+        self.base, self.auth = split_creds(url)
+
+    def req(self, method, path, body=None, ok=(200, 201, 202)):
+        data = None if body is None else json.dumps(body).encode()
+        r = urllib.request.Request(self.base + path, data=data, method=method)
+        r.add_header("Content-Type", "application/json")
+        r.add_header("Accept", "application/json")
+        if self.auth:
+            r.add_header("Authorization", "Basic " + self.auth)
+        try:
+            with urllib.request.urlopen(r, timeout=120) as resp:
+                status, text = resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            status, text = e.code, e.read()
+        v = json.loads(text) if text else None
+        if status not in ok:
+            raise RuntimeError(f"{method} {self.base}{path} -> {status} {v}")
+        return v
+
+    def get(self, path):
+        return self.req("GET", path)
+
+    def put(self, path, body):
+        return self.req("PUT", path, body)
+
+    def post(self, path, body):
+        return self.req("POST", path, body)
+
+
+def q(id_):
+    return urllib.parse.quote(id_, safe="")
+
+
+def snapshot(s, db):
+    """Every document id with its leaves (rev -> body or deleted), via open_revs=all."""
+    out = {}
+    for row in s.get(f"/{db}/_all_docs")["rows"]:
+        out[row["id"]] = None
+    # deleted documents do not show in _all_docs; the changes feed has them all
+    for row in s.get(f"/{db}/_changes?style=all_docs")["results"]:
+        out[row["id"]] = None
+    for id_ in sorted(out):
+        leaves = {}
+        for r in s.get(f"/{db}/{q(id_)}?open_revs=all&revs=true"):
+            d = r["ok"]
+            body = {k: v for k, v in d.items() if k not in ("_rev", "_revisions")}
+            leaves[d["_rev"]] = (body, d["_revisions"]["ids"][:5])
+        win = s.req("GET", f"/{db}/{q(id_)}?conflicts=true&deleted_conflicts=true", ok=(200, 404))
+        out[id_] = (leaves, win)
+    return out
+
+
+def compare(a, b, what):
+    if a == b:
+        print(f"  ok: {what}: {len(a)} documents agree")
+        return True
+    print(f"  MISMATCH: {what}")
+    for k in sorted(set(a) | set(b)):
+        if a.get(k) != b.get(k):
+            print(f"    {k}:\n      couch:  {a.get(k)}\n      lounge: {b.get(k)}")
+    return False
+
+
+def replicate(couch, source, target, **extra):
+    body = {"source": source, "target": target, **extra}
+    r = couch.post("/_replicate", body)
+    if not r.get("ok"):
+        raise RuntimeError(f"replication failed: {r}")
+    if r.get("no_changes"):
+        return 0, 0, True
+    # the history's first entry is this session's (with no_changes it would be an older one)
+    hist = (r.get("history") or [{}])[0]
+    if hist.get("session_id") != r.get("session_id"):
+        raise RuntimeError(f"unexpected replication history: {r}")
+    return hist.get("docs_written", 0), hist.get("doc_write_failures", 0), False
+
+
+def main():
+    if len(sys.argv) < 3:
+        print(__doc__)
+        return 2
+    couch_url, lounge_url = sys.argv[1], sys.argv[2]
+    lounge_from_couch = sys.argv[3] if len(sys.argv) > 3 else lounge_url
+    couch, lounge = Server(couch_url), Server(lounge_url)
+    # how the CouchDB server reaches itself, with the same credentials
+    cp = urllib.parse.urlsplit(couch_url)
+    local = f"http://{cp.username}:{cp.password}@127.0.0.1:5984" if cp.username else "http://127.0.0.1:5984"
+    print("couch: ", couch.get("/")["version"], " lounge:", lounge.get("/")["vendor"])
+    for s, db in ((couch, "interop_src"), (lounge, "interop_dst")):
+        s.req("DELETE", f"/{db}", ok=(200, 404))
+    couch.put("/interop_src", None)
+
+    # 1. a varied source
+    docs = [{"_id": f"plain{i}", "n": i, "f": i / 3, "s": "é" * i, "nested": {"a": [i, None, True]}} for i in range(20)]
+    docs += [{"_id": "with/slash", "v": 1}, {"_id": "ünïcode ✓", "v": 2}, {"_id": "_design/app", "views": {}}]
+    couch.post("/interop_src/_bulk_docs", {"docs": docs})
+    rev = couch.put("/interop_src/edited", {"v": 0})["rev"]
+    for v in range(1, 5):
+        rev = couch.put(f"/interop_src/edited?rev={rev}", {"v": v})["rev"]
+    rev = couch.put("/interop_src/gone", {"v": 0})["rev"]
+    couch.req("DELETE", f"/interop_src/gone?rev={rev}")
+    couch.post(
+        "/interop_src/_bulk_docs",
+        {
+            "new_edits": False,
+            "docs": [
+                {"_id": "conflicted", "_revisions": {"start": 2, "ids": ["b" * 32, "a" * 32]}, "side": "b"},
+                {"_id": "conflicted", "_revisions": {"start": 2, "ids": ["c" * 32, "a" * 32]}, "side": "c"},
+                {"_id": "conflicted", "_revisions": {"start": 3, "ids": ["e" * 32, "d" * 32, "a" * 32]}, "_deleted": True},
+            ],
+        },
+    )
+
+    # 2. CouchDB pushes to loungedb
+    written, failures, _ = replicate(couch, f"{local}/interop_src", f"{lounge_from_couch}/interop_dst", create_target=True)
+    pushed = written
+    print(f"push couch -> lounge: {written} written, {failures} failures")
+    ok = failures == 0
+    ok &= compare(snapshot(couch, "interop_src"), snapshot(lounge, "interop_dst"), "after push")
+
+    # 4. edits on loungedb, then CouchDB pulls them
+    d = lounge.get("/interop_dst/plain1")
+    lounge.put(f"/interop_dst/plain1?rev={d['_rev']}", {"n": 100, "edited_on": "lounge"})
+    d = lounge.get("/interop_dst/plain2")
+    lounge.req("DELETE", f"/interop_dst/plain2?rev={d['_rev']}")
+    lounge.put("/interop_dst/new_on_lounge", {"made": "here"})
+    lounge.post("/interop_dst/_bulk_docs", {"new_edits": False, "docs": [{"_id": "plain3", "_rev": "2-" + "f" * 32, "fork": True}]})
+    written, failures, _ = replicate(couch, f"{lounge_from_couch}/interop_dst", f"{local}/interop_src")
+    pulled = written
+    print(f"pull lounge -> couch: {written} written, {failures} failures")
+    ok &= failures == 0
+    ok &= compare(snapshot(couch, "interop_src"), snapshot(lounge, "interop_dst"), "after pull")
+
+    # 5. nothing left to do either way
+    # (CouchDB 3 carries docs_written over from the checkpoint: compare with the first round)
+    w1, _, nc1 = replicate(couch, f"{local}/interop_src", f"{lounge_from_couch}/interop_dst")
+    w2, _, nc2 = replicate(couch, f"{lounge_from_couch}/interop_dst", f"{local}/interop_src")
+    new1 = 0 if nc1 else w1 - pushed
+    new2 = 0 if nc2 else w2 - pulled
+    print(f"second round: {new1} and {new2} more written")
+    ok &= new1 == 0 and new2 == 0
+    print("INTEROP OK" if ok else "INTEROP FAILED")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
