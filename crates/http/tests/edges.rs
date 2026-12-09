@@ -280,3 +280,60 @@ async fn view_parameters() {
         .await;
     assert_eq!(v["rows"].as_array().unwrap().len(), 5);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn view_definitions_and_reduces() {
+    let t = T::new();
+    t.ok("PUT", "/db", None).await;
+    for (name, ddoc) in [
+        ("a", json!({"views": {"v": 3}})),
+        ("b", json!({"views": {"v": {"map": 3}}})),
+        ("c", json!({"views": {"v": {"map": "function(d){}", "reduce": 3}}})),
+        ("d", json!({"language": "query", "views": {"v": {"map": {}}}})),
+    ] {
+        t.ok("PUT", &format!("/db/_design/{name}"), Some(ddoc)).await;
+        let (s, v) = t.call("GET", &format!("/db/_design/{name}/_view/v"), None).await;
+        assert!(s >= 400, "{name}: {s} {v}");
+    }
+    t.ok(
+        "POST",
+        "/db/_bulk_docs",
+        Some(json!({"docs": [
+            {"_id": "1", "v": [1, 2], "s": {"sum": 3, "count": 2, "min": 1, "max": 2, "sumsqr": 5}, "a.b": 1, "big": 18446744073709551615u64},
+            {"_id": "2", "v": 3, "s": [4, 5], "a.b": 2, "big": 1},
+            {"_id": "3", "v": [], "s": 6, "a.b": 3, "big": 1},
+        ]})),
+    )
+    .await;
+    t.ok(
+        "PUT",
+        "/db/_design/r",
+        Some(json!({"views": {
+            "sum": {"map": "function(d){ emit(null, d.v); }", "reduce": "_sum"},
+            "stats": {"map": "function(d){ emit(null, d.s); }", "reduce": "_stats"},
+            "bad": {"map": "function(d){ emit(null, 'x'); }", "reduce": "_sum"},
+            "ubig": {"map": "function(d){ emit(null, d.big); }", "reduce": "_sum"}
+        }})),
+    )
+    .await;
+    let v = t.ok("GET", "/db/_design/r/_view/sum", None).await;
+    // a number adds to an array's first element (couch_query_servers sum)
+    assert_eq!(v["rows"][0]["value"], json!([4, 2]));
+    let v = t.ok("GET", "/db/_design/r/_view/stats", None).await;
+    assert_eq!(v["rows"][0]["value"]["count"], 5);
+    assert_eq!(v["rows"][0]["value"]["sum"], 18);
+    let (s, _) = t.call("GET", "/db/_design/r/_view/bad", None).await;
+    assert!(s >= 400);
+    t.ok("GET", "/db/_design/r/_view/ubig", None).await;
+    // a query index over a field whose name has a dot, escaped
+    t.ok(
+        "POST",
+        "/db/_index",
+        Some(json!({"index": {"fields": ["a\\.b"]}, "name": "ab"})),
+    )
+    .await;
+    let v = t
+        .ok("POST", "/db/_find", Some(json!({"selector": {"a\\.b": {"$gt": 1}}})))
+        .await;
+    assert_eq!(v["docs"].as_array().unwrap().len(), 2, "{v}");
+}

@@ -15,6 +15,7 @@ base64 = "0.22"
 percent-encoding = "2"
 
 [dev-dependencies]
+tokio = { workspace = true }
 
 [lints]
 workspace = true
