@@ -51,7 +51,13 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_purged_infos"] => only(&req, &[Method::GET], || purged_infos(&h)),
                 ["_design", name] => doc_req(couch, &h, &format!("_design/{name}"), &req),
                 ["_local", name] => doc_req(couch, &h, &format!("_local/{name}"), &req),
-                [special, ..] if special.starts_with('_') && !matches!(*special, "_design" | "_local") => {
+                // an id sent as one encoded segment (_design%2Ffoo) is a document
+                [special, ..]
+                    if special.starts_with('_')
+                        && !matches!(*special, "_design" | "_local")
+                        && !special.starts_with("_design/")
+                        && !special.starts_with("_local/") =>
+                {
                     Err(ApiError::not_found(format!("unsupported endpoint {special}")))
                 }
                 [id] => doc_req(couch, &h, id, &req),

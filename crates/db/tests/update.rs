@@ -344,6 +344,15 @@ fn open_options() {
 }
 
 #[test]
+fn revision_paths_must_fit_their_start() {
+    let db = Database::in_memory("t").unwrap();
+    let r = replicate(&db, r#"{"_id":"a","_revisions":{"start":1,"ids":["b","a"]}}"#);
+    assert!(matches!(r, Err(Error::DocValidation(_))));
+    // but a _local checkpoint's 0-based revisions parse
+    assert!(Doc::from_json(j(r#"{"_id":"_local/x","_revisions":{"start":0,"ids":["1"]}}"#)).is_ok());
+}
+
+#[test]
 fn files_persist() {
     let dir = std::env::temp_dir().join(format!("lounge-db-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

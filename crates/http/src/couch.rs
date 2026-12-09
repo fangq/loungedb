@@ -23,6 +23,8 @@ pub struct Config {
     pub max_document_size: usize,
     /// `[chttpd] max_http_request_size`.
     pub max_http_request_size: usize,
+    /// Log each request (method, path, status, time) to stderr.
+    pub log_requests: bool,
 }
 
 impl Default for Config {
@@ -32,6 +34,7 @@ impl Default for Config {
             admins: Vec::new(),
             max_document_size: 8_000_000,
             max_http_request_size: 256 << 20,
+            log_requests: false,
         }
     }
 }
@@ -46,6 +49,8 @@ pub struct DbHandle {
 pub struct Couch {
     pub config: Config,
     pub uuid: String,
+    /// Signs session cookies (`[chttpd_auth] secret`).
+    pub secret: String,
     dbs: Mutex<HashMap<String, Arc<DbHandle>>>,
     counter: AtomicU64,
 }
@@ -100,24 +105,30 @@ impl Couch {
         let couch = Couch {
             config,
             uuid: String::new(),
+            secret: String::new(),
             dbs: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
         };
-        let uuid = match &couch.config.data_dir {
-            Some(dir) => {
-                let p = dir.join(".server_uuid");
-                match std::fs::read_to_string(&p) {
-                    Ok(u) if u.trim().len() == 32 => u.trim().to_string(),
-                    _ => {
-                        let u = couch.new_uuid();
-                        std::fs::write(&p, &u)?;
-                        u
+        // kept in the data directory, so they survive restarts
+        let persistent = |file: &str| -> std::io::Result<String> {
+            match &couch.config.data_dir {
+                Some(dir) => {
+                    let p = dir.join(file);
+                    match std::fs::read_to_string(&p) {
+                        Ok(u) if u.trim().len() == 32 => Ok(u.trim().to_string()),
+                        _ => {
+                            let u = couch.new_uuid();
+                            std::fs::write(&p, &u)?;
+                            Ok(u)
+                        }
                     }
                 }
+                None => Ok(couch.new_uuid()),
             }
-            None => couch.new_uuid(),
         };
-        Ok(Arc::new(Couch { uuid, ..couch }))
+        let uuid = persistent(".server_uuid")?;
+        let secret = persistent(".secret")?;
+        Ok(Arc::new(Couch { uuid, secret, ..couch }))
     }
 
     /// A server with everything in memory, for tests.

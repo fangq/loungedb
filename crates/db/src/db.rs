@@ -247,6 +247,12 @@ impl Database {
                 )));
                 continue;
             }
+            if doc.revs.ids.len() as u64 > doc.revs.start {
+                results[i] = Some(Err(Error::DocValidation(
+                    "_revisions.start is less than the number of ids.".into(),
+                )));
+                continue;
+            }
             if !opts.new_edits && doc.revs.ids.is_empty() {
                 results[i] = Some(Err(Error::BadRequest("new_edits=false needs a _rev".into())));
                 continue;

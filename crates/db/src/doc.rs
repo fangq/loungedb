@@ -160,11 +160,7 @@ fn parse_revisions(v: &JValue) -> Result<Revs, Error> {
     if out.is_empty() {
         return Err(Error::DocValidation("_revisions.ids is empty.".into()));
     }
-    if out.len() as u64 > start {
-        return Err(Error::DocValidation(
-            "_revisions.start is less than the number of ids.".into(),
-        ));
-    }
+    // _local documents have start 0 with one id: update_docs checks start against the ids
     Ok(Revs { start, ids: out })
 }
 
@@ -218,7 +214,6 @@ mod tests {
                 r#"{"_revisions":{"start":1,"ids":["zz7fa2381192822767f010b95b45325b"]}}"#,
                 "doc_validation",
             ),
-            (r#"{"_revisions":{"start":1,"ids":["a","b"]}}"#, "doc_validation"),
         ];
         for (t, err) in cases {
             assert_eq!(Doc::from_json(j(t)).unwrap_err().error(), err, "{t}");

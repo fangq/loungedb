@@ -162,6 +162,11 @@ async fn documents() {
     let (s, v) = t.put("/db/_design/foo", json!({"views":{}})).await;
     assert_eq!((s, v["id"].as_str()), (201, Some("_design/foo")));
     assert_eq!(t.get("/db/_design/foo").await.1["_id"], "_design/foo");
+    assert_eq!(
+        t.get("/db/_design%2Ffoo").await.1["_id"],
+        "_design/foo",
+        "an encoded slash"
+    );
     let (_, info) = t.get("/db").await;
     assert_eq!(
         (info["doc_count"].as_i64(), info["doc_del_count"].as_i64()),
@@ -345,4 +350,54 @@ async fn basic_auth_with_admins() {
     assert_eq!(t.call("GET", "/db", None, &[bad]).await.0, 401);
     let (_, v, _) = t.call("GET", "/_session", None, &[good]).await;
     assert_eq!(v["userCtx"], json!({"name": "adm", "roles": ["_admin"]}));
+}
+
+#[tokio::test]
+async fn cookie_sessions() {
+    let couch = Couch::new(lounge_http::Config {
+        admins: vec![("adm".into(), "pass".into())],
+        ..Default::default()
+    })
+    .unwrap();
+    let t = T { app: router(couch) };
+    // the replicator logs in with a form; others with JSON
+    let req = Request::builder()
+        .method("POST")
+        .uri("/_session")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("name=adm&password=pass"))
+        .unwrap();
+    let resp = t.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let set = resp.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+    assert!(
+        set.starts_with("AuthSession=") && set.contains("Path=/") && set.contains("HttpOnly"),
+        "{set}"
+    );
+    let cookie = set.split(';').next().unwrap().to_string();
+    let (s, v, _) = t
+        .call("POST", "/_session", Some(json!({"name":"adm","password":"pass"})), &[])
+        .await;
+    assert_eq!((s, v), (200, json!({"ok":true,"name":"adm","roles":["_admin"]})));
+    assert_eq!(
+        t.call("POST", "/_session", Some(json!({"name":"adm","password":"no"})), &[])
+            .await
+            .0,
+        401
+    );
+    // the cookie authenticates
+    assert_eq!(t.call("PUT", "/db", None, &[("cookie", &cookie)]).await.0, 201);
+    let (_, v, _) = t.call("GET", "/_session", None, &[("cookie", &cookie)]).await;
+    assert_eq!(v["userCtx"]["name"], "adm");
+    assert_eq!(v["info"]["authenticated"], "cookie");
+    // a forged one does not
+    assert_eq!(
+        t.call("GET", "/db", None, &[("cookie", "AuthSession=YWRtOjA6eHh4")])
+            .await
+            .0,
+        401
+    );
+    let (s, _, h) = t.call("DELETE", "/_session", None, &[]).await;
+    assert_eq!(s, 200);
+    assert!(h.get("set-cookie").unwrap().to_str().unwrap().contains("Max-Age=0"));
 }

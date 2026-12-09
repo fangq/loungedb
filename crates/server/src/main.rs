@@ -1,7 +1,7 @@
 //! The loungedb server.
 //!
 //! ```text
-//! loungedb [--data DIR] [--bind ADDR] [--admin NAME:PASSWORD]...
+//! loungedb [--data DIR] [--bind ADDR] [--admin NAME:PASSWORD]... [--log]
 //! ```
 //!
 //! Defaults: `--data ./data`, `--bind 127.0.0.1:5984`. Admins also come from
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use lounge_http::{router, Config, Couch};
 
-const USAGE: &str = "usage: loungedb [--data DIR] [--bind ADDR] [--admin NAME:PASSWORD]...";
+const USAGE: &str = "usage: loungedb [--data DIR] [--bind ADDR] [--admin NAME:PASSWORD]... [--log]";
 
 fn parse_admin(s: &str) -> Result<(String, String), String> {
     match s.split_once(':') {
@@ -40,6 +40,7 @@ fn parse_args() -> Result<(Config, SocketAddr), String> {
             "--data" => config.data_dir = Some(PathBuf::from(value()?)),
             "--bind" => bind = value()?.parse().map_err(|e| format!("bad --bind: {e}"))?,
             "--admin" => config.admins.push(parse_admin(&value()?)?),
+            "--log" => config.log_requests = true,
             "-h" | "--help" => return Err(USAGE.into()),
             "-V" | "--version" => return Err(format!("loungedb {}", env!("CARGO_PKG_VERSION"))),
             _ => return Err(format!("unknown argument {a}\n{USAGE}")),
@@ -82,6 +83,10 @@ async fn main() {
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
+    // no Nagle delay: small request/response pairs (_revs_diff, _bulk_get) would wait ~40ms
+    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     if let Err(e) = axum::serve(listener, router(couch))
         .with_graceful_shutdown(shutdown)
         .await
