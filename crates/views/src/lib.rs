@@ -6,7 +6,7 @@ pub mod index;
 pub mod query;
 pub mod reduce;
 
-pub use index::{cleanup, field_path, field_value, info, live_signatures, Map, Meta, ViewDef, ViewIndex};
+pub use index::{cleanup, field_path, field_value, info, live_signatures, push_doc_id, Map, Meta, ViewDef, ViewIndex};
 pub use query::{result_json, Row, Update, ViewQuery, ViewResult};
 pub use reduce::Reduce;
 

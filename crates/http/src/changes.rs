@@ -28,6 +28,16 @@ enum Filter {
     None,
     DocIds(Vec<String>),
     Design,
+    /// `_selector`: Mango.
+    Selector(lounge_mango::Selector),
+    /// A design document's filter function (or, for `_view`, a map function: the document
+    /// passes when it emits). With the design document, for `require`.
+    Js {
+        ddoc: String,
+        src: String,
+        map: bool,
+        req: String,
+    },
 }
 
 /// A `_changes` request's arguments.
@@ -94,7 +104,62 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
             }
         }
         Some("_design") => Filter::Design,
-        Some(f) => return Err(ApiError::bad_request(format!("filter `{f}` is not supported yet"))),
+        Some("_selector") => match body.get("selector") {
+            Some(sel) => Filter::Selector(crate::find::selector_of(sel)?),
+            None => return Err(ApiError::bad_request("Selector must be specified in POST payload")),
+        },
+        Some("_view") => {
+            let v = req
+                .param("view")
+                .ok_or_else(|| ApiError::bad_request("`view` filter parameter is not provided."))?;
+            let (d, name) = v
+                .split_once('/')
+                .ok_or_else(|| ApiError::bad_request("`view` must be of the form `designname/viewname`"))?;
+            let ddoc =
+                h.db.open_doc(&format!("_design/{d}"), &lounge_db::OpenOptions::default())
+                    .map_err(|_| ApiError::not_found(format!("missing design document _design/{d}")))?;
+            let src = ddoc
+                .get("views")
+                .and_then(|vs| vs.get(name))
+                .and_then(|x| x.get("map"))
+                .and_then(JValue::as_str);
+            let src = src
+                .ok_or_else(|| ApiError::not_found(format!("missing view {name} in _design/{d}")))?
+                .to_string();
+            Filter::Js {
+                ddoc: to_json(&JValue::Object(ddoc)),
+                src,
+                map: true,
+                req: String::new(),
+            }
+        }
+        Some(f) => {
+            let (d, name) = f
+                .split_once('/')
+                .ok_or_else(|| ApiError::bad_request("`filter` must be of the form `designname/filtername`"))?;
+            let ddoc =
+                h.db.open_doc(&format!("_design/{d}"), &lounge_db::OpenOptions::default())
+                    .map_err(|_| ApiError::not_found(format!("missing design document _design/{d}")))?;
+            let src = ddoc.get("filters").and_then(|fs| fs.get(name)).and_then(JValue::as_str);
+            let src = src
+                .ok_or_else(|| ApiError::not_found(format!("missing json key: {name}")))?
+                .to_string();
+            // the request object a filter sees: query parameters (and the body, when there is one)
+            let mut query = Object::new();
+            for (k, v) in &req.query {
+                query.insert(k.as_str().into(), JValue::Str(v.as_str().into()));
+            }
+            let mut r = Object::new();
+            r.insert("query".into(), JValue::Object(query));
+            r.insert("body".into(), JValue::Object(body.clone()));
+            r.insert("method".into(), JValue::Str(req.method.as_str().into()));
+            Filter::Js {
+                ddoc: to_json(&JValue::Object(ddoc)),
+                src,
+                map: false,
+                req: to_json(&JValue::Object(r)),
+            }
+        }
     };
     let ms = |name: &str| -> Result<Option<Duration>, ApiError> {
         match req.param(name) {
@@ -131,6 +196,17 @@ struct Batch {
 fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiError> {
     let mut found = Vec::new();
     let mut last_seen = since;
+    // a filter function's context, for this batch
+    let js = match &a.filter {
+        Filter::Js { ddoc, src, .. } => {
+            let js = lounge_js::Js::with_defaults().map_err(js_error)?;
+            js.set_ddoc(ddoc).map_err(js_error)?;
+            let f = js.compile(src).map_err(js_error)?;
+            Some((js, f))
+        }
+        _ => None,
+    };
+    let mut failed = None;
     let update_seq =
         h.db.changes(if a.descending { 0 } else { since }, a.descending, a.style, &mut |c| {
             if (found.len() as u64) >= limit {
@@ -141,12 +217,55 @@ fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiE
                 Filter::None => true,
                 Filter::DocIds(ids) => ids.contains(&c.id),
                 Filter::Design => c.id.starts_with("_design/"),
+                Filter::Selector(sel) => {
+                    let rev = c.revs.first().cloned();
+                    match h.db.open_doc(
+                        &c.id,
+                        &lounge_db::OpenOptions {
+                            rev,
+                            ..Default::default()
+                        },
+                    ) {
+                        Ok(d) => sel.matches(&JValue::Object(d)),
+                        Err(_) => false,
+                    }
+                }
+                Filter::Js { map, req, .. } => {
+                    let (js, f) = js.as_ref().expect("compiled");
+                    let rev = c.revs.first().cloned();
+                    let doc = match h.db.open_doc(
+                        &c.id,
+                        &lounge_db::OpenOptions {
+                            rev,
+                            ..Default::default()
+                        },
+                    ) {
+                        Ok(d) => to_json(&JValue::Object(d)),
+                        Err(_) => return true,
+                    };
+                    let r = if *map {
+                        js.map(&[*f], &doc)
+                            .map(|v| v.first().is_some_and(|x| x.as_ref().is_ok_and(|rows| !rows.is_empty())))
+                    } else {
+                        js.filter(*f, &doc, req)
+                    };
+                    match r {
+                        Ok(b) => b,
+                        Err(e) => {
+                            failed = Some(js_error(e));
+                            return false;
+                        }
+                    }
+                }
             };
             if keep {
                 found.push(c);
             }
             true
         })?;
+    if let Some(e) = failed {
+        return Err(e);
+    }
     let limited = (found.len() as u64) >= limit;
     let last_seq = if a.descending {
         found.last().map_or(0, |c| c.seq)
@@ -189,6 +308,10 @@ fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiE
         last_seq,
         pending,
     })
+}
+
+fn js_error(e: lounge_js::Error) -> ApiError {
+    ApiError::new(500, "os_process_error", e.to_string())
 }
 
 fn to_json(v: &JValue) -> String {

@@ -12,6 +12,7 @@ lounge-bjdata.workspace = true
 lounge-collate.workspace = true
 lounge-db.workspace = true
 lounge-js.workspace = true
+lounge-mango.workspace = true
 lounge-storage.workspace = true
 lounge-revtree.workspace = true
 serde_json.workspace = true

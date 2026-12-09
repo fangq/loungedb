@@ -8,6 +8,7 @@ mod api;
 mod auth;
 mod changes;
 pub mod couch;
+mod find;
 mod multipart;
 mod ndarray;
 mod util;

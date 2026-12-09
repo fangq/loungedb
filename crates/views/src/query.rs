@@ -40,6 +40,9 @@ pub struct ViewQuery {
     pub group: bool,
     pub group_level: Option<u64>,
     pub update: Update,
+    /// Bounds on the row keys after the view's prefix (collation sort key, doc id, counter),
+    /// instead of the key bounds; for Mango's composite-key ranges.
+    pub raw_bounds: Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)>,
 }
 
 impl Default for ViewQuery {
@@ -60,6 +63,7 @@ impl Default for ViewQuery {
             group: false,
             group_level: None,
             update: Update::True,
+            raw_bounds: None,
         }
     }
 }
@@ -94,6 +98,19 @@ const COUNTER_MAX: [u8; 4] = [0xFF; 4];
 impl ViewIndex {
     /// The storage bounds of one key range of a view, in ascending storage order.
     fn bounds(&self, prefix: &[u8], q: &ViewQuery) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+        if let Some((lo, hi)) = &q.raw_bounds {
+            let with = |b: &Bound<Vec<u8>>, open: Bound<Vec<u8>>| match b {
+                Bound::Included(v) => Bound::Included([prefix, v].concat()),
+                Bound::Excluded(v) => Bound::Excluded([prefix, v].concat()),
+                Bound::Unbounded => open,
+            };
+            let mut top = prefix.to_vec();
+            top.push(0xFF);
+            return (
+                with(lo, Bound::Included(prefix.to_vec())),
+                with(hi, Bound::Excluded(top)),
+            );
+        }
         let with = |key: &JValue, docid: Option<&str>, tail: &[u8]| {
             let mut b = prefix.to_vec();
             write_sort_key(key, self.collation, &mut b);

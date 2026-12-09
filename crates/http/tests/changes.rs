@@ -85,7 +85,11 @@ async fn normal_feed() {
     assert_eq!(v["results"][2]["doc"]["_deleted"], true);
     assert_eq!(v["results"][0]["doc"]["n"], 1);
     assert_eq!(call(&app, "GET", "/db/_changes?feed=bogus", None).await.0, 400);
-    assert_eq!(call(&app, "GET", "/db/_changes?filter=app/f", None).await.0, 400);
+    assert_eq!(
+        call(&app, "GET", "/db/_changes?filter=app/f", None).await.0,
+        404,
+        "no such design document"
+    );
 }
 
 #[tokio::test]

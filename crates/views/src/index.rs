@@ -30,16 +30,16 @@ pub const META: Table = Table("view_meta");
 const BATCH: usize = 500;
 
 /// How a view's rows are made.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Map {
     /// A JavaScript map function.
     Js(String),
     /// Mango's json indexes: the key is the list of these fields' values, for documents that
-    /// have them all.
-    Fields(Vec<Vec<String>>),
+    /// have them all (and match the partial filter, when there is one).
+    Fields(Vec<Vec<String>>, Option<lounge_mango::Selector>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ViewDef {
     pub name: String,
     pub map: Map,
@@ -122,7 +122,11 @@ impl ViewIndex {
                             )))
                         }
                     };
-                    Map::Fields(fields)
+                    let partial = match m.get("partial_filter_selector") {
+                        Some(sel) => Some(lounge_mango::Selector::parse(sel).map_err(|e| Error::BadRequest(e.0))?),
+                        None => None,
+                    };
+                    Map::Fields(fields, partial)
                 }
                 (_, Some(JValue::Str(src))) => Map::Js(src.to_string()),
                 _ => return Err(Error::BadRequest(format!("View {name} must have a map function"))),
@@ -293,7 +297,7 @@ fn decode_keys(b: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// The document id as it ends a row key: escaped (0 as 0 255) and terminated (0 1).
-pub(crate) fn push_doc_id(out: &mut Vec<u8>, id: &str) {
+pub fn push_doc_id(out: &mut Vec<u8>, id: &str) {
     for &b in id.as_bytes() {
         out.push(b);
         if b == 0 {
@@ -392,9 +396,10 @@ impl ViewIndex {
         let mut js_views = Vec::new();
         for (i, v) in self.views.iter().enumerate() {
             match &v.map {
-                Map::Fields(fields) => {
+                Map::Fields(fields, partial) => {
                     let vals: Option<Vec<JValue>> = fields.iter().map(|p| field_value(doc, p).cloned()).collect();
-                    if let Some(vals) = vals {
+                    let admitted = partial.as_ref().is_none_or(|s| s.matches(&JValue::Object(doc.clone())));
+                    if let (Some(vals), true) = (vals, admitted) {
                         out[i].push((JValue::Array(vals), JValue::Null));
                     }
                 }
@@ -453,7 +458,7 @@ impl ViewIndex {
             for v in &self.views {
                 ids.push(match &v.map {
                     Map::Js(src) => Some(js.compile(src)?),
-                    Map::Fields(_) => None,
+                    Map::Fields(..) => None,
                 });
             }
             Some((js, ids))
