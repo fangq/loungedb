@@ -69,6 +69,9 @@ pub struct Couch {
     pub replicator: lounge_replicator::Scheduler,
     /// This server, for tasks that outlive a request.
     pub(crate) me: std::sync::Weak<Couch>,
+    /// `/_node/_local/_config` (made on first use).
+    pub(crate) node_config: crate::node::NodeConfig,
+    started: std::time::Instant,
 }
 
 /// `couch_db:validate_dbname/1`: a letter first, then a-z 0-9 _ $ ( ) + - /; or one of the
@@ -128,6 +131,8 @@ impl Couch {
             vdus: Mutex::new(HashMap::new()),
             replicator: lounge_replicator::Scheduler::new(),
             me: std::sync::Weak::new(),
+            node_config: crate::node::NodeConfig(Mutex::new(None)),
+            started: std::time::Instant::now(),
         };
         // kept in the data directory, so they survive restarts
         let persistent = |file: &str| -> std::io::Result<String> {
@@ -247,6 +252,16 @@ impl Couch {
         names.sort();
         names.dedup();
         names
+    }
+
+    /// How many databases are open.
+    pub fn open_count(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Seconds since the server started.
+    pub fn uptime(&self) -> u64 {
+        self.started.elapsed().as_secs()
     }
 
     /// The size of a database's file (0 in memory).

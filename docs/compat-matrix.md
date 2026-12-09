@@ -11,13 +11,13 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `GET /_up` | 3 | done | chttpd_misc |
 | `GET /_uuids` | 3 | done | chttpd_misc |
 | `GET /_all_dbs` | 3 | done | chttpd_misc |
-| `GET/POST /_dbs_info` | 3 | todo | chttpd_misc |
+| `GET/POST /_dbs_info` | 3 | done | chttpd_misc |
 | `/_session` (admins and `_users`, cookie + Basic) | 6 | done | chttpd_auth |
 | `POST /_replicate` (one-shot, continuous, cancel; doc_ids, selector, filter + query_params, create_target, since_seq) | 6 | done | couch_replicator_httpd |
 | `/_scheduler/jobs`, `/_scheduler/docs`, `_replicator` documents | 6 | done | couch_replicator_httpd, doc_processor |
 | `/_active_tasks` | 6 | done (replications) | chttpd_misc |
 | `/_db_updates` | 6 | todo | global_changes |
-| `/_node/{node}/_config`, `_stats`, `_system`, `_prometheus` | 6 | todo | chttpd_node |
+| `/_node/{node}/_config` (GET/PUT/DELETE; startup settings apply on restart), `_stats`, `_system` (minimal), `/_membership` | 6 | partial (no `_prometheus`) | chttpd_node |
 | `/_utils` (Fauxton) | – | won't (yet) | |
 | `/_membership`, `/_cluster_setup`, `/_reshard` | 8 | won't (yet) | mem3, setup |
 | `/_search_analyze`, `/_nouveau_analyze` | – | won't (yet) | |
@@ -50,7 +50,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 |---|---|---|---|
 | `GET /{db}/{doc}` (rev, revs, revs_info, open_revs, conflicts, deleted_conflicts, latest, local_seq, meta, atts_since, attachments) | 3 | done | db_doc_req 1210 |
 | `PUT /{db}/{doc}` (JSON and multipart/related, new_edits) | 3 | done | 1340 |
-| `DELETE`, `COPY` | 3 | partial (no COPY) | 1199, 1421 |
+| `DELETE`, `COPY` | 3 | done | 1199, 1421 |
 | `/{db}/{doc}/{att}` GET (Range), PUT, DELETE | 3 | done (single ranges) | db_attachment_req 1860, 1978 |
 | `/{db}/_local/{id}` | 3 | done | 1120-1126 |
 | `/{db}/_design/{ddoc}` | 5 | done | 1113 |

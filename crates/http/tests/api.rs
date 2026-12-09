@@ -421,3 +421,99 @@ async fn jdata_payloads_do_not_count_against_the_size_limit() {
     let (s, v) = t.put("/db/str", json!({"s": tile})).await;
     assert_eq!((s, v["error"].as_str()), (413, Some("document_too_large")));
 }
+
+#[tokio::test]
+async fn copy_documents() {
+    let t = T::new();
+    t.put("/db", json!(null)).await;
+    let (_, v) = t
+        .put(
+            "/db/src",
+            json!({"a": 1, "_attachments": {"t.txt": {"content_type": "text/plain", "data": "aGk="}}}),
+        )
+        .await;
+    let rev1 = v["rev"].as_str().unwrap().to_string();
+    t.put(
+        &format!("/db/src?rev={rev1}"),
+        json!({"a": 2, "_attachments": {"t.txt": {"stub": true}}}),
+    )
+    .await;
+    let (s, v, h) = t.call("COPY", "/db/src", None, &[("destination", "dst")]).await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(v["id"], "dst");
+    assert!(h.get("etag").is_some());
+    let (_, d) = t.get("/db/dst?attachments=true").await;
+    assert_eq!(
+        (d["a"].clone(), d["_attachments"]["t.txt"]["data"].clone()),
+        (json!(2), json!("aGk="))
+    );
+    // an older revision, over an existing target (which needs its rev)
+    let (s, _, _) = t
+        .call("COPY", &format!("/db/src?rev={rev1}"), None, &[("destination", "dst")])
+        .await;
+    assert_eq!(s, 409);
+    let (_, d) = t.get("/db/dst").await;
+    let dest = format!("dst?rev={}", d["_rev"].as_str().unwrap());
+    let (s, _, _) = t
+        .call("COPY", &format!("/db/src?rev={rev1}"), None, &[("destination", &dest)])
+        .await;
+    assert_eq!(s, 201);
+    assert_eq!(t.get("/db/dst").await.1["a"], 1);
+    // no destination, or an absolute one; a missing source
+    assert_eq!(t.call("COPY", "/db/src", None, &[]).await.0, 400);
+    assert_eq!(
+        t.call("COPY", "/db/src", None, &[("destination", "http://x/db/y")])
+            .await
+            .0,
+        400
+    );
+    assert_eq!(t.call("COPY", "/db/nope", None, &[("destination", "z")]).await.0, 404);
+}
+
+#[tokio::test]
+async fn node_and_dbs_info() {
+    let t = T::new();
+    t.put("/a", json!(null)).await;
+    t.put("/b", json!(null)).await;
+    t.put("/a/x", json!({})).await;
+    let (s, v) = t.post("/_dbs_info", json!({"keys": ["a", "nope"]})).await;
+    assert_eq!(s, 200);
+    assert_eq!(v[0]["info"]["doc_count"], 1);
+    assert_eq!(v[1], json!({"key": "nope", "error": "not_found"}));
+    let (_, v) = t.get("/_dbs_info?limit=1&skip=1").await;
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_eq!(v[0]["key"], "b");
+    let (_, v) = t.get("/_dbs_info?descending=true").await;
+    assert_eq!(v[0]["key"], "b");
+    assert_eq!(t.post("/_dbs_info", json!({})).await.0, 400);
+    assert_eq!(t.call("PUT", "/_dbs_info", None, &[]).await.0, 405);
+    // the node
+    assert_eq!(t.get("/_node/_local").await.1["name"], "loungedb@localhost");
+    assert_eq!(t.get("/_node/other").await.0, 404);
+    let (s, cfg) = t.get("/_node/_local/_config").await;
+    assert_eq!(s, 200);
+    assert_eq!(cfg["couchdb"]["max_document_size"], "8000000");
+    assert_eq!(
+        t.get("/_node/loungedb@localhost/_config/couchdb/max_document_size")
+            .await
+            .1,
+        "8000000"
+    );
+    let (s, old) = t.put("/_node/_local/_config/x/y", json!("1")).await;
+    assert_eq!((s, old), (200, json!("")));
+    assert_eq!(t.get("/_node/_local/_config/x").await.1, json!({"y": "1"}));
+    assert_eq!(t.put("/_node/_local/_config/x/y", json!("2")).await.1, "1");
+    assert_eq!(t.delete("/_node/_local/_config/x/y").await, (200, json!("2")));
+    assert_eq!(t.delete("/_node/_local/_config/x/y").await.0, 404);
+    assert_eq!(t.get("/_node/_local/_config/x/y").await.0, 404);
+    assert_eq!(t.put("/_node/_local/_config/x/y", json!(3)).await.0, 400);
+    assert_eq!(t.post("/_node/_local/_config", json!({})).await.0, 405);
+    assert_eq!(t.get("/_node/_local/_config/nosection").await.1, json!({}));
+    let (_, st) = t.get("/_node/_local/_stats").await;
+    assert_eq!(st["couchdb"]["open_databases"]["value"], 2);
+    assert!(t.get("/_node/_local/_system").await.1["uptime"].is_number());
+    assert_eq!(t.post("/_node/_local/_restart", json!({})).await.0, 501);
+    assert_eq!(t.get("/_node/_local/nope").await.0, 404);
+    let (_, m) = t.get("/_membership").await;
+    assert_eq!(m["all_nodes"], json!(["loungedb@localhost"]));
+}

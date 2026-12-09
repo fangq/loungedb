@@ -12,6 +12,7 @@ pub mod couch;
 mod find;
 mod multipart;
 mod ndarray;
+mod node;
 mod replicate;
 mod util;
 mod views;

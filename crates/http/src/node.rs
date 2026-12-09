@@ -1,0 +1,204 @@
+//! Node endpoints: `/_node/{node}/_config` (`chttpd_node`), `_stats`, `_system`,
+//! `/_membership`, and `/_dbs_info`.
+//!
+//! The configuration is the server's settings as ini sections, plus whatever has been PUT
+//! since; values that the server reads at startup only take effect on a restart.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use axum::http::Method;
+use lounge_jvalue::{JValue, Object};
+
+use crate::access;
+use crate::api::db_info;
+use crate::couch::Couch;
+use crate::util::{json, obj, s, ApiError, ApiResult, Req};
+
+/// This node's name.
+pub const NODE: &str = "loungedb@localhost";
+
+/// Sections of key/value settings.
+pub type Ini = BTreeMap<String, BTreeMap<String, String>>;
+
+/// The settings a server starts with, as CouchDB's ini sections show them.
+pub fn initial(couch: &Couch) -> Ini {
+    let c = &couch.config;
+    let mut ini = Ini::new();
+    let mut set = |sec: &str, k: &str, v: String| {
+        ini.entry(sec.to_string()).or_default().insert(k.to_string(), v);
+    };
+    set("couchdb", "max_document_size", c.max_document_size.to_string());
+    set("couchdb", "uuid", couch.uuid.clone());
+    set("couchdb", "default_security", "admin_only".into());
+    if let Some(d) = &c.data_dir {
+        set("couchdb", "database_dir", d.display().to_string());
+    }
+    set("chttpd", "max_http_request_size", c.max_http_request_size.to_string());
+    set("chttpd", "require_valid_user", c.require_valid_user.to_string());
+    set("chttpd_auth", "iterations", c.iterations.to_string());
+    set("chttpd_auth", "public_fields", c.public_fields.join(", "));
+    set("chttpd_auth", "timeout", "600".into());
+    set("couch_httpd_auth", "authentication_db", "_users".into());
+    set("log", "level", if c.log_requests { "info" } else { "notice" }.into());
+    for (name, pw) in &c.admins {
+        // as CouchDB shows them once hashed: never the clear text
+        let shown = if pw.starts_with("-pbkdf2") || pw.starts_with("-hashed-") {
+            pw.clone()
+        } else {
+            "-hashed-".into()
+        };
+        set("admins", name, shown);
+    }
+    ini
+}
+
+/// The runtime configuration.
+pub struct NodeConfig(pub Mutex<Option<Ini>>);
+
+fn with_ini<T>(couch: &Couch, f: impl FnOnce(&mut Ini) -> T) -> T {
+    let mut g = couch.node_config.0.lock().expect("config lock");
+    if g.is_none() {
+        *g = Some(initial(couch));
+    }
+    f(g.as_mut().expect("set"))
+}
+
+fn section_json(sec: &BTreeMap<String, String>) -> JValue {
+    let mut o = Object::new();
+    for (k, v) in sec {
+        o.insert(k.as_str().into(), s(v));
+    }
+    JValue::Object(o)
+}
+
+/// `/_node/{node}/...`.
+pub fn node(couch: &Couch, rest: &[&str], req: &Req) -> ApiResult {
+    let Some((name, rest)) = rest.split_first() else {
+        return Err(ApiError::not_found("missing node name"));
+    };
+    if *name != "_local" && *name != NODE {
+        return Err(ApiError::not_found(format!("Node `{name}` does not exist")));
+    }
+    if rest.is_empty() {
+        return Ok(json(200, &obj(vec![("name", s(NODE))])));
+    }
+    access::check_server_admin(req)?;
+    match rest {
+        ["_config", path @ ..] => config(couch, path, req),
+        ["_stats", ..] => Ok(json(
+            200,
+            &obj(vec![(
+                "couchdb",
+                obj(vec![(
+                    "open_databases",
+                    obj(vec![
+                        ("value", JValue::Int(couch.open_count() as i64)),
+                        ("type", s("counter")),
+                        ("desc", s("number of open databases")),
+                    ]),
+                )]),
+            )]),
+        )),
+        ["_system"] => Ok(json(
+            200,
+            &obj(vec![
+                ("uptime", JValue::Int(couch.uptime() as i64)),
+                ("process_count", JValue::Int(1)),
+                ("message_queues", obj(vec![])),
+            ]),
+        )),
+        ["_restart"] => Err(ApiError::new(
+            501,
+            "not_implemented",
+            "loungedb restarts by its process manager",
+        )),
+        _ => Err(ApiError::not_found("unknown node endpoint")),
+    }
+}
+
+fn config(couch: &Couch, path: &[&str], req: &Req) -> ApiResult {
+    match (req.method.clone(), path) {
+        (Method::GET | Method::HEAD, []) => with_ini(couch, |ini| {
+            let mut o = Object::new();
+            for (k, sec) in ini.iter() {
+                o.insert(k.as_str().into(), section_json(sec));
+            }
+            Ok(json(200, &JValue::Object(o)))
+        }),
+        (Method::GET | Method::HEAD, [sec]) => with_ini(couch, |ini| {
+            Ok(json(200, &ini.get(*sec).map_or_else(|| obj(vec![]), section_json)))
+        }),
+        (Method::GET | Method::HEAD, [sec, key]) => {
+            with_ini(couch, |ini| match ini.get(*sec).and_then(|m| m.get(*key)) {
+                Some(v) => Ok(json(200, &s(v))),
+                None => Err(ApiError::not_found("unknown_config_value")),
+            })
+        }
+        (Method::PUT, [sec, key]) => {
+            let JValue::Str(v) = req.json_body()? else {
+                return Err(ApiError::bad_request("values must be strings"));
+            };
+            let old = with_ini(couch, |ini| {
+                ini.entry(sec.to_string())
+                    .or_default()
+                    .insert(key.to_string(), v.to_string())
+            });
+            Ok(json(200, &s(old.unwrap_or_default())))
+        }
+        (Method::DELETE, [sec, key]) => {
+            let old = with_ini(couch, |ini| ini.get_mut(*sec).and_then(|m| m.remove(*key)));
+            match old {
+                Some(v) => Ok(json(200, &s(v))),
+                None => Err(ApiError::not_found("unknown_config_value")),
+            }
+        }
+        _ => Err(ApiError::method_not_allowed("GET,PUT,DELETE")),
+    }
+}
+
+/// `/_membership`.
+pub fn membership(req: &Req) -> ApiResult {
+    access::check_server_admin(req)?;
+    let nodes = || JValue::Array(vec![s(NODE)]);
+    Ok(json(
+        200,
+        &obj(vec![("all_nodes", nodes()), ("cluster_nodes", nodes())]),
+    ))
+}
+
+/// `GET /_dbs_info` (every database) and `POST /_dbs_info` (`{"keys": [...]}`).
+pub fn dbs_info(couch: &Couch, req: &Req) -> ApiResult {
+    access::check_server_admin(req)?;
+    let names: Vec<String> = match req.method {
+        Method::GET | Method::HEAD => {
+            let mut all = couch.all_dbs();
+            if req.flag_or("descending", false)? {
+                all.reverse();
+            }
+            let skip = req.uint("skip")?.unwrap_or(0) as usize;
+            let limit = req.uint("limit")?.map_or(usize::MAX, |l| l as usize);
+            all.into_iter().skip(skip).take(limit).collect()
+        }
+        Method::POST => {
+            let body = req.json_object()?;
+            let Some(JValue::Array(keys)) = body.get("keys") else {
+                return Err(ApiError::bad_request("`keys` member must exist."));
+            };
+            if keys.len() > 100 {
+                return Err(ApiError::bad_request("`keys` member exceeds limit of 100"));
+            }
+            keys.iter().filter_map(|k| k.as_str().map(String::from)).collect()
+        }
+        _ => return Err(ApiError::method_not_allowed("GET,HEAD,POST")),
+    };
+    let mut out = Vec::with_capacity(names.len());
+    for n in names {
+        let row = match couch.get_db(&n).and_then(|h| db_info(couch, &h)) {
+            Ok(info) => obj(vec![("key", s(&n)), ("info", info)]),
+            Err(_) => obj(vec![("key", s(&n)), ("error", s("not_found"))]),
+        };
+        out.push(row);
+    }
+    Ok(json(200, &JValue::Array(out)))
+}

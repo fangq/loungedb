@@ -21,6 +21,9 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         [] => welcome(couch, &req),
         ["_up"] => only(&req, &[Method::GET], || Ok(json(200, &obj(vec![("status", s("ok"))])))),
         ["_uuids"] => uuids(couch, &req),
+        ["_node", rest @ ..] => crate::node::node(couch, rest, &req),
+        ["_membership"] => crate::node::membership(&req),
+        ["_dbs_info"] => crate::node::dbs_info(couch, &req),
         ["_active_tasks"] | ["_scheduler", ..] => crate::replicate::scheduler(couch, &path, &req),
         ["_all_dbs"] => only(&req, &[Method::GET], || {
             access::check_server_admin(&req)?;
@@ -151,7 +154,7 @@ fn uuids(couch: &Couch, req: &Req) -> ApiResult {
 
 // ---- databases --------------------------------------------------------------------------------
 
-fn db_info(couch: &Couch, h: &DbHandle) -> Result<JValue, ApiError> {
+pub(crate) fn db_info(couch: &Couch, h: &DbHandle) -> Result<JValue, ApiError> {
     let info = h.db.info()?;
     let file = couch.file_size(h.db.name()) as i64;
     let purge_seq = h.db.purge_seq()?;
@@ -328,6 +331,7 @@ fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
             let (doc, json_len) = doc_from_put(req)?;
             put_doc(couch, h, id, doc, json_len, req, explicit_rev(req)?)
         }
+        ref m if m.as_str() == "COPY" => copy_doc(couch, h, id, req),
         Method::DELETE => {
             let rev = explicit_rev(req)?;
             let mut o = Object::new();
@@ -347,6 +351,52 @@ fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         }
         _ => Err(ApiError::method_not_allowed("DELETE,GET,HEAD,PUT")),
     }
+}
+
+/// `COPY /{db}/{doc}` with `Destination: target[?rev=...]`: the source revision (`?rev=` or
+/// the winner), attachments and all, as a new revision of the target.
+fn copy_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
+    let dest = req
+        .header("destination")
+        .ok_or_else(|| ApiError::bad_request("Destination header is mandatory for COPY."))?;
+    if dest.contains("://") {
+        return Err(ApiError::bad_request("Destination URL must be relative."));
+    }
+    let (target, target_rev) = match dest.split_once('?') {
+        Some((t, q)) => {
+            let rev = form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "rev")
+                .map(|(_, v)| parse_rev(&v))
+                .transpose()?;
+            (t, rev)
+        }
+        None => (dest, None),
+    };
+    let target = percent_encoding::percent_decode_str(target)
+        .decode_utf8_lossy()
+        .to_string();
+    let src_rev = req.param("rev").map(parse_rev).transpose()?;
+    let src = h.db.get_doc(id, src_rev.as_ref())?;
+    let doc = Doc {
+        id: target.clone(),
+        revs: match target_rev {
+            Some(r) => lounge_db::Revs {
+                start: r.pos,
+                ids: vec![r.id],
+            },
+            None => lounge_db::Revs::default(),
+        },
+        deleted: false,
+        body: src.body,
+        atts: src.atts,
+    };
+    let new_rev = access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
+    h.notifier.notify(h.db.info()?.update_seq);
+    let rev = new_rev.to_string();
+    Ok(with_etag(
+        json(201, &ok_with(vec![("id", s(&target)), ("rev", s(&rev))])),
+        &rev,
+    ))
 }
 
 /// The revision a request names outside its body: `?rev=`, or an `If-Match` ETag.
