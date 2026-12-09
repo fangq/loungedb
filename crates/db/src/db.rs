@@ -25,9 +25,10 @@ use lounge_jvalue::{JValue, Object};
 use lounge_revtree::keytree::{self, MergeResult, TreeValue};
 use lounge_revtree::rev::revs_to_path;
 use lounge_revtree::{Rev, RevId};
-use lounge_storage::{Reader, Store, Table};
+use lounge_storage::{Reader, Store, Table, WriteTxn};
 use md5::{Digest, Md5};
 
+use crate::atts::{self, Att, AttData, StoredAtt, StoredBody};
 use crate::doc::{validate_doc_id, Doc, Revs};
 use crate::info::{put_varint, DocTree, FullDocInfo, Leaf, RevValue};
 use crate::Error;
@@ -86,6 +87,14 @@ pub struct OpenOptions {
     pub deleted_conflicts: bool,
     /// `_local_seq`: the sequence of the document's last change.
     pub local_seq: bool,
+    /// Attachment data inline (base64) instead of stubs.
+    pub attachments: bool,
+    /// Data only for the attachments changed since the latest of these revisions found on
+    /// the document's path (implies `attachments` for those).
+    pub atts_since: Option<Vec<Rev>>,
+    /// For attachments whose data is wanted, say `"follows": true` instead of inlining it
+    /// (the caller sends the data in a multipart body, in `_attachments` order).
+    pub att_follows: bool,
 }
 
 /// A database.
@@ -158,8 +167,8 @@ struct Prepared {
     doc: Doc,
     /// Revision path after any new revision id (newest first).
     revs: Revs,
-    /// Encoded body, unless only the revision path is merged.
-    body: Option<Vec<u8>>,
+    /// The body to store and its encoding, unless only the revision path is merged.
+    body: Option<(StoredBody, Vec<u8>)>,
 }
 
 impl Database {
@@ -270,9 +279,9 @@ impl Database {
             let old = load_info(&w, id)?;
             let group = groups.remove(id).expect("grouped");
             let p = if opts.new_edits {
-                prep_interactive(old.as_ref(), group, opts.all_or_nothing, &mut results)?
+                prep_interactive(&mut w, old.as_ref(), group, opts.all_or_nothing, &mut results)?
             } else {
-                prep_replicated(old.as_ref(), group, &mut results)?
+                prep_replicated(&mut w, old.as_ref(), group, &mut results)?
             };
             prepared.insert(id.clone(), p);
             old_infos.insert(id.clone(), old.unwrap_or_else(|| FullDocInfo::new(id)));
@@ -290,9 +299,9 @@ impl Database {
             let old = &old_infos[id];
             let new_seq = seq + 1;
             let mut info = old.clone();
-            let mut written: Vec<(Rev, Vec<u8>, Leaf)> = Vec::new();
+            let mut written: Vec<(Rev, StoredBody, Leaf)> = Vec::new();
             for p in prepared.remove(id).unwrap_or_default() {
-                let size = p.body.as_ref().map_or(0, |b| b.len() as u64);
+                let size = p.body.as_ref().map_or(0, |(_, b)| b.len() as u64);
                 let leaf = Leaf {
                     deleted: p.doc.deleted,
                     seq: new_seq,
@@ -302,7 +311,8 @@ impl Database {
                     replicated_merge(&info.tree, &p.revs, &leaf, p.body.is_none())
                         .map(|t| (t, p.revs.rev().expect("revs")))
                 } else {
-                    match interactive_merge(&info, &p.doc, &p.revs, &leaf) {
+                    let bytes = p.body.as_ref().map_or(&[][..], |(_, b)| b.as_slice());
+                    match interactive_merge(&info, &p.doc, &p.revs, &leaf, bytes) {
                         Ok(x) => Some(x),
                         Err(e) => {
                             results[p.idx] = Some(Err(e));
@@ -313,7 +323,15 @@ impl Database {
                 match outcome {
                     Some((tree, rev)) => {
                         info.tree = tree;
-                        if let Some(b) = p.body {
+                        if let Some((mut b, _)) = p.body {
+                            // a re-created document's new attachments take its real revpos
+                            if rev.pos != p.revs.start {
+                                for a in &mut b.atts {
+                                    if a.revpos == p.revs.start {
+                                        a.revpos = rev.pos;
+                                    }
+                                }
+                            }
                             written.push((rev.clone(), b, leaf));
                         }
                         results[p.idx] = Some(Ok(rev));
@@ -344,7 +362,7 @@ impl Database {
                 .collect();
             for (rev, body, leaf) in &written {
                 if kept.contains(&(Some(leaf.clone()), rev.pos, rev.id.clone())) {
-                    w.put(BODIES, &body_key(id, rev), body)?;
+                    w.put(BODIES, &body_key(id, rev), &body.encode()?)?;
                 }
             }
             for gone in stored_revs(&old.tree).difference(&stored_revs(&info.tree)) {
@@ -398,12 +416,18 @@ impl Database {
             }
         };
         let (doc, path) = read_rev(&r, &info, &rev)?.ok_or(Error::NotFound("missing"))?;
-        Ok(doc_json(&doc, &path, &info, o))
+        doc_json(&r, &doc, &path, &info, o)
     }
 }
 
 /// A stored revision as JSON, with the members `o` asks for, in CouchDB's order.
-pub(crate) fn doc_json(doc: &Doc, path: &RevPath, info: &FullDocInfo, o: &OpenOptions) -> Object {
+pub(crate) fn doc_json(
+    r: &impl Reader,
+    doc: &Doc,
+    path: &RevPath,
+    info: &FullDocInfo,
+    o: &OpenOptions,
+) -> Result<Object, Error> {
     let mut out = doc.to_json();
     let pos = doc.revs.start;
     if o.revs {
@@ -465,7 +489,69 @@ pub(crate) fn doc_json(doc: &Doc, path: &RevPath, info: &FullDocInfo, o: &OpenOp
             }
         }
     }
-    out
+    if !doc.atts.is_empty() {
+        out.insert("_attachments".into(), JValue::Object(atts_json(r, doc, o)?));
+    }
+    Ok(out)
+}
+
+/// `couch_db:find_ancestor_rev_pos/2`: the position of the latest of `since` on the path.
+fn ancestor_pos(revs: &Revs, since: &[Rev]) -> u64 {
+    for (i, id) in revs.ids.iter().enumerate() {
+        let pos = revs.start - i as u64;
+        if since.iter().any(|r| r.pos == pos && r.id == *id) {
+            return pos;
+        }
+    }
+    0
+}
+
+/// Whether an attachment's data goes out with the document under `o`.
+pub(crate) fn wants_data(doc: &Doc, a: &Att, o: &OpenOptions) -> bool {
+    match &o.atts_since {
+        Some(since) => a.revpos.unwrap_or(0) > ancestor_pos(&doc.revs, since),
+        None => o.attachments,
+    }
+}
+
+/// `_attachments` as `couch_att:to_json/4` writes it.
+fn atts_json(r: &impl Reader, doc: &Doc, o: &OpenOptions) -> Result<Object, Error> {
+    let mut m = Object::new();
+    for a in &doc.atts {
+        let AttData::Stored(blob) = &a.data else { continue };
+        let mut p = Object::new();
+        p.insert("content_type".into(), JValue::Str(a.content_type.as_str().into()));
+        p.insert("revpos".into(), JValue::Int(a.revpos.unwrap_or(0) as i64));
+        if let Some(d) = a.digest {
+            p.insert(
+                "digest".into(),
+                JValue::Str(
+                    format!(
+                        "md5-{}",
+                        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, d)
+                    )
+                    .into(),
+                ),
+            );
+        }
+        let length = JValue::Int(a.length.unwrap_or(0) as i64);
+        if !wants_data(doc, a, o) {
+            p.insert("length".into(), length);
+            p.insert("stub".into(), JValue::Bool(true));
+        } else if o.att_follows {
+            p.insert("length".into(), length);
+            p.insert("follows".into(), JValue::Bool(true));
+        } else {
+            let bytes = lounge_blobstore::get(r, blob)?
+                .ok_or_else(|| Error::Corrupt(format!("attachment {} lost its data", a.name)))?;
+            p.insert(
+                "data".into(),
+                JValue::Str(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes).into()),
+            );
+        }
+        m.insert(a.name.as_str().into(), JValue::Object(p));
+    }
+    Ok(m)
 }
 
 pub(crate) fn load_info(r: &impl Reader, id: &str) -> Result<Option<FullDocInfo>, Error> {
@@ -500,7 +586,7 @@ pub(crate) fn read_rev(r: &impl Reader, info: &FullDocInfo, rev: &Rev) -> Result
     let Some(bytes) = r.get(BODIES, &body_key(&info.id, rev))? else {
         return Ok(None);
     };
-    let body = decode_body(&bytes)?;
+    let body = StoredBody::decode(&bytes)?;
     let doc = Doc {
         id: info.id.clone(),
         revs: Revs {
@@ -508,14 +594,54 @@ pub(crate) fn read_rev(r: &impl Reader, info: &FullDocInfo, rev: &Rev) -> Result
             ids: path.iter().map(|(k, _)| k.clone()).collect(),
         },
         deleted: leaf.deleted,
-        body,
+        body: body.fields,
+        atts: body.atts.iter().map(StoredAtt::to_att).collect(),
     };
     Ok(Some((doc, path)))
 }
 
-/// `prep_and_validate_updates` for interactive edits: conflicts against the stored tree, and
-/// new revision ids.
+/// The attachments of the closest stored revision on a path (`ids[skip..]`), when any of
+/// `atts` is a stub that needs them.
+fn ancestor_atts(
+    r: &impl Reader,
+    id: &str,
+    revs: &Revs,
+    skip: usize,
+    atts: &[Att],
+) -> Result<Option<Vec<StoredAtt>>, Error> {
+    if !atts.iter().any(|a| a.data == AttData::Stub) {
+        return Ok(None);
+    }
+    for (i, rid) in revs.ids.iter().enumerate().skip(skip) {
+        let rev = Rev::new(revs.start - i as u64, rid.clone());
+        if let Some(b) = r.get(BODIES, &body_key(id, &rev))? {
+            return Ok(Some(StoredBody::decode(&b)?.atts));
+        }
+    }
+    Ok(None)
+}
+
+/// The stored body of a prepared document: its fields and its resolved attachments.
+fn prepare_body(
+    w: &mut WriteTxn,
+    doc: &Doc,
+    skip: usize,
+    new_revpos: Option<u64>,
+) -> Result<(StoredBody, Vec<u8>), Error> {
+    let disk = ancestor_atts(w, &doc.id, &doc.revs, skip, &doc.atts)?;
+    let atts = atts::resolve(w, &doc.id, &doc.atts, disk.as_deref(), new_revpos)?;
+    let body = StoredBody {
+        fields: doc.body.clone(),
+        atts,
+    };
+    let bytes = body.encode()?;
+    Ok((body, bytes))
+}
+
+/// `prep_and_validate_updates` for interactive edits: conflicts against the stored tree,
+/// attachments resolved, and new revision ids.
 fn prep_interactive(
+    w: &mut WriteTxn,
     old: Option<&FullDocInfo>,
     group: Vec<(usize, Doc)>,
     allow_conflict: bool,
@@ -536,20 +662,26 @@ fn prep_interactive(
             results[idx] = Some(Err(Error::Conflict));
             continue;
         }
-        let body = encode_body(&doc.body)?;
+        // stubs refer to the revision edited: the first of doc.revs
+        let start = doc.revs.start + 1;
+        let (body, bytes) = match prepare_body(w, &doc, 0, Some(start)) {
+            Ok(b) => b,
+            Err(e) if e.is_document_error() => {
+                results[idx] = Some(Err(e));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let prev = doc.rev();
-        let id = new_rev_id(doc.deleted, prev.as_ref(), &body);
+        let id = new_rev_id(doc.deleted, prev.as_ref(), &bytes);
         let mut ids = vec![id];
         ids.extend(doc.revs.ids.iter().cloned());
-        let revs = Revs {
-            start: doc.revs.start + 1,
-            ids,
-        };
+        let revs = Revs { start, ids };
         out.push(Prepared {
             idx,
             doc,
             revs,
-            body: Some(body),
+            body: Some((body, bytes)),
         });
     }
     Ok(out)
@@ -558,21 +690,36 @@ fn prep_interactive(
 /// `prep_and_validate_replicated_updates`: which documents bring a new revision (with its
 /// body), which only lengthen a known path, and which are already stored.
 fn prep_replicated(
+    w: &mut WriteTxn,
     old: Option<&FullDocInfo>,
     group: Vec<(usize, Doc)>,
     results: &mut [Option<Result<Rev, Error>>],
 ) -> Result<Vec<Prepared>, Error> {
     let mut out = Vec::new();
+    // stubs refer to the closest stored ancestor of the new revision
+    let mut with_body =
+        |w: &mut WriteTxn, idx: usize, doc: Doc, results: &mut [Option<Result<Rev, Error>>]| match prepare_body(
+            w, &doc, 1, None,
+        ) {
+            Ok(b) => {
+                let revs = doc.revs.clone();
+                out.push(Prepared {
+                    idx,
+                    doc,
+                    revs,
+                    body: Some(b),
+                });
+                Ok(())
+            }
+            Err(e) if e.is_document_error() => {
+                results[idx] = Some(Err(e));
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
     let Some(old) = old else {
         for (idx, doc) in group {
-            let body = encode_body(&doc.body)?;
-            let revs = doc.revs.clone();
-            out.push(Prepared {
-                idx,
-                doc,
-                revs,
-                body: Some(body),
-            });
+            with_body(w, idx, doc, results)?;
         }
         return Ok(out);
     };
@@ -593,20 +740,14 @@ fn prep_replicated(
         .into_iter()
         .map(|(_, (pos, p))| Rev::new(pos, p[0].clone()))
         .collect();
+    let mut revs_only = Vec::new();
     for (idx, doc) in group {
         let rev = doc.rev().expect("checked");
         if new_leaves.contains(&rev) && !old_leaves.contains(&rev) {
-            let body = encode_body(&doc.body)?;
-            let revs = doc.revs.clone();
-            out.push(Prepared {
-                idx,
-                doc,
-                revs,
-                body: Some(body),
-            });
+            with_body(w, idx, doc, results)?;
         } else if new_tree != old.tree {
             let revs = doc.revs.clone();
-            out.push(Prepared {
+            revs_only.push(Prepared {
                 idx,
                 doc,
                 revs,
@@ -616,6 +757,7 @@ fn prep_replicated(
             results[idx] = Some(Ok(rev));
         }
     }
+    out.extend(revs_only);
     Ok(out)
 }
 
@@ -628,15 +770,20 @@ fn placeholder() -> Leaf {
 }
 
 /// `merge_rev_tree/5` for interactive edits: the edit must extend a branch.
-fn interactive_merge(info: &FullDocInfo, doc: &Doc, revs: &Revs, leaf: &Leaf) -> Result<(DocTree, Rev), Error> {
+fn interactive_merge(
+    info: &FullDocInfo,
+    doc: &Doc,
+    revs: &Revs,
+    leaf: &Leaf,
+    body_bytes: &[u8],
+) -> Result<(DocTree, Rev), Error> {
     if info.deleted && !info.tree.is_empty() {
         // re-creating a deleted document: graft onto the winning (deleted) revision
         if revs.start != 1 || doc.deleted {
             return Err(Error::Conflict);
         }
         let (win, _) = info.winner().expect("a non-empty tree has a winner");
-        let body = encode_body(&doc.body)?;
-        let new_id = new_rev_id(false, Some(&win), &body);
+        let new_id = new_rev_id(false, Some(&win), body_bytes);
         let path = revs_to_path(
             win.pos + 1,
             &[new_id.clone(), win.id.clone()],

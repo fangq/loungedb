@@ -323,6 +323,25 @@ fn explicit_rev(req: &Req) -> Result<Option<Rev>, ApiError> {
     }
 }
 
+/// A query parameter holding a JSON list of revisions (`atts_since`).
+fn rev_list_param(req: &Req, name: &str) -> Result<Option<Vec<Rev>>, ApiError> {
+    match req.json_param(name)? {
+        None => Ok(None),
+        Some(JValue::Array(list)) => list
+            .iter()
+            .map(|r| {
+                r.as_str()
+                    .ok_or_else(|| ApiError::bad_request("Invalid rev format"))
+                    .and_then(parse_rev)
+            })
+            .collect::<Result<Vec<Rev>, ApiError>>()
+            .map(Some),
+        Some(_) => Err(ApiError::bad_request(format!(
+            "`{name}` must be a JSON list of revisions"
+        ))),
+    }
+}
+
 fn get_doc(h: &DbHandle, id: &str, req: &Req) -> ApiResult {
     let meta = req.flag_or("meta", false)?;
     let mut o = OpenOptions {
@@ -332,6 +351,9 @@ fn get_doc(h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         conflicts: req.flag_or("conflicts", false)? || meta,
         deleted_conflicts: req.flag_or("deleted_conflicts", false)? || meta,
         local_seq: req.flag_or("local_seq", false)?,
+        attachments: req.flag_or("attachments", false)?,
+        atts_since: rev_list_param(req, "atts_since")?,
+        att_follows: false,
     };
     if let Some(open_revs) = req.param("open_revs") {
         let which = if open_revs == "all" {

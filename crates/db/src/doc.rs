@@ -4,6 +4,7 @@
 use lounge_jvalue::{JValue, Object};
 use lounge_revtree::{Rev, RevId};
 
+use crate::atts::{atts_from_json, Att};
 use crate::Error;
 
 /// A document's revision history as given: the position of its newest revision and the ids,
@@ -29,6 +30,8 @@ pub struct Doc {
     pub deleted: bool,
     /// The fields, without the special ones CouchDB keeps apart (`_id`, `_rev`, `_deleted`, ...).
     pub body: Object,
+    /// `_attachments`, in the order given.
+    pub atts: Vec<Att>,
 }
 
 /// `couch_doc:validate_docid/1`.
@@ -96,9 +99,7 @@ impl Doc {
                     JValue::Bool(b) => doc.deleted = b,
                     _ => return Err(Error::DocValidation("Bad special document member: _deleted".into())),
                 },
-                "_attachments" => {
-                    return Err(Error::BadRequest("attachments are not supported yet".into()));
-                }
+                "_attachments" => doc.atts = atts_from_json(&v)?,
                 s if IGNORED_SPECIALS.contains(&s) => {}
                 s if KEPT_SPECIALS.contains(&s) => {
                     doc.body.insert(k, v);

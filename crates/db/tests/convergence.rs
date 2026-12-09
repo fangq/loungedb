@@ -4,6 +4,8 @@
 
 use std::collections::BTreeSet;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use lounge_db::{ChangesStyle, Database, Doc, OpenOptions, OpenRevs, UpdateOptions};
 use lounge_jvalue::JValue;
 use lounge_revtree::Rev;
@@ -42,6 +44,24 @@ fn edit(db: &Database, id: &str, body: Option<u8>) {
     match body {
         Some(v) => {
             o.insert("v".into(), JValue::Int(v as i64));
+            // keep the winner's attachments (as stubs); every third edit adds or replaces one
+            let mut atts = lounge_jvalue::Object::new();
+            if o.contains_key("_rev") {
+                for a in db.get_doc(id, None).unwrap().atts {
+                    let stub: lounge_jvalue::Object = [("stub".into(), JValue::Bool(true))].into_iter().collect();
+                    atts.insert(a.name.as_str().into(), JValue::Object(stub));
+                }
+            }
+            if v % 3 == 0 {
+                let data: lounge_jvalue::Object =
+                    [("data".into(), JValue::Str(STANDARD.encode(format!("data {v}")).into()))]
+                        .into_iter()
+                        .collect();
+                atts.insert(format!("a{}", v % 2).into(), JValue::Object(data));
+            }
+            if !atts.is_empty() {
+                o.insert("_attachments".into(), JValue::Object(atts));
+            }
         }
         None => {
             if !o.contains_key("_rev") {
@@ -75,8 +95,10 @@ fn sync(from: &Database, to: &Database) {
         if diff.missing.is_empty() {
             continue;
         }
+        // as the replicator asks: data only for attachments newer than what the target has
         let o = OpenOptions {
             revs: true,
+            atts_since: Some(diff.possible_ancestors.clone()),
             ..Default::default()
         };
         for got in from.open_revs(&id, &OpenRevs::Revs(diff.missing), false, &o).unwrap() {
@@ -127,7 +149,8 @@ proptest! {
         for id in dbs[0].doc_ids().unwrap() {
             prop_assert_eq!(leaves(&dbs[0], &id), leaves(&dbs[1], &id), "{}", id);
             prop_assert_eq!(winner(&dbs[0], &id), winner(&dbs[1], &id));
-            let get = |db: &Database| db.open_doc(&id, &OpenOptions::default()).ok().map(|o| serde_json::Value::from(&JValue::Object(o)));
+            let all = OpenOptions { attachments: true, ..Default::default() };
+            let get = |db: &Database| db.open_doc(&id, &all).ok().map(|o| serde_json::Value::from(&JValue::Object(o)));
             prop_assert_eq!(get(&dbs[0]), get(&dbs[1]));
         }
         let (i0, i1) = (dbs[0].info().unwrap(), dbs[1].info().unwrap());

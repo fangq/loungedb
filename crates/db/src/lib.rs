@@ -2,12 +2,14 @@
 //! lounge-storage: documents and their revision trees, interactive and replicated updates,
 //! update sequences, and reads of any stored revision.
 
+pub mod atts;
 mod db;
 pub mod doc;
 pub mod info;
 mod maint;
 mod reads;
 
+pub use atts::{Att, AttData, StoredAtt};
 pub use db::{Database, DbInfo, OpenOptions, UpdateOptions, DEFAULT_REVS_LIMIT};
 pub use doc::{validate_doc_id, Doc, Revs};
 pub use info::{FullDocInfo, Leaf, RevValue};
@@ -27,6 +29,9 @@ pub enum Error {
     InvalidRev,
     #[error("conflict: Document update conflict.")]
     Conflict,
+    /// A stub names an attachment the parent revision does not have.
+    #[error("missing_stub: {0}")]
+    MissingStub(String),
     /// `missing` or `deleted`.
     #[error("not_found: {0}")]
     NotFound(&'static str),
@@ -45,6 +50,15 @@ impl From<lounge_storage::Error> for Error {
     }
 }
 
+impl From<lounge_blobstore::Error> for Error {
+    fn from(e: lounge_blobstore::Error) -> Self {
+        match e {
+            lounge_blobstore::Error::Storage(s) => s.into(),
+            lounge_blobstore::Error::Corrupt(m) => Error::Corrupt(m),
+        }
+    }
+}
+
 impl Error {
     /// CouchDB's `error` member.
     pub fn error(&self) -> &'static str {
@@ -53,6 +67,7 @@ impl Error {
             Error::IllegalDocId(_) => "illegal_docid",
             Error::DocValidation(_) => "doc_validation",
             Error::Conflict => "conflict",
+            Error::MissingStub(_) => "missing_stub",
             Error::NotFound(_) => "not_found",
             Error::Aborted => "aborted",
             Error::Corrupt(_) | Error::Storage(_) => "internal_server_error",
@@ -62,7 +77,11 @@ impl Error {
     /// CouchDB's `reason` member.
     pub fn reason(&self) -> String {
         match self {
-            Error::BadRequest(m) | Error::IllegalDocId(m) | Error::DocValidation(m) | Error::Corrupt(m) => m.clone(),
+            Error::BadRequest(m)
+            | Error::IllegalDocId(m)
+            | Error::DocValidation(m)
+            | Error::Corrupt(m)
+            | Error::MissingStub(m) => m.clone(),
             Error::InvalidRev => "Invalid rev format".into(),
             Error::Conflict => "Document update conflict.".into(),
             Error::NotFound(r) => (*r).into(),
@@ -71,11 +90,17 @@ impl Error {
         }
     }
 
+    /// An error about one document (reported in its result), not one of the database.
+    pub fn is_document_error(&self) -> bool {
+        !matches!(self, Error::Corrupt(_) | Error::Storage(_))
+    }
+
     /// The HTTP status.
     pub fn status(&self) -> u16 {
         match self {
             Error::BadRequest(_) | Error::InvalidRev | Error::IllegalDocId(_) | Error::DocValidation(_) => 400,
             Error::Conflict => 409,
+            Error::MissingStub(_) => 412,
             Error::NotFound(_) => 404,
             Error::Aborted => 417,
             Error::Corrupt(_) | Error::Storage(_) => 500,

@@ -57,6 +57,7 @@ fn local_json(id: &str, n: u64, body: &Object) -> Object {
         },
         deleted: false,
         body: body.clone(),
+        atts: Vec::new(),
     };
     doc.to_json()
 }
@@ -370,6 +371,33 @@ impl Database {
                 let info = FullDocInfo { tree, ..old };
                 w.put(BY_ID, info.id.as_bytes(), &info.encode())?;
             }
+            w.commit()?;
+        }
+        // attachment data no stored revision uses any more
+        {
+            let mut w = self.store().write()?;
+            let mut live = std::collections::HashSet::new();
+            let mut err = None;
+            w.scan(
+                BODIES,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                false,
+                &mut |_, v| match crate::atts::StoredBody::decode(v) {
+                    Ok(b) => {
+                        live.extend(b.atts.iter().map(|a| a.blob));
+                        true
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        false
+                    }
+                },
+            )?;
+            if let Some(e) = err {
+                return Err(e);
+            }
+            lounge_blobstore::sweep(&mut w, &live)?;
             w.commit()?;
         }
         let mut store = self.store_mut();

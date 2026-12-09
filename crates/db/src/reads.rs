@@ -8,9 +8,10 @@ use lounge_revtree::keytree;
 use lounge_revtree::Rev;
 use lounge_storage::Reader;
 
+use crate::atts::{AttData, StoredAtt};
 use crate::db::{doc_json, load_info, read_rev, BY_ID, BY_SEQ};
 use crate::info::{FullDocInfo, RevValue};
-use crate::{Database, Error, OpenOptions};
+use crate::{Database, Doc, Error, OpenOptions};
 
 /// An `_all_docs` query over document ids (byte order). `start`/`end` are swapped in meaning
 /// when `descending`, as in CouchDB: `start` is where the listing begins.
@@ -319,6 +320,50 @@ impl Database {
         Ok(info.update_seq.max(last))
     }
 
+    /// A stored revision as a [`Doc`] (attachments as stored): the winner (not found when
+    /// deleted), or `rev`.
+    pub fn get_doc(&self, id: &str, rev: Option<&Rev>) -> Result<Doc, Error> {
+        let r = self.store().read()?;
+        let info = load_info(&r, id)?.ok_or(Error::NotFound("missing"))?;
+        let rev = match rev {
+            Some(r) => r.clone(),
+            None => match info.winner() {
+                Some((_, true)) => return Err(Error::NotFound("deleted")),
+                Some((w, false)) => w,
+                None => return Err(Error::NotFound("missing")),
+            },
+        };
+        Ok(read_rev(&r, &info, &rev)?.ok_or(Error::NotFound("missing"))?.0)
+    }
+
+    /// An attachment of the winner (or of `rev`).
+    pub fn attachment(&self, id: &str, rev: Option<&Rev>, name: &str) -> Result<StoredAtt, Error> {
+        let doc = self.get_doc(id, rev)?;
+        let a = doc
+            .atts
+            .into_iter()
+            .find(|a| a.name == name)
+            .ok_or(Error::NotFound("Document is missing attachment"))?;
+        match a.data {
+            AttData::Stored(blob) => Ok(StoredAtt {
+                name: a.name,
+                content_type: a.content_type,
+                revpos: a.revpos.unwrap_or(0),
+                length: a.length.unwrap_or(0),
+                digest: a.digest.unwrap_or_default(),
+                blob,
+            }),
+            _ => Err(Error::Corrupt("a stored attachment without data".into())),
+        }
+    }
+
+    /// The bytes of an attachment, or `start..end` of them.
+    pub fn attachment_data(&self, a: &StoredAtt, range: Option<(u64, u64)>) -> Result<Vec<u8>, Error> {
+        let r = self.store().read()?;
+        let (lo, hi) = range.unwrap_or((0, a.length));
+        Ok(lounge_blobstore::get_range(&r, &a.blob, lo, hi)?)
+    }
+
     /// How many documents changed after `seq` (`pending` in a `_changes` response).
     pub fn pending_changes(&self, seq: u64) -> Result<u64, Error> {
         let r = self.store().read()?;
@@ -364,7 +409,7 @@ impl Database {
             match value {
                 RevValue::Missing => out.push(Err(rev)),
                 RevValue::Leaf(_) => match read_rev(&r, &info, &rev)? {
-                    Some((doc, rpath)) => out.push(Ok(doc_json(&doc, &rpath, &info, o))),
+                    Some((doc, rpath)) => out.push(Ok(doc_json(&r, &doc, &rpath, &info, o)?)),
                     None => out.push(Err(rev)),
                 },
             }
