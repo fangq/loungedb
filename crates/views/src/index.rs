@@ -65,6 +65,8 @@ pub struct ViewIndex {
     pub language: String,
     pub views: Vec<ViewDef>,
     pub include_design: bool,
+    /// `options.local_seq`: map functions see `_local_seq`.
+    pub local_seq: bool,
     ddoc_json: String,
 }
 
@@ -113,6 +115,7 @@ impl ViewIndex {
         let opts = ddoc.get("options").and_then(JValue::as_object);
         let collation = Collation::from_option(opts.and_then(|o| o.get("collation")).and_then(JValue::as_str));
         let include_design = matches!(opts.and_then(|o| o.get("include_design")), Some(JValue::Bool(true)));
+        let local_seq = matches!(opts.and_then(|o| o.get("local_seq")), Some(JValue::Bool(true)));
         let mut defs = Vec::new();
         for (name, v) in views {
             if &**name == "lib" {
@@ -179,6 +182,7 @@ impl ViewIndex {
             language,
             views: defs,
             include_design,
+            local_seq,
             ddoc_json,
         }))
     }
@@ -560,6 +564,7 @@ impl ViewIndex {
                     // map functions see the conflicts, as couch_mrview_updater opens docs
                     let o = OpenOptions {
                         conflicts: true,
+                        local_seq: self.local_seq,
                         ..Default::default()
                     };
                     match db.open_doc(&id, &o) {

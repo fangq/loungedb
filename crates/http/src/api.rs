@@ -242,6 +242,9 @@ fn uuids(couch: &Couch, req: &Req) -> ApiResult {
 pub(crate) fn db_info(couch: &Couch, h: &DbHandle) -> Result<JValue, ApiError> {
     let info = h.db.info()?;
     let file = couch.file_size(h.db.name()) as i64;
+    // in use: what redb holds data in (CouchDB's active); never more than the file
+    let active = h.db.space().map(|(used, _)| used as i64).unwrap_or(file);
+    let active = if file > 0 { active.min(file - 1).max(0) } else { active };
     let purge_seq = h.db.purge_seq()?;
     Ok(obj(vec![
         ("instance_start_time", s("0")),
@@ -252,10 +255,13 @@ pub(crate) fn db_info(couch: &Couch, h: &DbHandle) -> Result<JValue, ApiError> {
             "sizes",
             obj(vec![
                 ("file", JValue::Int(file)),
-                ("external", JValue::Int(file)),
-                ("active", JValue::Int(file)),
+                ("external", JValue::Int(active)),
+                ("active", JValue::Int(active)),
             ]),
         ),
+        // the keys before "sizes" (CouchDB 1.x), still given
+        ("data_size", JValue::Int(active)),
+        ("disk_size", JValue::Int(file)),
         ("props", obj(vec![])),
         ("doc_del_count", JValue::Int(info.doc_del_count as i64)),
         ("doc_count", JValue::Int(info.doc_count as i64)),

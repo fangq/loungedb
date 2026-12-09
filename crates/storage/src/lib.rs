@@ -90,6 +90,16 @@ impl Store {
         })
     }
 
+    /// The bytes holding data (stored and metadata) and the free ones (fragmented). Briefly
+    /// takes the write transaction.
+    pub fn space(&self) -> Result<(u64, u64)> {
+        let w = self.db.begin_write()?;
+        let st = w.stats()?;
+        let out = (st.stored_bytes() + st.metadata_bytes(), st.fragmented_bytes());
+        w.abort()?;
+        Ok(out)
+    }
+
     /// Gives free space back to the file system. False when there was nothing to do.
     /// Needs exclusive access: no transaction may be open.
     pub fn compact(&mut self) -> Result<bool> {

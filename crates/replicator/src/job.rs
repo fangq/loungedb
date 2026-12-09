@@ -599,6 +599,7 @@ pub async fn run(
         by_doc_ids: spec.doc_ids.is_some(),
     };
     let _ = src_info;
+    *progress.source_seq.lock().expect("lock") = since.clone();
     let mut last = None;
     loop {
         progress.check()?;
@@ -618,6 +619,7 @@ pub async fn run(
         if batch.rows.is_empty() {
             if spec.continuous {
                 since = batch.last_seq;
+                *progress.source_seq.lock().expect("lock") = since.clone();
                 continue;
             }
             break;
@@ -635,20 +637,20 @@ pub async fn run(
     }
     let s = progress.stats.lock().expect("lock").clone();
     // nothing new since the last checkpoint: its record, marked (couch_replicator_scheduler_job)
-    if last.is_none() && !spec.continuous {
+    // nothing came through since the start (do_last_checkpoint: committed == current
+    // through seq): the source's checkpoint, if any, marked no_changes, and none written
+    if last.is_none() && !spec.continuous && since == cp.start_seq {
+        let mut out = Map::new();
+        out.insert("ok".into(), json!(true));
+        out.insert("no_changes".into(), json!(true));
         if let Some(Value::Object(log)) = &src_log {
-            if log.get("source_last_seq") == Some(&since) {
-                let mut out = Map::new();
-                out.insert("ok".into(), json!(true));
-                out.insert("no_changes".into(), json!(true));
-                for (k, v) in log {
-                    if !k.starts_with('_') {
-                        out.insert(k.clone(), v.clone());
-                    }
+            for (k, v) in log {
+                if !k.starts_with('_') {
+                    out.insert(k.clone(), v.clone());
                 }
-                return Ok(Value::Object(out));
             }
         }
+        return Ok(Value::Object(out));
     }
     let rec = match last {
         Some(r) if *progress.checkpointed_seq.lock().expect("lock") == since => r,

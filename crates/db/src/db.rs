@@ -274,6 +274,11 @@ impl Database {
         })
     }
 
+    /// The bytes in use, and the free ones within the file (what redb reports).
+    pub fn space(&self) -> Result<(u64, u64), Error> {
+        Ok(self.store().space()?)
+    }
+
     pub fn revs_limit(&self) -> Result<u64, Error> {
         let r = self.store().read()?;
         Ok(r.get(META, REVS_LIMIT)?.map_or(DEFAULT_REVS_LIMIT, |v| u64_be(Some(v))))
@@ -507,10 +512,13 @@ pub(crate) fn doc_json(
     let mut out = doc.to_json();
     let pos = doc.revs.start;
     if o.revs {
+        // no more than revs_limit, even before stemming has caught up (couch_doc:to_json_obj)
+        let limit = r.get(META, REVS_LIMIT)?.map_or(DEFAULT_REVS_LIMIT, |v| u64_be(Some(v))) as usize;
         let ids: Vec<JValue> = doc
             .revs
             .ids
             .iter()
+            .take(limit)
             .map(|i| JValue::Str(lounge_revtree::rev::id_to_str(pos, i).into()))
             .collect();
         let mut m = Object::new();

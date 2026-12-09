@@ -815,6 +815,47 @@ fn project(doc: &Object, fields: &[String]) -> Object {
     out
 }
 
+/// `mango_idx_view:covers/2`: the fields asked for and selected on are all in the index (or
+/// `_id`); no fields, or `[]`, is all of them (mango_opts).
+fn covers(cols: &[String], f: &Find) -> bool {
+    match &f.fields {
+        Some(fields) if !fields.is_empty() => {
+            let mut needed: Vec<String> = fields.clone();
+            needed.extend(f.selector.fields());
+            needed.iter().all(|n| n == "_id" || cols.contains(n))
+        }
+        _ => false,
+    }
+}
+
+/// A document made of an index row (a covering index): the key's values at the index's field
+/// paths, and the id.
+fn doc_of_row(ix: &Index, key: &JValue, id: &str) -> JValue {
+    let mut doc = Object::new();
+    doc.insert("_id".into(), s(id));
+    if let JValue::Array(values) = key {
+        for ((field, _), v) in ix.fields.iter().zip(values) {
+            let path = lounge_mango::split_field(field);
+            let mut at = &mut doc;
+            for (i, step) in path.iter().enumerate() {
+                if i + 1 == path.len() {
+                    at.insert(step.as_str().into(), v.clone());
+                } else {
+                    let next = at
+                        .entry(step.as_str().into())
+                        .or_insert_with(|| JValue::Object(Object::new()));
+                    if !matches!(next, JValue::Object(_)) {
+                        *next = JValue::Object(Object::new());
+                    }
+                    let JValue::Object(o) = next else { unreachable!() };
+                    at = o;
+                }
+            }
+        }
+    }
+    JValue::Object(doc)
+}
+
 struct Run {
     docs: Vec<JValue>,
     bookmark: JValue,
@@ -840,6 +881,8 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
             descending,
         } => {
             let vi = crate::views::index_of(h, &ix.ddoc)?;
+            let cols: Vec<String> = ix.fields.iter().map(|(c, _)| c.clone()).collect();
+            let covering = covers(&cols, f);
             let (lo, hi) = index_bounds(eq, range);
             let (mut lo, mut hi) = (lo, hi);
             // resume after the bookmark's row
@@ -871,17 +914,25 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                     break;
                 };
                 let n = rows.len() as u64;
-                for row in &rows {
+                for (i, row) in rows.iter().enumerate() {
                     keys_examined += 1;
                     if row.id.starts_with("_design/") {
                         continue;
                     }
-                    let Ok(doc) = h.db.open_doc(&row.id, &o) else { continue };
-                    docs_examined += 1;
-                    let d = JValue::Object(doc);
+                    let d = if covering {
+                        doc_of_row(ix, &row.key, &row.id)
+                    } else {
+                        let Ok(doc) = h.db.open_doc(&row.id, &o) else { continue };
+                        docs_examined += 1;
+                        JValue::Object(doc)
+                    };
                     if f.selector.matches(&d) {
                         matched.push((JValue::Array(vec![row.key.clone(), s(&row.id)]), d));
                         if matched.len() as u64 >= want {
+                            // the view fold has read the next row before it stops
+                            if i + 1 < rows.len() || n == PAGE {
+                                keys_examined += 1;
+                            }
                             break 'pages;
                         }
                     }
@@ -926,11 +977,11 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                     if skip_first.take().is_some_and(|x| x == id) {
                         return true;
                     }
+                    keys_examined += 1;
                     // design documents are not query results (mango_cursor)
                     if id.starts_with("_design/") {
                         return true;
                     }
-                    keys_examined += 1;
                     docs_examined += 1;
                     // only the members the selector names are read from the stored bytes
                     let mut lookup = |path: &[String]| -> Option<JValue> {
@@ -1016,8 +1067,15 @@ pub fn find(h: &DbHandle, req: &Req) -> ApiResult {
             "execution_stats",
             obj(vec![
                 ("total_keys_examined", JValue::Int(r.keys_examined as i64)),
-                ("total_docs_examined", JValue::Int(r.docs_examined as i64)),
-                ("total_quorum_docs_examined", JValue::Int(0)),
+                // documents read with r > 1 are quorum reads
+                (
+                    "total_docs_examined",
+                    JValue::Int(if f.r > 1 { 0 } else { r.docs_examined as i64 }),
+                ),
+                (
+                    "total_quorum_docs_examined",
+                    JValue::Int(if f.r > 1 { r.docs_examined as i64 } else { 0 }),
+                ),
                 ("results_returned", JValue::Int(n as i64)),
                 ("execution_time_ms", JValue::Float(t0.elapsed().as_secs_f64() * 1000.0)),
             ]),
@@ -1085,15 +1143,12 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
             None,
         ),
     };
-    // mango_idx_view:covers/2: the fields asked for and selected on, all in the index
-    let covering = match (&columns, &f.fields) {
-        // no fields, or [], is all of them (mango_opts)
-        (Some(cols), Some(fields)) if !fields.is_empty() => {
-            let mut needed: Vec<String> = fields.clone();
-            needed.extend(f.selector.fields());
-            needed.iter().all(|n| n == "_id" || cols.contains(n))
-        }
-        _ => false,
+    let covering = columns.as_ref().is_some_and(|cols| covers(cols, &f));
+    // a descending scan starts at the high end (mrargs as the view sees them)
+    let (start_key, end_key) = if descending {
+        (end_key, start_key)
+    } else {
+        (start_key, end_key)
     };
     let sort = {
         let mut o = Object::new();

@@ -113,6 +113,7 @@ fn parse_query(req: &Req, body: &Object) -> Result<(ViewQuery, bool), ApiError> 
     q.limit = uint(&["limit"])?;
     q.include_docs = flag(&["include_docs"], false)?;
     q.conflicts = flag(&["conflicts"], false)?;
+    q.attachments = flag(&["attachments"], false)?;
     q.reduce = match get(&["reduce"])? {
         None => None,
         Some(JValue::Bool(b)) => Some(b),

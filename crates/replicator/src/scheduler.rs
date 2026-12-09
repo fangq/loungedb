@@ -69,10 +69,10 @@ impl JobInfo {
         m.insert("user".into(), json!(self.user));
         m.insert("started_on".into(), json!(self.started_on));
         m.insert("updated_on".into(), json!(self.updated_on));
-        m.insert(
-            "source_seq".into(),
-            self.progress.source_seq.lock().expect("lock").clone(),
-        );
+        let seq = self.progress.source_seq.lock().expect("lock").clone();
+        // the source sequence everything before is replicated (couch_replicator's through_seq)
+        m.insert("through_seq".into(), seq.clone());
+        m.insert("source_seq".into(), seq);
         m.insert(
             "checkpointed_source_seq".into(),
             self.progress.checkpointed_seq.lock().expect("lock").clone(),

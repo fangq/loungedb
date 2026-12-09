@@ -159,6 +159,20 @@ pub fn node(couch: &Couch, rest: &[&str], req: &Req) -> ApiResult {
                 ("message_queues", obj(vec![])),
             ]),
         )),
+        // chttpd_node: the versions of what runs JavaScript (and, here, no Erlang)
+        ["_versions"] => Ok(json(
+            200,
+            &obj(vec![
+                (
+                    "javascript_engine",
+                    obj(vec![("name", s("quickjs")), ("version", s("2024-01-13"))]),
+                ),
+                (
+                    "collation_driver",
+                    obj(vec![("name", s("icu4x")), ("library_version", s("2"))]),
+                ),
+            ]),
+        )),
         ["_restart"] => Err(ApiError::new(
             501,
             "not_implemented",

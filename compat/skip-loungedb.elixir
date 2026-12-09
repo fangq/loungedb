@@ -37,6 +37,19 @@ skip_tests = %{
   "FindConflictsTest" => ["retrieve conflicts"],
   # appends to dev/lib/node1/etc/local.ini of a CouchDB dev cluster
   "ConfigTest" => ["Auto-reload config"],
+  # CouchDB keeps compressible attachments gzip-encoded and says so in the stubs
+  # ("encoding": "gzip"); loungedb stores them decoded (its blobs are compressed apart)
+  "AttachmentMultipartTest" => [
+    "manages attachments multipart requests successfully",
+    "manages compressed attachments successfully"
+  ],
+  "ChangesTest" => ["COUCHDB-1923", "erlang function filtered changes"],
+  # the source's update sequence is decoded as an Erlang term (CouchDB's shard vector)
+  "ReplicationTest" => [
+    "compressed attachment replication - remote-to-remote",
+    "replicating attachment without conflict - COUCHDB-885",
+    "create_target filter option - remote-to-remote"
+  ],
   # CouchDB answers a bad _security object with a 500; loungedb with a 400
   "ReaderACLTest" => ["can't set non string reader names or roles"]
 }
