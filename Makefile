@@ -6,6 +6,7 @@
 #   make test          all tests
 #   make build         debug build of the workspace
 #   make hooks         use .githooks/ (format check before each commit)
+#   make coverage      test coverage report (scripts/coverage.sh)
 #
 # Rust tools: the first rustfmt/clippy found on PATH, else RUST_TOOLS (a directory with rustfmt,
 # cargo-fmt, cargo-clippy and clippy-driver; default: the distro packages unpacked in ~/.local).
@@ -27,7 +28,7 @@ endif
 
 CARGO ?= cargo
 
-.PHONY: all pretty check-format lint test build hooks clean
+.PHONY: all pretty check-format lint test build hooks clean coverage
 
 all: check-format lint test
 
@@ -45,6 +46,9 @@ test:
 
 build:
 	$(CARGO) build --workspace
+
+coverage:
+	scripts/coverage.sh
 
 hooks:
 	git config core.hooksPath .githooks
