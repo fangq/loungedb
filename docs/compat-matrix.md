@@ -61,10 +61,11 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 
 ## Known differences
 
-- Attachments of compressible types (`text/*`, JSON, JavaScript, XML) are stored as given, not
-  gzipped as CouchDB does (`[attachments] compressible_types`). Data and revisions replicate
-  exactly; CouchDB gives such attachments it receives from loungedb its own digest (md5 of its
-  gzipped bytes). Multi-range requests are answered with the whole attachment.
+- Attachments of compressible types are stored gzip-encoded as CouchDB stores them. Their
+  digests are md5s of loungedb's own gzip output, so a revision stored independently on both
+  sides can carry different digests (CouchDB's differ across zlib versions in the same way);
+  replicated revisions keep the digest they came with. Multi-range requests are answered with
+  the whole attachment.
 - `_find` without an index, and json indexes, read the fields as stored: a selector on a
   JData array payload (`_ArrayZipData_`) sees the stored reference, not its base64 text.
 - `_find`, views and `_jpath` are otherwise as CouchDB; replication ids are computed from
