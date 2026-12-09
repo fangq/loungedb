@@ -1094,7 +1094,17 @@ fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
         if let Some(l) = limit {
             res.rows.truncate(l as usize);
         }
-        return Ok(req.reply(200, &all_docs_json(h, &res, Some(&keys), include_docs, listing, false)?));
+        return Ok(req.reply(
+            200,
+            &all_docs_json(
+                h,
+                &res,
+                Some(&keys),
+                include_docs,
+                listing,
+                bool_of("update_seq", false)?,
+            )?,
+        ));
     }
     let key = key_param(req, &body, &["key"])?;
     let mut q = AllDocsQuery {

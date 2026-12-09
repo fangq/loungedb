@@ -6,6 +6,7 @@
 #   scripts/coverage.sh html       # also an HTML report in target/cov/html
 #   scripts/coverage.sh show FILE  # uncovered lines of one file (of the last run)
 #   scripts/coverage.sh missed     # uncovered lines of every file (of the last run)
+#   scripts/coverage.sh last       # the summary of the last run, without running again
 set -eu
 cd "$(dirname "$0")/.."
 SYSROOT=$(rustc --print sysroot)
@@ -16,7 +17,7 @@ OUT=target/cov
 export CARGO_TARGET_DIR=$OUT/build
 export RUSTFLAGS="-C instrument-coverage"
 export LLVM_PROFILE_FILE="$PWD/$OUT/prof/%p-%m.profraw"
-if { [ "${1:-}" != show ] && [ "${1:-}" != missed ]; } || [ ! -f "$OUT/merged.profdata" ]; then
+if { [ "${1:-}" != show ] && [ "${1:-}" != missed ] && [ "${1:-}" != last ]; } || [ ! -f "$OUT/merged.profdata" ]; then
     rm -rf "$OUT/prof"
     mkdir -p "$OUT/prof"
     cargo test -q --workspace --tests >/dev/null 2>"$OUT/test.log" || { tail -30 "$OUT/test.log"; exit 1; }
@@ -27,7 +28,7 @@ objects=$(cargo test -q --workspace --tests --no-run --message-format=json 2>/de
 first = True
 for l in sys.stdin:
     m = json.loads(l)
-    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["profile"]["test"]:
+    if m.get("reason") == "compiler-artifact" and m.get("executable") and (m["profile"]["test"] or "bin" in m["target"]["kind"]):
         print(m["executable"] if first else "-object " + m["executable"])
         first = False')
 IGNORE='(\.cargo/registry|/rustc/|rustc-[0-9]|/lib/rust|/tests/|/target/)'
