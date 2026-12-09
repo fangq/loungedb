@@ -1,1 +1,266 @@
-//! lounge-js: see docs/plan.md. (stub)
+//! lounge-js: design document functions in QuickJS (CouchDB 3.4+ uses QuickJS too).
+//!
+//! A [`Js`] is one QuickJS runtime and context, with a memory limit and a time limit per call,
+//! holding the functions of one design document. It provides what CouchDB's query server
+//! gives map, reduce, validation and filter functions (`share/server/*.js`): `emit`, `sum`,
+//! `log`, `toJSON`, `isArray`, `getRow`-free reduce semantics, and `require` for CommonJS
+//! modules kept in the design document (`views.lib`). Values cross as JSON text.
+//!
+//! A `Js` is not `Send`: make one where it is used (an indexer, a request).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rquickjs::{Context, Function, Runtime};
+
+/// The prelude: CouchDB's view environment and the entry points Rust calls.
+const PRELUDE: &str = r#"
+var __emits = null, __logs = [], __fns = [], __ddoc = {}, __modules = {};
+function emit(k, v) {
+  if (__emits === null) throw new Error("emit() outside a map function");
+  __emits.push([k === undefined ? null : k, v === undefined ? null : v]);
+}
+function sum(a) { var s = 0; for (var i = 0; i < a.length; i++) s += a[i]; return s; }
+function log(m) { __logs.push(typeof m === "string" ? m : JSON.stringify(m)); }
+function isArray(a) { return Array.isArray(a); }
+function toJSON(o) { return JSON.stringify(o); }
+function require(path, base) {
+  // CommonJS modules stored in the design document, relative to `base`
+  var parts = (base ? base.split("/").slice(0, -1) : []).concat(path.split("/"));
+  var stack = [];
+  for (var i = 0; i < parts.length; i++) {
+    if (parts[i] === "" || parts[i] === ".") continue;
+    if (parts[i] === "..") { if (!stack.length) throw new Error("require: invalid path " + path); stack.pop(); }
+    else stack.push(parts[i]);
+  }
+  var id = stack.join("/");
+  if (__modules[id]) return __modules[id].exports;
+  var src = __ddoc;
+  for (var j = 0; j < stack.length; j++) {
+    if (src === undefined || src === null) break;
+    src = src[stack[j]];
+  }
+  if (typeof src !== "string") throw new Error("require: module not found: " + path);
+  var module = { id: id, exports: {} };
+  __modules[id] = module;
+  var f = eval("(function (module, exports, require) {" + src + "\n})");
+  f(module, module.exports, function (p) { return require(p, id); });
+  return module.exports;
+}
+function __set_ddoc(json) { __ddoc = JSON.parse(json); __modules = {}; }
+function __compile(src) {
+  var f = eval("(" + src + ")");
+  if (typeof f !== "function") throw new Error("expression does not eval to a function: " + src.slice(0, 80));
+  __fns.push(f);
+  return __fns.length - 1;
+}
+function __map(ids, docjson) {
+  var out = [];
+  for (var i = 0; i < ids.length; i++) {
+    var doc = JSON.parse(docjson);
+    __emits = [];
+    try { __fns[ids[i]](doc); out.push(__emits); }
+    catch (e) { out.push({ error: String(e && e.message || e) }); }
+  }
+  __emits = null;
+  return JSON.stringify(out);
+}
+function __reduce(id, keysjson, valuesjson, rereduce) {
+  var r = __fns[id](JSON.parse(keysjson), JSON.parse(valuesjson), rereduce);
+  return JSON.stringify(r === undefined ? null : r);
+}
+function __validate(id, n, o, u, s) {
+  try { __fns[id](JSON.parse(n), JSON.parse(o), JSON.parse(u), JSON.parse(s)); return "{}"; }
+  catch (e) {
+    if (e && e.forbidden) return JSON.stringify({ forbidden: String(e.forbidden) });
+    if (e && e.unauthorized) return JSON.stringify({ unauthorized: String(e.unauthorized) });
+    return JSON.stringify({ error: String(e && e.message || e) });
+  }
+}
+function __filter(id, d, r) { return __fns[id](JSON.parse(d), JSON.parse(r)) ? true : false; }
+function __logs_take() { var l = __logs; __logs = []; return JSON.stringify(l); }
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    /// A function does not compile or throws.
+    #[error("{0}")]
+    Script(String),
+    #[error("timed out")]
+    Timeout,
+    /// `validate_doc_update` threw `{forbidden: ...}`.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    /// `validate_doc_update` threw `{unauthorized: ...}`.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+}
+
+/// What one map function emitted for a document (`[key, value]` pairs), or why it failed.
+pub type MapResult = Result<Vec<(serde_json::Value, serde_json::Value)>, String>;
+
+/// A compiled function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FnId(u32);
+
+/// One QuickJS context with a design document's functions.
+pub struct Js {
+    _rt: Runtime,
+    ctx: Context,
+    deadline: Arc<AtomicU64>,
+    epoch: Instant,
+    timeout: Duration,
+}
+
+impl Js {
+    /// A context with a memory limit (bytes) and a time limit per call.
+    pub fn new(memory_limit: usize, timeout: Duration) -> Result<Js, Error> {
+        let rt = Runtime::new().map_err(|e| Error::Script(e.to_string()))?;
+        rt.set_memory_limit(memory_limit);
+        rt.set_max_stack_size(1 << 20);
+        let deadline = Arc::new(AtomicU64::new(u64::MAX));
+        let epoch = Instant::now();
+        let d = deadline.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            epoch.elapsed().as_millis() as u64 > d.load(Ordering::Relaxed)
+        })));
+        let ctx = Context::full(&rt).map_err(|e| Error::Script(e.to_string()))?;
+        let js = Js {
+            _rt: rt,
+            ctx,
+            deadline,
+            epoch,
+            timeout,
+        };
+        js.run(|ctx| ctx.eval::<(), _>(PRELUDE))?;
+        Ok(js)
+    }
+
+    /// With CouchDB's defaults: 64 MiB, 5 s per call (`[query_server_config] os_process_timeout`).
+    pub fn with_defaults() -> Result<Js, Error> {
+        Js::new(64 << 20, Duration::from_secs(5))
+    }
+
+    fn run<R>(&self, f: impl FnOnce(&rquickjs::Ctx) -> rquickjs::Result<R>) -> Result<R, Error> {
+        self.deadline.store(
+            self.epoch.elapsed().as_millis() as u64 + self.timeout.as_millis() as u64,
+            Ordering::Relaxed,
+        );
+        let r = self.ctx.with(|ctx| match f(&ctx) {
+            Ok(v) => Ok(v),
+            Err(rquickjs::Error::Exception) => {
+                let e = ctx.catch();
+                let msg = e
+                    .as_exception()
+                    .map(|x| x.message().unwrap_or_default())
+                    .or_else(|| e.as_string().and_then(|s| s.to_string().ok()))
+                    .unwrap_or_else(|| format!("{e:?}"));
+                Err(Error::Script(msg))
+            }
+            Err(e) => Err(Error::Script(e.to_string())),
+        });
+        let late = self.epoch.elapsed().as_millis() as u64 > self.deadline.load(Ordering::Relaxed);
+        self.deadline.store(u64::MAX, Ordering::Relaxed);
+        match r {
+            Err(Error::Script(m)) if late || m.contains("interrupted") => Err(Error::Timeout),
+            r => r,
+        }
+    }
+
+    fn call<A: for<'js> rquickjs::function::IntoArgs<'js>, R: for<'js> rquickjs::FromJs<'js>>(
+        &self,
+        name: &str,
+        args: A,
+    ) -> Result<R, Error> {
+        self.run(|ctx| ctx.globals().get::<_, Function>(name)?.call::<A, R>(args))
+    }
+
+    /// Makes the design document (as JSON) available to `require`.
+    pub fn set_ddoc(&self, ddoc_json: &str) -> Result<(), Error> {
+        self.call("__set_ddoc", (ddoc_json.to_string(),))
+    }
+
+    /// Compiles a function from its source.
+    pub fn compile(&self, src: &str) -> Result<FnId, Error> {
+        let i: u32 = self.call("__compile", (src.to_string(),))?;
+        Ok(FnId(i))
+    }
+
+    /// Runs map functions on a document: per function, the emitted `[key, value]` pairs (as
+    /// JSON), or an error (the document is then left out of that view, as CouchDB does).
+    pub fn map(&self, fns: &[FnId], doc_json: &str) -> Result<Vec<MapResult>, Error> {
+        let ids: Vec<u32> = fns.iter().map(|f| f.0).collect();
+        let out: String = self.call("__map", (ids, doc_json.to_string()))?;
+        let v: Vec<serde_json::Value> = serde_json::from_str(&out).map_err(|e| Error::Script(e.to_string()))?;
+        Ok(v.into_iter()
+            .map(|r| match r {
+                serde_json::Value::Array(pairs) => Ok(pairs
+                    .into_iter()
+                    .map(|p| match p {
+                        serde_json::Value::Array(mut kv) if kv.len() == 2 => {
+                            let v = kv.pop().expect("two");
+                            (kv.pop().expect("two"), v)
+                        }
+                        other => (other, serde_json::Value::Null),
+                    })
+                    .collect()),
+                serde_json::Value::Object(o) => {
+                    Err(o.get("error").and_then(|e| e.as_str()).unwrap_or("error").to_string())
+                }
+                _ => Err("bad map output".into()),
+            })
+            .collect())
+    }
+
+    /// Runs a reduce (or rereduce) function.
+    pub fn reduce(
+        &self,
+        f: FnId,
+        keys: &serde_json::Value,
+        values: &serde_json::Value,
+        rereduce: bool,
+    ) -> Result<serde_json::Value, Error> {
+        let out: String = self.call("__reduce", (f.0, keys.to_string(), values.to_string(), rereduce))?;
+        serde_json::from_str(&out).map_err(|e| Error::Script(e.to_string()))
+    }
+
+    /// Runs `validate_doc_update(newDoc, oldDoc, userCtx, secObj)`.
+    pub fn validate(&self, f: FnId, new: &str, old: &str, user_ctx: &str, sec: &str) -> Result<(), Error> {
+        let out: String = self.call(
+            "__validate",
+            (
+                f.0,
+                new.to_string(),
+                old.to_string(),
+                user_ctx.to_string(),
+                sec.to_string(),
+            ),
+        )?;
+        let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| Error::Script(e.to_string()))?;
+        let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+        if let Some(m) = text("forbidden") {
+            return Err(Error::Forbidden(m));
+        }
+        if let Some(m) = text("unauthorized") {
+            return Err(Error::Unauthorized(m));
+        }
+        if let Some(m) = text("error") {
+            return Err(Error::Script(m));
+        }
+        Ok(())
+    }
+
+    /// Runs a filter function on a document and a request object.
+    pub fn filter(&self, f: FnId, doc: &str, req: &str) -> Result<bool, Error> {
+        self.call("__filter", (f.0, doc.to_string(), req.to_string()))
+    }
+
+    /// The messages `log()` collected since the last call.
+    pub fn take_logs(&self) -> Vec<String> {
+        self.call::<_, String>("__logs_take", ())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+}
