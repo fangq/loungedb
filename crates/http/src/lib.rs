@@ -10,11 +10,13 @@ mod auth;
 mod changes;
 pub mod couch;
 mod find;
+pub mod lenient;
 mod multipart;
 mod ndarray;
 mod node;
 mod replicate;
 mod util;
+mod uuids;
 mod views;
 
 use std::sync::Arc;
@@ -25,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 
 pub use couch::{Config, Couch, DbHandle};
+pub use lenient::LenientListener;
 pub use util::ApiError;
 use util::{split_path, Req};
 
@@ -46,10 +49,22 @@ async fn handle(State(couch): State<Arc<Couch>>, request: Request) -> Response {
             std::time::Instant::now(),
         )
     });
-    let resp = match handle_inner(couch, request, None).await {
-        Ok(r) => r,
-        Err(e) => e.into_response(),
+    let rid = request_id(request.headers());
+    let jsonp = jsonp_callback(&couch, &request);
+    let mut resp = match jsonp {
+        Some(Err(e)) => e.into_response(),
+        cb => {
+            let r = match handle_inner(couch, request, None).await {
+                Ok(r) => r,
+                Err(e) => e.into_response(),
+            };
+            match cb {
+                Some(Ok(cb)) => wrap_jsonp(r, &cb).await,
+                _ => r,
+            }
+        }
     };
+    resp.headers_mut().insert("x-couch-request-id", rid);
     if let Some((method, uri, t0)) = log {
         eprintln!(
             "{method} {uri} {} {}ms",
@@ -58,6 +73,78 @@ async fn handle(State(couch): State<Arc<Couch>>, request: Request) -> Response {
         );
     }
     resp
+}
+
+/// A GET's `?callback=` when `[chttpd] allow_jsonp` is on: the name, or 400 for one that is not
+/// letters, digits and `._[]` (`couch_httpd:validate_callback/1`).
+fn jsonp_callback(couch: &Couch, request: &Request) -> Option<Result<String, ApiError>> {
+    if request.method() != axum::http::Method::GET {
+        return None;
+    }
+    let query = request.uri().query()?.as_bytes();
+    let cb = form_urlencoded::parse(query)
+        .find(|(k, _)| k == "callback")
+        .map(|(_, v)| v.into_owned())?;
+    // endless feeds are not wrapped
+    if form_urlencoded::parse(query).any(|(k, v)| k == "feed" && (v == "continuous" || v == "eventsource")) {
+        return None;
+    }
+    if !node::setting_bool(couch, "chttpd", "allow_jsonp", false) {
+        return None;
+    }
+    let ok = cb
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'[' | b']'));
+    Some(if ok {
+        Ok(cb)
+    } else {
+        Err(ApiError::bad_request("invalid_callback"))
+    })
+}
+
+/// A JSON response as `/* CouchDB */callback(...);` (`application/javascript`).
+async fn wrap_jsonp(resp: Response, cb: &str) -> Response {
+    use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+    let is_json = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("application/json"));
+    if !is_json || cb.is_empty() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    let mut out = Vec::with_capacity(bytes.len() + cb.len() + 16);
+    out.extend_from_slice(b"/* CouchDB */");
+    out.extend_from_slice(cb.as_bytes());
+    out.push(b'(');
+    out.extend_from_slice(bytes.strip_suffix(b"\n").unwrap_or(&bytes));
+    out.extend_from_slice(b");\n");
+    parts.headers.remove(CONTENT_LENGTH);
+    parts.headers.insert(
+        CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/javascript"),
+    );
+    Response::from_parts(parts, Body::from(out))
+}
+
+/// The client's `X-Couch-Request-ID`, or a new one (10 hex digits, as chttpd makes them).
+fn request_id(headers: &axum::http::HeaderMap) -> axum::http::HeaderValue {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(v) = headers.get("x-couch-request-id") {
+        return v.clone();
+    }
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let x = (t ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) & 0xff_ffff_ffff;
+    axum::http::HeaderValue::from_str(&format!("{x:010x}")).expect("hex")
 }
 
 /// Answers a request as a given user, without authenticating it (the replicator's own
@@ -88,9 +175,26 @@ async fn handle_inner(
                 .collect()
         })
         .unwrap_or_default();
+    // `X-HTTP-Method-Override` on a POST (chttpd:handle_request_int/1)
+    let method = match parts
+        .headers
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(m)
+            if parts.method == axum::http::Method::POST
+                && ["GET", "HEAD", "POST", "PUT", "DELETE", "TRACE", "CONNECT", "COPY"].contains(&m) =>
+        {
+            axum::http::Method::from_bytes(m.as_bytes()).unwrap_or(parts.method)
+        }
+        _ => parts.method,
+    };
     let req = Req {
-        method: parts.method,
-        path: split_path(parts.uri.path()),
+        method,
+        path: split_path(
+            parts.uri.path(),
+            node::setting_bool(&couch, "chttpd", "decode_plus_to_space", true),
+        ),
         query,
         headers: parts.headers,
         body,

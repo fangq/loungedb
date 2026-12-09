@@ -53,6 +53,8 @@ struct Args {
     filter: Filter,
     /// Heartbeat interval; with one, the feed runs until the client leaves.
     heartbeat: Option<Duration>,
+    /// `heartbeat_seq=true`: heartbeats carry the sequence when it moved on.
+    heartbeat_seq: bool,
     timeout: Duration,
 }
 
@@ -180,7 +182,24 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
         conflicts: req.flag_or("conflicts", false)?,
         style,
         filter,
-        heartbeat: ms("heartbeat")?,
+        heartbeat: match req.param("heartbeat") {
+            None => None,
+            Some("true") => Some(DEFAULT_TIMEOUT),
+            Some(v) => match v.parse::<i64>() {
+                Ok(n) if n > 0 => Some(Duration::from_millis(n as u64)),
+                Ok(_) => {
+                    return Err(ApiError::bad_request(
+                        "The heartbeat value should be a positive integer (in milliseconds).",
+                    ))
+                }
+                Err(_) => {
+                    return Err(ApiError::bad_request(
+                        "Invalid heartbeat value. Expecting a positive integer value (in milliseconds).",
+                    ))
+                }
+            },
+        },
+        heartbeat_seq: req.param("heartbeat_seq") == Some("true"),
         timeout: ms("timeout")?.unwrap_or(DEFAULT_TIMEOUT),
     })
 }
@@ -386,6 +405,7 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
     let limit = a.limit.unwrap_or(u64::MAX);
     let mut last_seq = since;
     let mut pending = 0;
+    let mut beat_seq: Option<u64> = None;
     if a.feed == Feed::Longpoll && !send("{\"results\":[\n".into()).await {
         return;
     }
@@ -424,8 +444,21 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
                     continue 'outer;
                 }
                 _ = async { beat.expect("guarded").await }, if a.heartbeat.is_some() => {
-                    let hb = if a.feed == Feed::EventSource { "event: heartbeat\ndata: \n\n" } else { "\n" };
-                    if !send(hb.into()).await {
+                    // chttpd_db:heartbeat_seq_due/2: the sequence once it differs from the last sent
+                    let with_seq = a.heartbeat_seq && beat_seq != Some(last_seq);
+                    let seq_json = || to_json(&s(format_seq(last_seq)));
+                    let hb = match (a.feed, with_seq) {
+                        (Feed::EventSource, true) => format!("event: heartbeat\ndata: \nid: {}\n\n", seq_json()),
+                        (Feed::EventSource, false) => "event: heartbeat\ndata: \n\n".to_string(),
+                        (Feed::Continuous, true) => {
+                            format!("{{\"seq\":{},\"id\":null,\"changes\":[]}}\n", seq_json())
+                        }
+                        _ => "\n".to_string(),
+                    };
+                    if with_seq {
+                        beat_seq = Some(last_seq);
+                    }
+                    if !send(hb).await {
                         return;
                     }
                 }

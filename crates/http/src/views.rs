@@ -88,6 +88,8 @@ fn parse_query(req: &Req, body: &Object) -> Result<(ViewQuery, bool), ApiError> 
     if let Some(k) = get(&["keys"])? {
         match k {
             JValue::Array(a) => q.keys = Some(a),
+            // in a body it is the request that is wrong (couch_mrview_util:get_view_keys/1)
+            _ if req.param("keys").is_none() => return Err(ApiError::bad_request("`keys` member must be an array.")),
             _ => {
                 return Err(ApiError::new(
                     400,
@@ -158,7 +160,10 @@ pub fn view(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
     let body = match req.method {
         Method::GET | Method::HEAD => Object::new(),
         Method::POST if req.body.is_empty() => Object::new(),
-        Method::POST => req.json_object()?,
+        Method::POST => match req.json_body()? {
+            JValue::Object(o) => o,
+            _ => return Err(ApiError::bad_request("Request body must be a JSON object")),
+        },
         _ => return Err(ApiError::method_not_allowed("GET,POST,HEAD")),
     };
     let ix = index_of(h, ddoc)?;

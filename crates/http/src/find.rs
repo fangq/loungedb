@@ -376,7 +376,7 @@ fn parse_find(req: &Req) -> Result<Find, ApiError> {
         Some(_) => return Err(mango_error(400, "invalid_param", "fields must be a list of strings")),
     };
     let use_index = match body.get("use_index") {
-        None => None,
+        None | Some(JValue::Null) => None,
         Some(JValue::Str(d)) => Some((d.to_string(), None)),
         Some(JValue::Array(a)) => match a.as_slice() {
             [JValue::Str(d)] => Some((d.to_string(), None)),
@@ -400,12 +400,14 @@ fn parse_find(req: &Req) -> Result<Find, ApiError> {
     let bookmark = match body.get("bookmark").and_then(JValue::as_str) {
         None | Some("nil") | Some("") => None,
         Some(b) => {
-            let bytes = URL_SAFE_NO_PAD
-                .decode(b.trim_end_matches('='))
-                .map_err(|_| mango_error(400, "invalid_bookmark", "Invalid bookmark value"))?;
+            let bad = || {
+                let shown = serde_json::Value::String(b.to_string());
+                mango_error(400, "invalid_bookmark", format!("Invalid bookmark value: {shown}"))
+            };
+            let bytes = URL_SAFE_NO_PAD.decode(b.trim_end_matches('=')).map_err(|_| bad())?;
             Some(
                 serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .map_err(|_| mango_error(400, "invalid_bookmark", "Invalid bookmark value"))?
+                    .map_err(|_| bad())?
                     .into(),
             )
         }

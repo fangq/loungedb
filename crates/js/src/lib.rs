@@ -50,7 +50,19 @@ function require(path, base) {
 }
 function __set_ddoc(json) { __ddoc = JSON.parse(json); __modules = {}; }
 function __compile(src) {
-  var f = eval("(" + src + ")");
+  var f;
+  try {
+    f = eval("(" + src + ")");
+  } catch (e) {
+    // "function (doc) {...};" with a statement's semicolon, maybe a comment after it
+    var t = src, prev;
+    do {
+      prev = t;
+      t = t.replace(/\s+$/, "").replace(/;$/, "").replace(/\/\*[\s\S]*?\*\/$/, "").replace(/\/\/[^\n]*$/, "");
+    } while (t !== prev);
+    if (t === src) throw e;
+    f = eval("(" + t + ")");
+  }
   if (typeof f !== "function") throw new Error("expression does not eval to a function: " + src.slice(0, 80));
   __fns.push(f);
   return __fns.length - 1;

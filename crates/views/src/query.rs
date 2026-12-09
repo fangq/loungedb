@@ -113,9 +113,10 @@ impl ViewIndex {
                 with(hi, Bound::Excluded(top)),
             );
         }
+        let collation = self.views[vi_of(prefix)].collation;
         let with = |key: &JValue, docid: Option<&str>, tail: &[u8]| {
             let mut b = prefix.to_vec();
-            write_sort_key(key, self.collation, &mut b);
+            write_sort_key(key, collation, &mut b);
             if let Some(d) = docid {
                 push_doc_id(&mut b, d);
             }
@@ -202,6 +203,21 @@ impl ViewIndex {
             (Some(false), _) | (None, None) => None,
             (_, Some(r)) => Some(r.clone()),
         };
+        // couch_mrview_util:validate_args/1: a range that is upside down for its direction
+        if let (None, Some(sk), Some(ek)) = (&q.keys, &q.start_key, &q.end_key) {
+            let o = lounge_collate::compare_with(sk, ek, def.collation).then_with(|| {
+                match (&q.start_docid, &q.end_docid) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    _ => std::cmp::Ordering::Equal,
+                }
+            });
+            if (!q.descending && o.is_gt()) || (q.descending && o.is_lt()) {
+                return Err(Error::BadRequest(
+                    "No rows can match your key range, reverse your start_key and end_key or set descending=true"
+                        .into(),
+                ));
+            }
+        }
         if reduce.is_some() && q.include_docs {
             return Err(Error::BadRequest("`include_docs` is invalid for reduce".into()));
         }
@@ -305,7 +321,7 @@ impl ViewIndex {
                     Some(q.group_level.unwrap_or(0))
                 };
                 let mut groups: Vec<(JValue, Vec<JValue>, Vec<JValue>)> = Vec::new();
-                let collation = self.collation;
+                let collation = def.collation;
                 for rq in &ranges {
                     // groups never span two keys of `keys`
                     let range_start = groups.len();
@@ -451,7 +467,15 @@ pub fn result_json(r: &ViewResult, with_seq: bool) -> JValue {
                 .map(|(k, v)| {
                     let mut m = Object::new();
                     m.insert("key".into(), k.clone());
-                    m.insert("value".into(), v.clone());
+                    match v.as_object().and_then(|o| o.get(crate::index::OVERFLOW)) {
+                        Some(reason) => {
+                            m.insert("error".into(), JValue::Str("reduce_overflow_error".into()));
+                            m.insert("reason".into(), reason.clone());
+                        }
+                        None => {
+                            m.insert("value".into(), v.clone());
+                        }
+                    }
                     JValue::Object(m)
                 })
                 .collect();

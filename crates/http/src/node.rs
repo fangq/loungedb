@@ -64,6 +64,20 @@ fn with_ini<T>(couch: &Couch, f: impl FnOnce(&mut Ini) -> T) -> T {
     f(g.as_mut().expect("set"))
 }
 
+/// A runtime setting (`/_node/_local/_config/{section}/{key}`).
+pub fn setting(couch: &Couch, section: &str, key: &str) -> Option<String> {
+    with_ini(couch, |ini| ini.get(section).and_then(|m| m.get(key)).cloned())
+}
+
+/// A boolean runtime setting, `default` when unset or not `true`/`false`.
+pub fn setting_bool(couch: &Couch, section: &str, key: &str, default: bool) -> bool {
+    match setting(couch, section, key).as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        _ => default,
+    }
+}
+
 fn section_json(sec: &BTreeMap<String, String>) -> JValue {
     let mut o = Object::new();
     for (k, v) in sec {
@@ -167,19 +181,45 @@ pub fn membership(req: &Req) -> ApiResult {
     ))
 }
 
+/// The database names `_all_dbs` and `GET _dbs_info` list: `startkey`/`endkey` (and the
+/// `start_key`/`end_key` spellings, JSON strings, end inclusive), `descending`, `skip`, `limit`.
+pub fn list_dbs(couch: &Couch, req: &Req) -> Result<Vec<String>, ApiError> {
+    let key = |a: &str, b: &str| -> Result<Option<String>, ApiError> {
+        let v = match req.json_param(a)? {
+            Some(v) => Some(v),
+            None => req.json_param(b)?,
+        };
+        Ok(v.and_then(|v| v.as_str().map(String::from)))
+    };
+    let (start, end) = (key("startkey", "start_key")?, key("endkey", "end_key")?);
+    let descending = req.flag_or("descending", false)?;
+    let mut all = couch.all_dbs();
+    if descending {
+        all.reverse();
+    }
+    let skip = req.uint("skip")?.unwrap_or(0) as usize;
+    let limit = req.uint("limit")?.map_or(usize::MAX, |l| l as usize);
+    Ok(all
+        .into_iter()
+        .filter(|n| {
+            let after_start = start
+                .as_deref()
+                .is_none_or(|k| if descending { n.as_str() <= k } else { n.as_str() >= k });
+            let before_end = end
+                .as_deref()
+                .is_none_or(|k| if descending { n.as_str() >= k } else { n.as_str() <= k });
+            after_start && before_end
+        })
+        .skip(skip)
+        .take(limit)
+        .collect())
+}
+
 /// `GET /_dbs_info` (every database) and `POST /_dbs_info` (`{"keys": [...]}`).
 pub fn dbs_info(couch: &Couch, req: &Req) -> ApiResult {
     access::check_server_admin(req)?;
     let names: Vec<String> = match req.method {
-        Method::GET | Method::HEAD => {
-            let mut all = couch.all_dbs();
-            if req.flag_or("descending", false)? {
-                all.reverse();
-            }
-            let skip = req.uint("skip")?.unwrap_or(0) as usize;
-            let limit = req.uint("limit")?.map_or(usize::MAX, |l| l as usize);
-            all.into_iter().skip(skip).take(limit).collect()
-        }
+        Method::GET | Method::HEAD => list_dbs(couch, req)?,
         Method::POST => {
             let body = req.json_object()?;
             let Some(JValue::Array(keys)) = body.get("keys") else {

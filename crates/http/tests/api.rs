@@ -156,7 +156,15 @@ async fn documents() {
     // bad input
     assert_eq!(t.put("/db/x", json!([1])).await.1["error"], "bad_request");
     assert_eq!(t.put("/db/x", json!({"_foo":1})).await.1["error"], "doc_validation");
-    assert_eq!(t.put("/db/_bad", json!({})).await.0, 404, "unknown _ endpoints");
+    // other _-names are document ids to chttpd, and illegal ones
+    assert_eq!(
+        t.put("/db/_bad", json!({})).await,
+        (
+            400,
+            json!({"error":"illegal_docid","reason":"Only reserved document ids may start with underscore."})
+        )
+    );
+    assert_eq!(t.get("/db/_bad").await.0, 404);
     assert_eq!(t.get("/db/x?rev=junk").await.0, 400);
     // design documents
     let (s, v) = t.put("/db/_design/foo", json!({"views":{}})).await;

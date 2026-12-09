@@ -877,6 +877,7 @@ dependencies = [
  "flate2",
  "form_urlencoded",
  "futures-util",
+ "getrandom 0.3.4",
  "hmac",
  "http-body-util",
  "lounge-auth",

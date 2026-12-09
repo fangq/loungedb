@@ -63,6 +63,7 @@ pub struct Couch {
     /// Passwords already checked: name -> (the stored hash checked against, sha256 of the
     /// password), so that pbkdf2 runs once per password (`couch_passwords_cache`).
     pub(crate) pw_cache: Mutex<HashMap<String, (String, [u8; 32])>>,
+    pub(crate) uuid_state: crate::uuids::UuidState,
     /// The validation functions of each database, with the design revisions they come from.
     pub(crate) vdus: Mutex<HashMap<String, (Vec<(String, String)>, Arc<Vec<(String, lounge_jvalue::Object)>>)>>,
     /// The running replications.
@@ -128,6 +129,7 @@ impl Couch {
             dbs: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
             pw_cache: Mutex::new(HashMap::new()),
+            uuid_state: Default::default(),
             vdus: Mutex::new(HashMap::new()),
             replicator: lounge_replicator::Scheduler::new(),
             me: std::sync::Weak::new(),

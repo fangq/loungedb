@@ -182,6 +182,8 @@ async fn main() {
     let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
         let _ = tcp.set_nodelay(true);
     });
+    // raw `"` in request targets, as mochiweb takes them
+    let listener = lounge_http::LenientListener(listener);
     if let Err(e) = axum::serve(listener, router(couch))
         .with_graceful_shutdown(shutdown)
         .await

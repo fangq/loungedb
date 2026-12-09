@@ -53,6 +53,8 @@ pub struct ViewDef {
     pub name: String,
     pub map: Map,
     pub reduce: Option<Reduce>,
+    /// The view's `options.collation` (CouchDB's per-view option), or the design document's.
+    pub collation: Collation,
 }
 
 /// The views of one design document.
@@ -62,7 +64,6 @@ pub struct ViewIndex {
     pub sig: [u8; 16],
     pub language: String,
     pub views: Vec<ViewDef>,
-    pub collation: Collation,
     pub include_design: bool,
     ddoc_json: String,
 }
@@ -145,10 +146,19 @@ impl ViewIndex {
                 Some(JValue::Str(r)) => Some(Reduce::from_source(r)?),
                 Some(_) => return Err(Error::BadRequest(format!("View {name}: reduce must be a string"))),
             };
+            let view_collation = match v
+                .get("options")
+                .and_then(JValue::as_object)
+                .and_then(|o| o.get("collation"))
+            {
+                Some(c) => Collation::from_option(c.as_str()),
+                None => collation,
+            };
             defs.push(ViewDef {
                 name: name.to_string(),
                 map,
                 reduce,
+                collation: view_collation,
             });
         }
         if defs.is_empty() {
@@ -168,7 +178,6 @@ impl ViewIndex {
             sig,
             language,
             views: defs,
-            collation,
             include_design,
             ddoc_json,
         }))
@@ -388,7 +397,7 @@ impl ViewIndex {
         for (vi, rows) in emitted.iter().enumerate() {
             for (k, v) in rows {
                 let mut key = self.prefix(vi);
-                write_sort_key(k, self.collation, &mut key);
+                write_sort_key(k, self.views[vi].collation, &mut key);
                 push_doc_id(&mut key, id);
                 key.extend_from_slice(&n.to_be_bytes());
                 n += 1;
@@ -473,10 +482,19 @@ impl ViewIndex {
         let lock = lock_for(db.name(), &self.sig);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut meta = self.meta(db)?;
-        let collator = if self.collation == Collation::Raw {
+        // raw views are marked one by one ("raw" alone when the first is the only one, as
+        // indexes written before per-view collation have it)
+        let raws: String = self
+            .views
+            .iter()
+            .map(|v| if v.collation == Collation::Raw { 'r' } else { 'u' })
+            .collect();
+        let collator = if !raws.contains('r') {
+            format!("{COLLATOR_VERSION}{LAYOUT}")
+        } else if raws.chars().all(|c| c == 'r') {
             format!("raw{LAYOUT}")
         } else {
-            format!("{COLLATOR_VERSION}{LAYOUT}")
+            format!("{COLLATOR_VERSION}:{raws}{LAYOUT}")
         };
         if meta.collator != collator || meta.counts.len() != self.views.len() {
             if meta.collator != collator && !meta.collator.is_empty() {
@@ -683,6 +701,32 @@ pub fn info(ix: &ViewIndex, db: &Database) -> Result<JValue, Error> {
     Ok(JValue::Object(o))
 }
 
+/// The member name of a reduce result that marks a `reduce_overflow_error` (its value is the
+/// reason); the row is rendered as CouchDB's error row.
+pub const OVERFLOW: &str = "\u{0}reduce_overflow_error";
+
+/// The reduce limit of CouchDB's query server (`[query_server_config] reduce_limit`, with
+/// `reduce_limit_threshold` 5000 and `reduce_limit_ratio` 2): a JavaScript reduce whose
+/// output is long and not much shorter than its input is an error.
+fn overflow(input: &[&serde_json::Value], out: &serde_json::Value) -> Option<JValue> {
+    let out_len = out.to_string().len();
+    if out_len <= 5000 {
+        return None;
+    }
+    let in_len: usize = input.iter().map(|v| v.to_string().len()).sum();
+    if out_len * 2 <= in_len {
+        return None;
+    }
+    let mut o = Object::new();
+    o.insert(
+        OVERFLOW.into(),
+        JValue::Str(
+            format!("Reduce output must shrink more rapidly: input size: {in_len} output size: {out_len}").into(),
+        ),
+    );
+    Some(JValue::Object(o))
+}
+
 pub(crate) fn reduce_with(
     r: &Reduce,
     js: &mut Option<(Js, lounge_js::FnId)>,
@@ -703,18 +747,20 @@ pub(crate) fn reduce_with(
             // reduce in chunks, then rereduce the partial results
             let mut partial = Vec::new();
             for (kc, vc) in keys.chunks(CHUNK).zip(values.chunks(CHUNK)) {
-                let ks: Vec<serde_json::Value> = kc.iter().map(serde_json::Value::from).collect();
-                partial.push(JValue::from(j.reduce(
-                    *f,
-                    &serde_json::Value::Array(ks),
-                    &to(vc),
-                    false,
-                )?));
+                let ks = serde_json::Value::Array(kc.iter().map(serde_json::Value::from).collect());
+                let vs = to(vc);
+                let out = j.reduce(*f, &ks, &vs, false)?;
+                if let Some(e) = overflow(&[&ks, &vs], &out) {
+                    return Ok(e);
+                }
+                partial.push(JValue::from(out));
             }
             if partial.len() == 1 {
                 Ok(partial.pop().expect("one"))
             } else {
-                Ok(j.reduce(*f, &serde_json::Value::Null, &to(&partial), true)?.into())
+                let vs = to(&partial);
+                let out = j.reduce(*f, &serde_json::Value::Null, &vs, true)?;
+                Ok(overflow(&[&vs], &out).unwrap_or_else(|| out.into()))
             }
         }
         b => {

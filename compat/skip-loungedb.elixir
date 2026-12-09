@@ -1,0 +1,40 @@
+# Tests of CouchDB's Elixir suite that loungedb does not run (compat/run-elixir.sh).
+# Evaluated by Couch.Test.Suite as the --exclude file: a map of module => test names.
+# It starts from CouchDB's own skip.elixir and adds whole modules and single tests.
+
+# Whole modules: features loungedb leaves out by design (see docs/compat-matrix.md), or
+# tests that need a CouchDB cluster or Erlang internals.
+skip_modules = [
+  # clustering, sharding, partitions (Phase 8 / not planned)
+  "WithQuorumTest", "WithoutQuorumTest", "ReshardAllDocsTest", "ReshardBasicTest",
+  "ReshardChangesFeedTest", "PartitionAllDocsTest", "PartitionCrudTest", "PartitionDDocTest",
+  "PartitionDesignDocsTest", "PartitionMangoTest", "PartitionSizeLimitTest", "PartitionSizeTest",
+  "PartitionViewUpdateTest", "ViewPartitionTest", "PartitionedCoveringIndexTest",
+  # query servers other than JavaScript
+  "CoffeeTest", "ErlangViewsTest",
+  # deprecated render functions not implemented
+  "ShowDocumentsTest", "ListViewsTest", "RewriteTest", "RewriteJSTest",
+  # needs a disk-space monitor or Erlang node access
+  "DiskMonitorTest",
+  # not implemented yet
+  "JwtAuthTest", "JwtRolesClaimTest", "ProxyAuthTest"
+]
+
+# Single tests: "module" => ["test name", ...]
+skip_tests = %{}
+
+{couch_skip, _} = Code.eval_file("test/elixir/test/config/skip.elixir")
+{suite, _} = Code.eval_file("test/elixir/test/config/suite.elixir")
+
+whole =
+  suite
+  |> Enum.filter(fn {mod, _} -> Atom.to_string(mod) in skip_modules end)
+  |> Map.new()
+
+[couch_skip, whole, skip_tests]
+|> Enum.reduce(%{}, fn m, acc ->
+  Enum.reduce(m, acc, fn {k, v}, acc2 ->
+    k = if is_atom(k), do: k, else: String.to_atom(k)
+    Map.update(acc2, k, v, &Enum.uniq(&1 ++ v))
+  end)
+end)

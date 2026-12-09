@@ -14,6 +14,35 @@ use crate::util::{json, obj, ok_with, s, with_etag, ApiError, ApiResult, Req};
 
 const VERSION: &str = "3.5.0";
 
+/// `couch_util:url_encode`: all but letters, digits and `_.-:` as `%XX`.
+pub(crate) fn url_encode(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for b in t.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// `chttpd:absolute_uri/2`: the request's scheme and host (`X-Forwarded-Host`, or the header
+/// `[chttpd] x_forwarded_host` names, then `Host`) before `path`.
+pub(crate) fn absolute_uri(couch: &Couch, req: &Req, path: &str) -> Option<HeaderValue> {
+    let xhost = crate::node::setting(couch, "chttpd", "x_forwarded_host").unwrap_or_else(|| "X-Forwarded-Host".into());
+    let host = req.header(&xhost).or_else(|| req.header("host")).unwrap_or("127.0.0.1");
+    let xssl = crate::node::setting(couch, "chttpd", "x_forwarded_ssl").unwrap_or_else(|| "X-Forwarded-Ssl".into());
+    let xproto =
+        crate::node::setting(couch, "chttpd", "x_forwarded_proto").unwrap_or_else(|| "X-Forwarded-Proto".into());
+    let scheme = if req.header(&xssl) == Some("on") || req.header(&xproto) == Some("https") {
+        "https"
+    } else {
+        "http"
+    };
+    HeaderValue::from_str(&format!("{scheme}://{host}{path}")).ok()
+}
+
 /// Answers every request but the streaming `_changes` feeds.
 pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
     let path: Vec<&str> = req.path.iter().map(String::as_str).collect();
@@ -27,7 +56,8 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         ["_active_tasks"] | ["_scheduler", ..] => crate::replicate::scheduler(couch, &path, &req),
         ["_all_dbs"] => only(&req, &[Method::GET], || {
             access::check_server_admin(&req)?;
-            Ok(json(200, &JValue::Array(couch.all_dbs().into_iter().map(s).collect())))
+            let names = crate::node::list_dbs(couch, &req)?;
+            Ok(json(200, &JValue::Array(names.into_iter().map(s).collect())))
         }),
         [first, ..] if first.starts_with('_') && validate_db_name(first).is_err() => {
             Err(ApiError::new(400, "illegal_database_name", format!("Name: '{first}'. Only lowercase characters (a-z), digits (0-9), and any of the characters _, $, (, ), +, -, and / are allowed. Must begin with a letter.")))
@@ -72,14 +102,26 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                     std::thread::spawn(move || h2.db.compact());
                     Ok(json(202, &ok_with(vec![])))
                 }),
-["_view_cleanup"] => crate::views::cleanup(&h, &req),
+                ["_view_cleanup"] => crate::views::cleanup(&h, &req),
+                ["_temp_view"] => Err(ApiError::new(410, "gone", "Temporary views are not supported in CouchDB")),
                 ["_purge"] => only(&req, &[Method::POST], || purge(&h, &req)),
                 ["_purged_infos"] => only(&req, &[Method::GET], || purged_infos(&h)),
                 ["_design", name] => doc_req(couch, &h, &format!("_design/{name}"), &req),
                 ["_design", name, "_view", v] => crate::views::view(&h, &format!("_design/{name}"), v, &req),
                 ["_design", name, "_view", v, "queries"] => crate::views::queries(&h, &format!("_design/{name}"), v, &req),
                 ["_design", name, "_info"] => crate::views::info(&h, &format!("_design/{name}"), &req),
+                ["_local"] | ["_local/"] => Err(ApiError::bad_request("Invalid _local document id.")),
                 ["_local", name] => doc_req(couch, &h, &format!("_local/{name}"), &req),
+                ["_local", _, ..] => Err(ApiError::bad_request("_local documents do not accept attachments.")),
+                // any other _-name is a document id to chttpd, refused when written
+                [special]
+                    if special.starts_with('_')
+                        && !special.starts_with("_design/")
+                        && !special.starts_with("_local/")
+                        && !matches!(req.method, Method::GET | Method::HEAD) =>
+                {
+                    doc_req(couch, &h, special, &req)
+                }
                 // an id sent as one encoded segment (_design%2Ffoo) is a document
                 [special, ..]
                     if special.starts_with('_')
@@ -138,17 +180,39 @@ fn welcome(couch: &Couch, req: &Req) -> ApiResult {
 
 fn uuids(couch: &Couch, req: &Req) -> ApiResult {
     only(req, &[Method::GET], || {
-        let n = req.uint("count")?.unwrap_or(1);
-        if n > 1000 {
+        let max = crate::node::setting(couch, "uuids", "max_count")
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(1000u64);
+        let n = match req.param("count") {
+            None => 1,
+            Some(c) => c
+                .parse::<u64>()
+                .map_err(|_| ApiError::bad_request("count must be a positive integer"))?,
+        };
+        if n > max {
             return Err(ApiError::bad_request("count parameter too large"));
         }
-        let list = (0..n).map(|_| s(couch.new_uuid())).collect();
+        let ids: Vec<String> = (0..n).map(|_| couch.doc_uuid()).collect();
+        let etag: String = {
+            use md5::Digest;
+            md5::Md5::digest(ids.join(",").as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let list = ids.into_iter().map(s).collect();
         let mut r = json(200, &obj(vec![("uuids", JValue::Array(list))]));
-        r.headers_mut().insert(
+        let hs = r.headers_mut();
+        hs.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("must-revalidate, no-cache"),
         );
-        Ok(r)
+        hs.insert(
+            header::EXPIRES,
+            HeaderValue::from_static("Mon, 01 Jan 1990 00:00:00 GMT"),
+        );
+        hs.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        Ok(with_etag(r, &etag))
     })
 }
 
@@ -199,7 +263,7 @@ fn db_req(couch: &Couch, db: &str, req: &Req) -> ApiResult {
         Method::PUT => {
             couch.create_db(db)?;
             let mut r = json(201, &ok_with(vec![]));
-            if let Ok(v) = HeaderValue::from_str(&format!("/{db}")) {
+            if let Some(v) = absolute_uri(couch, req, &format!("/{}", url_encode(db))) {
                 r.headers_mut().insert(header::LOCATION, v);
             }
             Ok(r)
@@ -217,7 +281,7 @@ fn db_req(couch: &Couch, db: &str, req: &Req) -> ApiResult {
             let h = couch.get_db(db)?;
             let mut body = req.json_object()?;
             if !body.contains_key("_id") {
-                body.insert("_id".into(), s(couch.new_uuid()));
+                body.insert("_id".into(), s(couch.doc_uuid()));
             }
             let id = body.get("_id").and_then(JValue::as_str).unwrap_or_default().to_string();
             let body = JValue::Object(body);
@@ -341,6 +405,8 @@ fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
             }
             o.insert("_deleted".into(), JValue::Bool(true));
             if rev.is_none() && !local {
+                // a missing (or deleted) document is 404, one that is there needs its rev
+                h.db.get_doc(id, None)?;
                 return Err(lounge_db::Error::Conflict.into());
             }
             put_doc(couch, h, id, Doc::from_json(JValue::Object(o))?, 0, req, None).map(|r| {
@@ -617,7 +683,8 @@ fn att_req(couch: &Couch, h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiR
             let status = if req.method == Method::PUT { 201 } else { 200 };
             let mut r = json(status, &ok_with(vec![("id", s(id)), ("rev", s(new_rev.to_string()))]));
             if req.method == Method::PUT {
-                if let Ok(v) = HeaderValue::from_str(&format!("/{}/{}/{}", h.db.name(), id, name)) {
+                let path = format!("/{}/{}/{}", h.db.name(), url_encode(id), url_encode(name));
+                if let Some(v) = absolute_uri(couch, req, &path) {
                     r.headers_mut().insert(header::LOCATION, v);
                 }
             }
@@ -792,7 +859,8 @@ fn put_doc(
         json(201, &ok_with(vec![("id", s(id)), ("rev", s(&rev))]))
     };
     let mut resp = with_etag(resp, &rev);
-    if let Ok(v) = HeaderValue::from_str(&format!("/{}/{}", h.db.name(), id)) {
+    let path = format!("/{}/{}", url_encode(h.db.name()), url_encode(id));
+    if let Some(v) = absolute_uri(couch, req, &path) {
         resp.headers_mut().insert(header::LOCATION, v);
     }
     Ok(resp)
@@ -819,7 +887,7 @@ fn bulk_docs(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
             if !new_edits {
                 return Err(ApiError::bad_request("Document id must not be empty"));
             }
-            d.id = couch.new_uuid();
+            d.id = couch.doc_uuid();
         }
         if d.id.starts_with("_local/") {
             slots.push(Err(d));
@@ -1135,11 +1203,24 @@ fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
             q.end = clamp_hi(q.end);
         }
     }
-    let res = if listing == Listing::Local {
+    let mut res = if listing == Listing::Local {
         h.db.local_docs(&q)?
     } else {
         h.db.all_docs(&q)?
     };
+    if listing == Listing::Design {
+        // total_rows counts the design documents (couch_mrview:get_total_rows/2)
+        let rank = |k: &str| -> Result<u64, ApiError> {
+            Ok(h.db
+                .all_docs(&AllDocsQuery {
+                    start: Some(k.to_string()),
+                    limit: Some(0),
+                    ..Default::default()
+                })?
+                .offset)
+        };
+        res.total_rows = rank("_design0")?.saturating_sub(rank("_design/")?);
+    }
     let with_seq = bool_of("update_seq", false)?;
     Ok(req.reply(200, &all_docs_json(h, &res, None, include_docs, listing, with_seq)?))
 }

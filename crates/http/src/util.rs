@@ -183,6 +183,19 @@ impl Req {
         if self.body.is_empty() {
             return Err(ApiError::bad_request("Request body must be a JSON object"));
         }
+        // a POSTed body must say it is JSON (chttpd:validate_ctype/2); one without a
+        // Content-Type is taken as JSON
+        if self.method == Method::POST {
+            if let Some(ct) = self.header("content-type") {
+                if !is_bjdata(ct) && !crate::multipart::is_type(ct, "application/json") {
+                    return Err(ApiError::new(
+                        415,
+                        "bad_content_type",
+                        "Content-Type must be application/json",
+                    ));
+                }
+            }
+        }
         if self.header("content-type").is_some_and(is_bjdata) {
             let v = lounge_bjdata::decode(&self.body).map_err(|e| ApiError::bad_request(e.to_string()))?;
             if lounge_db::jdata::has_blob_refs(&v) {
@@ -209,10 +222,19 @@ impl Req {
 }
 
 /// Splits a raw path into percent-decoded segments (an empty path gives none).
-pub fn split_path(raw: &str) -> Vec<String> {
+/// The decoded path segments; `plus_to_space` decodes `+` as a space, as chttpd does by
+/// default (`[chttpd] decode_plus_to_space`).
+pub fn split_path(raw: &str, plus_to_space: bool) -> Vec<String> {
     raw.split('/')
         .filter(|s| !s.is_empty())
-        .map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned())
+        .map(|s| {
+            let dec = |t: &str| percent_encoding::percent_decode_str(t).decode_utf8_lossy().into_owned();
+            if plus_to_space && s.contains('+') {
+                dec(&s.replace('+', " "))
+            } else {
+                dec(s)
+            }
+        })
         .collect()
 }
 
