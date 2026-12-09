@@ -683,6 +683,7 @@ dependencies = [
  "lounge-jvalue",
  "lounge-revtree",
  "md-5",
+ "memchr",
  "percent-encoding",
  "serde_json",
  "sha2",

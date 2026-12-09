@@ -77,13 +77,27 @@ def snapshot(s, db):
         out[row["id"]] = None
     for id_ in sorted(out):
         leaves = {}
-        for r in s.get(f"/{db}/{q(id_)}?open_revs=all&revs=true"):
+        for r in s.get(f"/{db}/{q(id_)}?open_revs=all&revs=true&attachments=true"):
             d = r["ok"]
             body = {k: v for k, v in d.items() if k not in ("_rev", "_revisions")}
+            normalize_digests(body)
             leaves[d["_rev"]] = (body, d["_revisions"]["ids"][:5])
         win = s.req("GET", f"/{db}/{q(id_)}?conflicts=true&deleted_conflicts=true", ok=(200, 404))
+        normalize_digests(win)
         out[id_] = (leaves, win)
     return out
+
+
+COMPRESSIBLE = ("text/", "application/javascript", "application/json", "application/xml")
+
+
+def normalize_digests(doc):
+    """CouchDB stores compressible attachments gzipped and digests the gzipped bytes, so an
+    attachment it receives as plain data gets its own digest. Data is compared exactly; the
+    digests of compressible types are left out."""
+    for att in (doc or {}).get("_attachments", {}).values():
+        if att.get("content_type", "").startswith(COMPRESSIBLE):
+            att.pop("digest", None)
 
 
 def compare(a, b, what):
@@ -135,6 +149,17 @@ def main():
         rev = couch.put(f"/interop_src/edited?rev={rev}", {"v": v})["rev"]
     rev = couch.put("/interop_src/gone", {"v": 0})["rev"]
     couch.req("DELETE", f"/interop_src/gone?rev={rev}")
+    # attachments: text (CouchDB stores it gzipped), binary, large, and kept across edits
+    big = bytes(range(256)) * 5000  # 1.25 MB, several chunks
+    r = couch.put("/interop_src/withatts", {"kind": "atts", "_attachments": {
+        "notes.txt": {"content_type": "text/plain", "data": base64.b64encode(("line of text\n" * 500).encode()).decode()},
+        "blob.bin": {"content_type": "application/octet-stream", "data": base64.b64encode(bytes(range(256))).decode()},
+    }})["rev"]
+    r = couch.put(f"/interop_src/withatts?rev={r}", {"kind": "atts2", "_attachments": {
+        "notes.txt": {"stub": True}, "blob.bin": {"stub": True},
+        "big.dat": {"content_type": "application/x-big", "data": base64.b64encode(big).decode()},
+    }})["rev"]
+    couch.put("/interop_src/onlyone", {"_attachments": {"a.json": {"content_type": "application/json", "data": base64.b64encode(b'{"x": 1}').decode()}}})
     couch.post(
         "/interop_src/_bulk_docs",
         {
@@ -159,7 +184,11 @@ def main():
     lounge.put(f"/interop_dst/plain1?rev={d['_rev']}", {"n": 100, "edited_on": "lounge"})
     d = lounge.get("/interop_dst/plain2")
     lounge.req("DELETE", f"/interop_dst/plain2?rev={d['_rev']}")
-    lounge.put("/interop_dst/new_on_lounge", {"made": "here"})
+    lounge.put("/interop_dst/new_on_lounge", {"made": "here", "_attachments": {"l.txt": {"content_type": "text/plain", "data": base64.b64encode(b"from lounge").decode()}}})
+    d = lounge.get("/interop_dst/withatts")
+    lounge.req("DELETE", f"/interop_dst/withatts/blob.bin?rev={d['_rev']}")
+    d = lounge.get("/interop_dst/onlyone")
+    lounge.put(f"/interop_dst/onlyone?rev={d['_rev']}", {"edited": True, "_attachments": {"a.json": {"stub": True}, "b.bin": {"data": base64.b64encode(b"\x00\x01").decode()}}})
     lounge.post("/interop_dst/_bulk_docs", {"new_edits": False, "docs": [{"_id": "plain3", "_rev": "2-" + "f" * 32, "fork": True}]})
     written, failures, _ = replicate(couch, f"{lounge_from_couch}/interop_dst", f"{local}/interop_src")
     pulled = written

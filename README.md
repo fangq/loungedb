@@ -16,7 +16,8 @@ Status: early, but CouchDB 3's replicator already syncs with it both ways (`comp
 | `lounge-revtree` | revision trees (port of `couch_key_tree`), revs, winner | complete |
 | `lounge-collate` | CouchDB collation (ICU/UCA and raw), byte-sortable keys | complete |
 | `lounge-storage` | ordered byte KV over redb: tables, snapshots, one writer | complete |
-| `lounge-db` | the engine: revision trees, interactive/replicated updates, _all_docs, changes, purge, compaction | usable; no attachments yet |
+| `lounge-db` | the engine: revision trees, interactive/replicated updates, _all_docs, changes, purge, compaction | usable |
+| `lounge-blobstore` | content-addressed, chunked blobs (attachments, later array tiles) | complete |
 | `lounge-changes` | opaque sequences, update notification | complete |
 | `lounge-http` | CouchDB HTTP API (axum): docs, _bulk_docs, _all_docs, _changes feeds, replication endpoints, Basic + cookie auth | usable |
 | `loungedb` | the server binary | usable |

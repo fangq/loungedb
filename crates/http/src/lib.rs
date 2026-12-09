@@ -8,6 +8,7 @@ mod api;
 mod auth;
 mod changes;
 pub mod couch;
+mod multipart;
 mod util;
 
 use std::sync::Arc;

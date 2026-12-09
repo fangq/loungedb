@@ -3,11 +3,12 @@
 
 use axum::http::{header, HeaderValue, Method};
 use lounge_changes::format_seq;
-use lounge_db::{AllDocs, AllDocsQuery, Doc, OpenOptions, OpenRevs, UpdateOptions};
+use lounge_db::{AllDocs, AllDocsQuery, AttData, Doc, OpenOptions, OpenRevs, UpdateOptions};
 use lounge_jvalue::{JValue, Object};
 use lounge_revtree::Rev;
 
 use crate::couch::{validate_db_name, Couch, DbHandle};
+use crate::multipart;
 use crate::util::{json, obj, ok_with, s, with_etag, ApiError, ApiResult, Req};
 
 const VERSION: &str = "3.5.0";
@@ -61,7 +62,11 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                     Err(ApiError::not_found(format!("unsupported endpoint {special}")))
                 }
                 [id] => doc_req(couch, &h, id, &req),
-                _ => Err(ApiError::not_found("attachments and design document handlers are not supported yet")),
+                ["_design", name, att @ ..] if !att[0].starts_with('_') => {
+                    att_req(&h, &format!("_design/{name}"), &att.join("/"), &req)
+                }
+                [id, att @ ..] if !id.starts_with('_') => att_req(&h, id, &att.join("/"), &req),
+                _ => Err(ApiError::not_found("design document handlers are not supported yet")),
             }
         }
     }
@@ -179,7 +184,8 @@ fn db_req(couch: &Couch, db: &str, req: &Req) -> ApiResult {
                 body.insert("_id".into(), s(couch.new_uuid()));
             }
             let id = body.get("_id").and_then(JValue::as_str).unwrap_or_default().to_string();
-            put_doc(couch, &h, &id, JValue::Object(body), req, None)
+            let len = req.body.len();
+            put_doc(couch, &h, &id, Doc::from_json(JValue::Object(body))?, len, req, None)
         }
         _ => Err(ApiError::method_not_allowed("DELETE,GET,HEAD,POST,PUT")),
     }
@@ -284,10 +290,10 @@ fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
             let d = h.db.get_local(id)?;
             Ok(json(200, &JValue::Object(d)))
         }
-        Method::GET | Method::HEAD => get_doc(h, id, req),
+        Method::GET | Method::HEAD => get_doc(couch, h, id, req),
         Method::PUT => {
-            let body = req.json_body()?;
-            put_doc(couch, h, id, body, req, explicit_rev(req)?)
+            let (doc, json_len) = doc_from_put(req)?;
+            put_doc(couch, h, id, doc, json_len, req, explicit_rev(req)?)
         }
         Method::DELETE => {
             let rev = explicit_rev(req)?;
@@ -300,7 +306,7 @@ fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
             if rev.is_none() && !local {
                 return Err(lounge_db::Error::Conflict.into());
             }
-            put_doc(couch, h, id, JValue::Object(o), req, None).map(|r| {
+            put_doc(couch, h, id, Doc::from_json(JValue::Object(o))?, 0, req, None).map(|r| {
                 let mut r = r;
                 *r.status_mut() = axum::http::StatusCode::OK;
                 r
@@ -342,7 +348,7 @@ fn rev_list_param(req: &Req, name: &str) -> Result<Option<Vec<Rev>>, ApiError> {
     }
 }
 
-fn get_doc(h: &DbHandle, id: &str, req: &Req) -> ApiResult {
+fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
     let meta = req.flag_or("meta", false)?;
     let mut o = OpenOptions {
         rev: req.param("rev").map(parse_rev).transpose()?,
@@ -376,6 +382,30 @@ fn get_doc(h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         };
         o.rev = None;
         let latest = req.flag_or("latest", false)?;
+        let accept = req.header("accept").unwrap_or_default();
+        if multipart::is_type(accept, "multipart/mixed") {
+            // send_docs_multipart: each revision with its attachments' data following
+            o.attachments = true;
+            o.att_follows = true;
+            let found = h.db.open_revs(id, &which, latest, &o)?;
+            let inner = couch.new_uuid();
+            let mut parts = Vec::with_capacity(found.len());
+            for r in found {
+                parts.push(match r {
+                    Ok(d) => related_doc(h, id, &d, &inner)?,
+                    Err(rev) => (
+                        "application/json; error=\"true\"".to_string(),
+                        to_bytes(&obj(vec![("missing", s(rev.to_string()))])),
+                    ),
+                });
+            }
+            let outer = couch.new_uuid();
+            return Ok(raw(
+                200,
+                &format!("multipart/mixed; boundary=\"{outer}\""),
+                multipart::mixed(&outer, &parts),
+            ));
+        }
         let found = h.db.open_revs(id, &which, latest, &o)?;
         let list = found
             .into_iter()
@@ -386,17 +416,246 @@ fn get_doc(h: &DbHandle, id: &str, req: &Req) -> ApiResult {
             .collect();
         return Ok(json(200, &JValue::Array(list)));
     }
+    let wants_data = o.attachments || o.atts_since.is_some();
+    if wants_data && multipart::is_type(req.header("accept").unwrap_or_default(), "multipart/related") {
+        o.att_follows = true;
+        let d = h.db.open_doc(id, &o)?;
+        let rev = d.get("_rev").and_then(JValue::as_str).unwrap_or_default().to_string();
+        let (ct, body) = related_doc(h, id, &d, &couch.new_uuid())?;
+        return Ok(with_etag(raw(200, &ct, body), &rev));
+    }
     let d = h.db.open_doc(id, &o)?;
     let rev = d.get("_rev").and_then(JValue::as_str).unwrap_or_default().to_string();
     Ok(with_etag(json(200, &JValue::Object(d)), &rev))
 }
 
+fn to_bytes(v: &JValue) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::Value::from(v)).expect("JSON values serialize")
+}
+
+/// A response with a body of a given type.
+fn raw(status: u16, content_type: &str, body: Vec<u8>) -> axum::response::Response {
+    let mut r = axum::response::Response::new(axum::body::Body::from(body));
+    *r.status_mut() = axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::OK);
+    if let Ok(v) = HeaderValue::from_str(content_type) {
+        r.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    r
+}
+
+/// A document (as opened with `att_follows`) and the data of its attachments that follow,
+/// as `multipart/related` (or plain JSON when none follows).
+fn related_doc(h: &DbHandle, id: &str, d: &Object, boundary: &str) -> Result<(String, Vec<u8>), ApiError> {
+    let rev = d.get("_rev").and_then(JValue::as_str).map(parse_rev).transpose()?;
+    let mut atts = Vec::new();
+    if let Some(JValue::Object(list)) = d.get("_attachments") {
+        for (name, a) in list {
+            if a.get("follows") == Some(&JValue::Bool(true)) {
+                let stored = h.db.attachment(id, rev.as_ref(), name)?;
+                let data = h.db.attachment_data(&stored, None)?;
+                atts.push((name.to_string(), stored.content_type, data));
+            }
+        }
+    }
+    let out: Vec<multipart::OutAtt> = atts
+        .iter()
+        .map(|(n, ct, data)| multipart::OutAtt {
+            name: n,
+            content_type: ct,
+            data,
+        })
+        .collect();
+    Ok(multipart::related(
+        boundary,
+        &to_bytes(&JValue::Object(d.clone())),
+        &out,
+    ))
+}
+
+// ---- standalone attachments -------------------------------------------------------------------
+
+/// `/{db}/{doc}/{attachment}` (`db_attachment_req/4`).
+fn att_req(h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
+    match req.method {
+        Method::GET | Method::HEAD => get_att(h, id, name, req),
+        Method::PUT | Method::DELETE => {
+            let rev = explicit_rev(req)?;
+            let mut doc = match &rev {
+                Some(r) => h.db.get_doc(id, Some(r)).map_err(|e| match e {
+                    lounge_db::Error::NotFound(_) => lounge_db::Error::Conflict,
+                    e => e,
+                })?,
+                None if req.method == Method::DELETE => return Err(lounge_db::Error::Conflict.into()),
+                // a new document, unless one is there (then a rev is needed)
+                None => match h.db.get_doc(id, None) {
+                    Ok(_) => return Err(lounge_db::Error::Conflict.into()),
+                    Err(_) => Doc {
+                        id: id.to_string(),
+                        ..Default::default()
+                    },
+                },
+            };
+            if let Some(r) = &rev {
+                doc.revs = lounge_db::Revs {
+                    start: r.pos,
+                    ids: vec![r.id.clone()],
+                };
+            }
+            let existing = doc.atts.iter().position(|a| a.name == name);
+            if req.method == Method::DELETE {
+                let i = existing.ok_or_else(|| ApiError::not_found("Document is missing attachment"))?;
+                doc.atts.remove(i);
+            } else {
+                let att = lounge_db::Att {
+                    name: name.to_string(),
+                    content_type: req
+                        .header("content-type")
+                        .unwrap_or(lounge_db::atts::DEFAULT_CONTENT_TYPE)
+                        .to_string(),
+                    revpos: None,
+                    length: Some(req.body.len() as u64),
+                    digest: None,
+                    gzip: false,
+                    data: AttData::Inline(req.body.to_vec()),
+                };
+                match existing {
+                    Some(i) => doc.atts[i] = att,
+                    None => doc.atts.push(att),
+                }
+            }
+            let new_rev = h.db.update_docs(vec![doc], UpdateOptions::default())?.remove(0)?;
+            h.notifier.notify(h.db.info()?.update_seq);
+            let status = if req.method == Method::PUT { 201 } else { 200 };
+            let mut r = json(status, &ok_with(vec![("id", s(id)), ("rev", s(new_rev.to_string()))]));
+            if req.method == Method::PUT {
+                if let Ok(v) = HeaderValue::from_str(&format!("/{}/{}/{}", h.db.name(), id, name)) {
+                    r.headers_mut().insert(header::LOCATION, v);
+                }
+            }
+            Ok(with_etag(r, &new_rev.to_string()))
+        }
+        _ => Err(ApiError::method_not_allowed("DELETE,GET,HEAD,PUT")),
+    }
+}
+
+/// A `Range: bytes=...` header as one range within `len` bytes: `Ok(None)` for the whole,
+/// `Err` when unsatisfiable. Several ranges are answered whole.
+fn byte_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let (a, b) = spec.split_once('-').ok_or(())?;
+    let (lo, hi) = match (a.trim(), b.trim()) {
+        ("", n) => {
+            let n: u64 = n.parse().map_err(|_| ())?;
+            (len.saturating_sub(n), len)
+        }
+        (a, "") => (a.parse().map_err(|_| ())?, len),
+        (a, b) => (
+            a.parse().map_err(|_| ())?,
+            b.parse::<u64>().map_err(|_| ())?.saturating_add(1).min(len),
+        ),
+    };
+    if lo >= hi || lo >= len {
+        return Err(());
+    }
+    Ok(Some((lo, hi)))
+}
+
+fn get_att(h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
+    let rev = req.param("rev").map(parse_rev).transpose()?;
+    let a = h.db.attachment(id, rev.as_ref(), name)?;
+    let digest = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, a.digest);
+    let etag = format!("\"{digest}\"");
+    if req.header("if-none-match") == Some(etag.as_str()) {
+        let mut r = raw(304, &a.content_type, Vec::new());
+        r.headers_mut()
+            .insert(header::ETAG, HeaderValue::from_str(&etag).expect("base64 is ASCII"));
+        return Ok(r);
+    }
+    let range = byte_range(req.header("range"), a.length);
+    let mut r = match range {
+        Err(()) => {
+            let mut r = raw(416, &a.content_type, Vec::new());
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{}", a.length)) {
+                r.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            return Ok(r);
+        }
+        Ok(Some((lo, hi))) => {
+            let mut r = raw(206, &a.content_type, h.db.attachment_data(&a, Some((lo, hi)))?);
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {lo}-{}/{}", hi - 1, a.length)) {
+                r.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            r
+        }
+        Ok(None) => raw(200, &a.content_type, h.db.attachment_data(&a, None)?),
+    };
+    let hd = r.headers_mut();
+    hd.insert(header::ETAG, HeaderValue::from_str(&etag).expect("base64 is ASCII"));
+    hd.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(v) = HeaderValue::from_str(&digest) {
+        hd.insert("content-md5", v);
+    }
+    Ok(r)
+}
+
 /// Writes one document from a request body (PUT /db/doc, POST /db, DELETE).
-fn put_doc(couch: &Couch, h: &DbHandle, id: &str, body: JValue, req: &Req, rev: Option<Rev>) -> ApiResult {
-    if req.body.len() > couch.config.max_document_size {
+/// The document of a PUT: a JSON body, or a `multipart/related` one (the JSON, then the data
+/// of the attachments marked `follows`, matched by filename or in order). Also returns the
+/// size of the JSON, for the document size limit.
+fn doc_from_put(req: &Req) -> Result<(Doc, usize), ApiError> {
+    let ct = req.header("content-type").unwrap_or_default();
+    if !multipart::is_type(ct, "multipart/related") {
+        return Ok((Doc::from_json(req.json_body()?)?, req.body.len()));
+    }
+    let boundary =
+        multipart::boundary(ct).ok_or_else(|| ApiError::bad_request("multipart/related without a boundary"))?;
+    let parts = multipart::parse(&req.body, &boundary)?;
+    let first = parts
+        .first()
+        .ok_or_else(|| ApiError::bad_request("an empty multipart body"))?;
+    let json: serde_json::Value = serde_json::from_slice(first.body)
+        .map_err(|_| ApiError::bad_request("the first part must be the JSON document"))?;
+    let mut doc = Doc::from_json(json.into())?;
+    let mut in_order = doc
+        .atts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.data == AttData::Follows)
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>()
+        .into_iter();
+    for part in &parts[1..] {
+        let i = match part.filename() {
+            Some(name) => doc
+                .atts
+                .iter()
+                .position(|a| a.name == name && a.data == AttData::Follows),
+            None => in_order.find(|&i| doc.atts[i].data == AttData::Follows),
+        }
+        .ok_or_else(|| ApiError::bad_request("a multipart part matches no attachment that follows"))?;
+        doc.atts[i].data = AttData::Inline(part.body.to_vec());
+    }
+    Ok((doc, first.body.len()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn put_doc(
+    couch: &Couch,
+    h: &DbHandle,
+    id: &str,
+    mut doc: Doc,
+    json_len: usize,
+    req: &Req,
+    rev: Option<Rev>,
+) -> ApiResult {
+    if json_len > couch.config.max_document_size {
         return Err(ApiError::new(413, "document_too_large", id));
     }
-    let mut doc = Doc::from_json(body)?;
     doc.id = id.to_string();
     lounge_db::validate_doc_id(id)?;
     match (&rev, doc.rev()) {
@@ -573,8 +832,9 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
     let Some(JValue::Array(docs)) = body.get("docs") else {
         return Err(ApiError::bad_request("Missing JSON list of 'docs'."));
     };
-    let o = OpenOptions {
+    let base = OpenOptions {
         revs: req.flag_or("revs", false)?,
+        attachments: req.flag_or("attachments", false)?,
         ..Default::default()
     };
     let latest = req.flag_or("latest", false)?;
@@ -582,6 +842,16 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
     for d in docs {
         let id = d.get("id").and_then(JValue::as_str);
         let rev = d.get("rev").and_then(JValue::as_str);
+        let mut o = base.clone();
+        if let Some(JValue::Array(since)) = d.get("atts_since") {
+            o.atts_since = Some(
+                since
+                    .iter()
+                    .filter_map(|r| r.as_str().and_then(|r| Rev::parse(r).ok()))
+                    .collect(),
+            );
+        }
+        let o = &o;
         let err = |id: &str, rev: Option<&str>, e: &str, reason: &str| {
             obj(vec![(
                 "error",
@@ -604,14 +874,14 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
             continue;
         };
         let found = match rev {
-            None => match h.db.open_doc(id, &o) {
+            None => match h.db.open_doc(id, o) {
                 Ok(doc) => vec![obj(vec![("ok", JValue::Object(doc))])],
                 Err(e) => vec![err(id, None, e.error(), &e.reason())],
             },
             Some(r) => match Rev::parse(r) {
                 Err(_) => vec![err(id, Some(r), "bad_request", "Invalid rev format")],
                 Ok(rev) => {
-                    h.db.open_revs(id, &OpenRevs::Revs(vec![rev]), latest, &o)?
+                    h.db.open_revs(id, &OpenRevs::Revs(vec![rev]), latest, o)?
                         .into_iter()
                         .map(|x| match x {
                             Ok(doc) => obj(vec![("ok", JValue::Object(doc))]),
