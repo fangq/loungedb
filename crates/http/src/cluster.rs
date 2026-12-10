@@ -502,7 +502,7 @@ impl Couch {
                             None => {
                                 retired.remove(&p);
                                 lounge_views::files::forget(0, Some(&p), true);
-                                let _ = std::fs::remove_file(&p);
+                                let _ = lounge_storage::remove_files(&p);
                             }
                         }
                     }
@@ -524,7 +524,7 @@ impl Couch {
             if self.drain_shard(&name, &p) {
                 self.retired.lock().unwrap_or_else(|e| e.into_inner()).remove(&p);
                 lounge_views::files::forget(0, Some(&p), true);
-                let _ = std::fs::remove_file(&p);
+                let _ = lounge_storage::remove_files(&p);
             }
         }
     }

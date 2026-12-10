@@ -32,14 +32,20 @@ fn fresh() -> (Database, Rev) {
 fn overwrite(db: &Database, table: &'static str, value: &[u8]) {
     let mut w = db.write_txn().unwrap();
     let mut keys = Vec::new();
-    w.scan(Table(table), Bound::Unbounded, Bound::Unbounded, false, &mut |k, _| {
-        keys.push(k.to_vec());
-        true
-    })
+    w.scan(
+        Table::new(table),
+        Bound::Unbounded,
+        Bound::Unbounded,
+        false,
+        &mut |k, _| {
+            keys.push(k.to_vec());
+            true
+        },
+    )
     .unwrap();
     assert!(!keys.is_empty(), "{table} is empty");
     for k in keys {
-        w.put(Table(table), &k, value).unwrap();
+        w.put(Table::new(table), &k, value).unwrap();
     }
     w.commit().unwrap();
 }
@@ -74,11 +80,11 @@ fn damaged_doc_infos() {
     // a truncated info, and one with trailing bytes
     let (db, _) = fresh();
     let mut w = db.write_txn().unwrap();
-    let good = w.get(Table("by_id"), b"a").unwrap().unwrap();
-    w.put(Table("by_id"), b"a", &good[..good.len() / 2]).unwrap();
+    let good = w.get(Table::new("by_id"), b"a").unwrap().unwrap();
+    w.put(Table::new("by_id"), b"a", &good[..good.len() / 2]).unwrap();
     let mut long = good.clone();
     long.push(0);
-    w.put(Table("by_id"), b"b", &long).unwrap();
+    w.put(Table::new("by_id"), b"b", &long).unwrap();
     w.commit().unwrap();
     corrupt(db.doc_info("a"));
     corrupt(db.doc_info("b"));
@@ -112,7 +118,7 @@ fn damaged_sequences_locals_and_purges() {
     let (db, _) = fresh();
     // by_seq names a document by_id does not have
     let mut w = db.write_txn().unwrap();
-    w.delete(Table("by_id"), b"a").unwrap();
+    w.delete(Table::new("by_id"), b"a").unwrap();
     w.commit().unwrap();
     corrupt(db.changes(0, false, ChangesStyle::MainOnly, &mut |_| true));
     let (db, _) = fresh();

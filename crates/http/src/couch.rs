@@ -559,7 +559,7 @@ impl Couch {
             // the file of one it was split from, not drained yet
             if let Some(p) = self.path_of(name).filter(|p| p.exists()) {
                 self.retired.lock().unwrap_or_else(|e| e.into_inner()).remove(&p);
-                let _ = std::fs::remove_file(&p);
+                let _ = lounge_storage::remove_files(&p);
             }
             drop(dbs);
             self.db_event("deleted", name);
@@ -567,7 +567,8 @@ impl Couch {
         }
         match self.path_of(name) {
             Some(p) if p.exists() => {
-                std::fs::remove_file(&p).map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?;
+                lounge_storage::remove_files(&p)
+                    .map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?;
                 drop(dbs);
                 self.db_event("deleted", name);
                 Ok(())
@@ -609,9 +610,9 @@ impl Couch {
         self.started.elapsed().as_secs()
     }
 
-    /// The size of a database's file (0 in memory).
+    /// The size of a database's files: the database file and its value log (0 in memory).
     pub fn file_size(&self, name: &str) -> u64 {
-        let size = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let size = |p: &std::path::Path| lounge_storage::disk_size(p);
         if let Some(p) = self.path_of(name).filter(|p| p.is_file()) {
             return size(&p);
         }

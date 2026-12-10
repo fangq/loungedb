@@ -276,11 +276,7 @@ impl Couch {
     pub(crate) fn remove_shards(&self, name: &str, map: &ShardMap) -> Result<(), ApiError> {
         for (_, p) in self.shard_paths(name, map).unwrap_or_default() {
             lounge_views::files::forget(0, Some(&p), true);
-            match std::fs::remove_file(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(internal(e)),
-            }
+            lounge_storage::remove_files(&p).map_err(internal)?;
         }
         Ok(())
     }

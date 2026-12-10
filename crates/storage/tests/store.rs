@@ -2,8 +2,8 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use lounge_storage::{Reader, Store, Table};
 
-const T: Table = Table("t");
-const U: Table = Table("u");
+const T: Table = Table::new("t");
+const U: Table = Table::new("u");
 
 fn filled() -> Store {
     let s = Store::in_memory().unwrap();
@@ -127,7 +127,7 @@ fn files_persist_and_compact() {
         }
         w.commit().unwrap();
         let before = std::fs::metadata(&path).unwrap().len();
-        while s.compact().unwrap() {}
+        while s.compact(&[]).unwrap() {}
         let after = std::fs::metadata(&path).unwrap().len();
         assert!(after < before, "compaction shrinks the file: {before} -> {after}");
     }
@@ -186,7 +186,7 @@ fn readers_reused_see_every_commit() {
     w.abort().unwrap();
     assert_eq!(get(&s), "2");
     // compaction needs no reader open: the idle ones go
-    s.compact().unwrap();
+    s.compact(&[]).unwrap();
     assert_eq!(get(&s), "2");
     put(&s, "4");
     assert_eq!(get(&s), "4");
@@ -223,7 +223,7 @@ fn group_commits_from_many_writers_are_all_kept() {
             t.join().unwrap();
         }
         let mut s = std::sync::Arc::into_inner(s).unwrap();
-        s.compact().unwrap();
+        s.compact(&[]).unwrap();
     }
     let s = Store::open(&path).unwrap();
     assert_eq!(s.read().unwrap().len(T).unwrap(), 400);

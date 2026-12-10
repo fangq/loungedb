@@ -53,7 +53,7 @@ impl IndexFile {
     /// under way.
     pub fn compact(&self) -> Result<(), Error> {
         self.compacting.store(true, Ordering::Relaxed);
-        let r = self.store.write().unwrap_or_else(|e| e.into_inner()).compact();
+        let r = self.store.write().unwrap_or_else(|e| e.into_inner()).compact(&[]);
         self.compacting.store(false, Ordering::Relaxed);
         r.map(|_| ()).map_err(Error::from)
     }

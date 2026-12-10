@@ -92,7 +92,7 @@ fn offsets_follow_updates_deletions_and_purges() {
     let mut w = db.write_txn().unwrap();
     let mut keys = Vec::new();
     w.scan(
-        Table("id_blocks"),
+        Table::new("id_blocks"),
         Bound::Unbounded,
         Bound::Unbounded,
         false,
@@ -104,9 +104,9 @@ fn offsets_follow_updates_deletions_and_purges() {
     .unwrap();
     assert!(keys.len() > 1, "blocks split");
     for k in keys {
-        w.delete(Table("id_blocks"), &k).unwrap();
+        w.delete(Table::new("id_blocks"), &k).unwrap();
     }
-    w.delete(Table("meta"), b"id_blocks").unwrap();
+    w.delete(Table::new("meta"), b"id_blocks").unwrap();
     w.commit().unwrap();
     drop(db);
     let db = Database::open("o", &path).unwrap();
@@ -116,7 +116,7 @@ fn offsets_follow_updates_deletions_and_purges() {
         let r = db.read_txn().unwrap();
         let mut keys = Vec::new();
         r.scan(
-            Table("id_groups"),
+            Table::new("id_groups"),
             Bound::Unbounded,
             Bound::Unbounded,
             false,
@@ -130,9 +130,9 @@ fn offsets_follow_updates_deletions_and_purges() {
     };
     let mut w = db.write_txn().unwrap();
     for k in groups(&db) {
-        w.delete(Table("id_groups"), &k).unwrap();
+        w.delete(Table::new("id_groups"), &k).unwrap();
     }
-    w.put(Table("meta"), b"id_blocks", &[1]).unwrap();
+    w.put(Table::new("meta"), b"id_blocks", &[1]).unwrap();
     w.commit().unwrap();
     assert!(groups(&db).is_empty());
     drop(db);

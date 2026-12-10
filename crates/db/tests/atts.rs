@@ -239,9 +239,14 @@ fn compaction_frees_attachment_data() {
     let e = db.get_doc("e", None).unwrap();
     put(&db, json!({"_id":"e","_rev":e.rev().unwrap().to_string(),"gone":true})).unwrap();
     put(&db, json!({"_id":"d","_rev":r1.to_string()})).unwrap();
-    let before = std::fs::metadata(&path).unwrap().len();
+    // the database file and its value log, where the attachment data is
+    let before = lounge_storage::disk_size(&path);
+    assert!(
+        lounge_storage::log_files(&path).len() == 1,
+        "the data went to the value log"
+    );
     db.compact().unwrap();
-    let after = std::fs::metadata(&path).unwrap().len();
+    let after = lounge_storage::disk_size(&path);
     assert!(
         after + (2 << 20) < before,
         "the attachment's 3 MiB are freed: {before} -> {after}"

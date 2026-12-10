@@ -114,7 +114,10 @@ CPUs (4 cores), with the same settings (`compat/h2h.ini`: one shard, warnings-on
 limits raised for a 16 MB JSON document), and only the one under test runs. The client runs
 in a third container on the other 8 CPUs, on one private Docker network. The numbers are the
 best of 3 rounds (requests/s, or ms where marked); `compat/h2h-report.py` makes the table.
-The machine also ran someone else's job using about 4 CPUs throughout, so expect ±10%.
+The machine also ran someone else's job using about 4 CPUs throughout, so expect ±10%
+(single-document writes, bound by the disk's sync time, vary more: ±25% between runs).
+Every database is also compacted after the load and after the rounds, its file and live
+sizes reported before and after.
 
 Small documents (20,000 of about 300 bytes; a JS view with `_stats`; a Mango index):
 
@@ -181,15 +184,32 @@ What this shows:
 - For small documents BJData is no faster than JSON: GET with `Accept: application/bjdata`
   was 311k/s against 336k/s for JSON (the JSON path transcodes the stored bytes; the BJData
   one builds the document first).
-- Disk: loungedb's live data is smaller (zstd at rest: 16 MiB against CouchDB's 24-25 MiB for
-  3 volumes), but its files hold more free space between compactions (redb keeps freed pages
-  for reuse), so file sizes were 1.4-2.5× CouchDB's after the loads and 0.5× after the update
-  rounds.
+- Disk: loungedb stores less (zstd at rest), and since the value log (below) its files are
+  that size too: 1.00-1.03× their live data, before compaction and after, against CouchDB's
+  1.00× of more data. 3 volumes take 15.6-16.8 MiB against CouchDB's 24-25 MiB (0.64-0.70×);
+  after the update rounds, 45 MiB against 170 MiB, and both compact back to their live
+  data. Before the value log, loungedb's files were 1.3-2× their live data even compacted
+  (redb rounds each large value up to a power of two), which cancelled the compression.
 - `PUT _region` (5 ms) is slower than re-sending one tile attachment (1.9 ms): it decodes and
   re-encodes the tile with zstd and rewrites the document's 64 tile references. Its tile
   commit no longer waits for the disk (the document's commit makes it durable).
 
 ## Designs
+
+- **Value log** (`lounge_storage`, the `log` module): tables made with `Table::spilled`
+  (document bodies, blob chunks: attachments and JData tiles) keep values of 4000 bytes or
+  more in an append-only file next to the database file (`<file>.log.<generation>`), byte
+  for byte, and a 21-byte marker (generation, offset, length, CRC-32) in the B-tree. redb
+  gives a large value a run of pages whose size is a power of two: measured
+  (`crates/storage/examples/pages.rs`), 20 values of
+  1 MiB take 42 MiB after compaction, of 700 KB (a compressed chunk) 1.57× their size, of
+  1 MiB - 200 bytes 1.05×. The log's end and its bytes in use are committed with the markers;
+  appends of a transaction that did not commit are cut off when the file is opened. A
+  durable commit syncs the log, with the write lock held, before the B-tree (group commit
+  syncs both once for its group). Compaction copies the values in use into a new
+  generation in one durable commit (when a quarter of the log is unused, or large values
+  of an older file are still in the B-tree, which is how files from before the log move to
+  it); readers keep the generations their snapshot refers to until they end.
 
 - **JSON output** (`JValue::write_json`): the same bytes serde_json would produce, without
   building a `serde_json::Value` copy of every response.

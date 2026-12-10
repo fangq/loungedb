@@ -14,9 +14,9 @@ use lounge_storage::{Reader, Table, Write};
 use sha2::{Digest, Sha256};
 
 /// Manifests: blob id -> length (8 bytes) and the chunk ids.
-pub const BLOBS: Table = Table("blobs");
+pub const BLOBS: Table = Table::new("blobs");
 /// Chunks: chunk id -> bytes.
-pub const CHUNKS: Table = Table("blob_chunks");
+pub const CHUNKS: Table = Table::spilled("blob_chunks");
 
 /// Largest chunk.
 pub const CHUNK: usize = 1 << 20;

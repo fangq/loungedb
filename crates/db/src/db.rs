@@ -33,22 +33,22 @@ use crate::doc::{validate_doc_id, Doc, Revs};
 use crate::info::{put_varint, DocTree, FullDocInfo, Leaf, RevValue};
 use crate::Error;
 
-pub(crate) const META: Table = Table("meta");
-pub(crate) const BY_ID: Table = Table("by_id");
-pub(crate) const BY_SEQ: Table = Table("by_seq");
-pub(crate) const BODIES: Table = Table("bodies");
+pub(crate) const META: Table = Table::new("meta");
+pub(crate) const BY_ID: Table = Table::new("by_id");
+pub(crate) const BY_SEQ: Table = Table::new("by_seq");
+pub(crate) const BODIES: Table = Table::spilled("bodies");
 
 pub(crate) const UPDATE_SEQ: &[u8] = b"update_seq";
 pub(crate) const DOC_COUNT: &[u8] = b"doc_count";
 pub(crate) const DOC_DEL_COUNT: &[u8] = b"doc_del_count";
 const REVS_LIMIT: &[u8] = b"revs_limit";
 /// Counts of live documents by block of ids, for `_all_docs` offsets.
-pub(crate) const ID_BLOCKS: Table = Table("id_blocks");
+pub(crate) const ID_BLOCKS: Table = Table::new("id_blocks");
 /// Count blocks over `by_seq` (every entry): how many changes come after a sequence.
-pub(crate) const SEQ_BLOCKS: Table = Table("seq_blocks");
+pub(crate) const SEQ_BLOCKS: Table = Table::new("seq_blocks");
 /// The groups of the id blocks, and of the seq blocks.
-pub(crate) const ID_GROUPS: Table = Table("id_groups");
-pub(crate) const SEQ_GROUPS: Table = Table("seq_groups");
+pub(crate) const ID_GROUPS: Table = Table::new("id_groups");
+pub(crate) const SEQ_GROUPS: Table = Table::new("seq_groups");
 /// Set (to [`BLOCKS_LAYOUT`]) once the seq blocks are kept as they are now: databases made
 /// before them, or before their groups, get them on open.
 const SEQ_BLOCKS_KEPT: &[u8] = b"seq_blocks";

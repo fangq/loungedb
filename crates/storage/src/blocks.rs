@@ -439,9 +439,9 @@ mod tests {
     use super::*;
     use crate::Store;
 
-    const ITEMS: Table = Table("items");
-    const BLOCKS: Table = Table("blocks");
-    const GROUPS: Table = Table("groups");
+    const ITEMS: Table = Table::new("items");
+    const BLOCKS: Table = Table::new("blocks");
+    const GROUPS: Table = Table::new("groups");
 
     /// Each group sums the blocks that start in it.
     fn check_groups(r: &(impl Reader + ?Sized), cb: &CountBlocks<'_>) {
@@ -552,8 +552,8 @@ mod tests {
             // removing from nothing is nothing
             let mut w = s.write().unwrap();
             let empty = CountBlocks {
-                blocks: Table("none"),
-                groups: groups.map(|_| (Table("none2"), 3)),
+                blocks: Table::new("none"),
+                groups: groups.map(|_| (Table::new("none2"), 3)),
                 ..cb
             };
             empty.remove(&mut w, b"\x00abc").unwrap();

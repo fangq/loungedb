@@ -16,8 +16,8 @@ use crate::db::{
 use crate::info::{put_varint, ByteReader, FullDocInfo, RevValue};
 use crate::{AllDocs, AllDocsQuery, Database, Doc, DocRow, Error};
 
-pub(crate) const LOCAL: Table = Table("local");
-pub(crate) const PURGES: Table = Table("purges");
+pub(crate) const LOCAL: Table = Table::new("local");
+pub(crate) const PURGES: Table = Table::new("purges");
 const SECURITY: &[u8] = b"security";
 pub(crate) const PURGE_SEQ: &[u8] = b"purge_seq";
 
@@ -405,7 +405,7 @@ impl Database {
             w.commit()?;
         }
         let mut store = self.store_mut();
-        while store.compact()? {}
+        while store.compact(&[BODIES, lounge_blobstore::CHUNKS])? {}
         Ok(())
     }
 }

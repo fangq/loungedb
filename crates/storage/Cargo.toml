@@ -7,6 +7,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+crc32fast = "1"
 redb = "5"
 thiserror.workspace = true
 

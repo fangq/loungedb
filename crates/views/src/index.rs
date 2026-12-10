@@ -25,15 +25,15 @@ use md5::{Digest, Md5};
 use crate::reduce::{self, Reduce};
 use crate::Error;
 
-pub const ROWS: Table = Table("view_rows");
-pub const IDS: Table = Table("view_ids");
-pub const META: Table = Table("view_meta");
+pub const ROWS: Table = Table::new("view_rows");
+pub const IDS: Table = Table::new("view_ids");
+pub const META: Table = Table::new("view_meta");
 /// Row counts by block of keys, for offsets: key = the first row key a block covers (the
 /// first block of a view starts at the view's prefix), value = its rows (u64 BE).
-pub const BLOCKS: Table = Table("view_blocks");
+pub const BLOCKS: Table = Table::new("view_blocks");
 /// Sums of runs of blocks (count and blocks, u64 BE each), keyed by the first row key a
 /// group covers; a view's first group starts at its prefix.
-pub const GROUPS: Table = Table("view_groups");
+pub const GROUPS: Table = Table::new("view_groups");
 
 /// A block splits in two above this many rows; a group above this many blocks.
 const BLOCK_MAX: u64 = 128;
