@@ -1,5 +1,6 @@
 #!/bin/sh
-# Head-to-head benchmark of CouchDB 3 and loungedb over HTTP (crates/http/examples/h2h.rs).
+# Head-to-head benchmark of CouchDB 3 and loungedb over HTTP (crates/http/examples/h2h.rs),
+# and their file sizes before and after compaction.
 #
 #   compat/run-h2h.sh                 # 3 rounds; results in target/h2h/results.jsonl
 #   ROUNDS=1 compat/run-h2h.sh
@@ -67,8 +68,13 @@ only() {
 }
 only "$COUCH"; docker exec "$CLIENT" h2h load couchdb "http://$COUCH:5984" >>"$OUT"
 only "$LOUNGE"; docker exec "$CLIENT" h2h load loungedb "http://$LOUNGE:5984" >>"$OUT"
+# compaction, after the load and again after the rounds' updates
+only "$COUCH"; docker exec "$CLIENT" h2h compact couchdb "http://$COUCH:5984" "after the load" >>"$OUT"
+only "$LOUNGE"; docker exec "$CLIENT" h2h compact loungedb "http://$LOUNGE:5984" "after the load" >>"$OUT"
 for r in $(seq 1 "$ROUNDS"); do
     only "$COUCH"; docker exec "$CLIENT" h2h run couchdb "http://$COUCH:5984" "$r" >>"$OUT"
     only "$LOUNGE"; docker exec "$CLIENT" h2h run loungedb "http://$LOUNGE:5984" "$r" >>"$OUT"
 done
+only "$COUCH"; docker exec "$CLIENT" h2h compact couchdb "http://$COUCH:5984" "after the rounds" >>"$OUT"
+only "$LOUNGE"; docker exec "$CLIENT" h2h compact loungedb "http://$LOUNGE:5984" "after the rounds" >>"$OUT"
 python3 -I compat/h2h-report.py "$OUT"

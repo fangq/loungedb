@@ -2,6 +2,7 @@
 //!
 //!   h2h load  <name> <url>          # make the databases (timed once)
 //!   h2h run   <name> <url> <round>  # the read and write tests
+//!   h2h compact <name> <url> <when> # compact every database; sizes before and after
 //!
 //! Prints one JSON object per measurement. `compat/run-h2h.sh` runs it in a container next to
 //! both servers and `compat/h2h-report.py` makes the tables. Small documents and array
@@ -343,6 +344,48 @@ async fn timed<Fut: Future<Output = ()>>(f: Fut) -> f64 {
 async fn db_size(t: &T, db: &str) -> Value {
     let v = t.json(t.req(Method::GET, &format!("/{db}"))).await;
     json!({"file": v["sizes"]["file"], "active": v["sizes"]["active"], "external": v["sizes"]["external"]})
+}
+
+/// Compacts every database (`POST /{db}/_compact`), one at a time, waiting for each to
+/// finish: its file and live sizes before and after, and how long it took.
+async fn compact_all(t: &T, when: &str) {
+    let dbs: Vec<String> = serde_json::from_value(t.json(t.req(Method::GET, "/_all_dbs")).await).unwrap();
+    for db in dbs.iter().filter(|d| !d.starts_with('_') && *d != "w") {
+        let before = db_size(t, db).await;
+        let t0 = Instant::now();
+        t.json(
+            t.req(Method::POST, &format!("/{db}/_compact"))
+                .header("content-type", "application/json"),
+        )
+        .await;
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let v = t.json(t.req(Method::GET, &format!("/{db}"))).await;
+            if v["compact_running"] == json!(false) {
+                break;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(600),
+                "{db}: compaction still running"
+            );
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        // CouchDB swaps in the compacted file as the compaction ends
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after = db_size(t, db).await;
+        eprintln!(
+            "{:8} compact {db:12} {when}: file {} -> {} (live {} -> {}) in {secs:.2} s",
+            t.name, before["file"], after["file"], before["active"], after["active"]
+        );
+        emit(
+            t,
+            0,
+            &format!("compact {when}: {db}"),
+            "compact",
+            secs * 1e3,
+            json!({"before": before, "after": after}),
+        );
+    }
 }
 
 async fn put_att(t: &T, path: &str, rev: &str, body: Vec<u8>) -> String {
@@ -1062,6 +1105,7 @@ async fn main() {
     match cmd {
         "load" => load_all(&t).await,
         "run" => run_all(&t, a[3].parse().unwrap()).await,
-        _ => panic!("load or run"),
+        "compact" => compact_all(&t, &a[3]).await,
+        _ => panic!("load, run or compact"),
     }
 }

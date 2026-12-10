@@ -31,6 +31,10 @@ def fmt(r):
     return s + ("" if r["unit"] == "req/s" else " " + r["unit"])
 
 
+compactions = [r for r in rows if r["unit"] == "compact"]
+rows = [r for r in rows if r["unit"] != "compact"]
+order = [k for k in order if not k[0].startswith("compact ")]
+
 print("| test | conc | CouchDB | loungedb | loungedb vs CouchDB |")
 print("|---|---|---|---|---|")
 for key in order:
@@ -45,3 +49,14 @@ for key in order:
         else:
             ratio = f'{c["value"] / l["value"]:.2f}×'
     print(f"| {key[0]} | {key[1] or ''} | {fmt(c)} | {fmt(l)} | {ratio} |")
+
+if compactions:
+    mib = lambda v: f"{v / 2**20:.1f}" if isinstance(v, (int, float)) else "?"
+    print()
+    print("| compaction | server | file before | file after | live after | file after / live | seconds |")
+    print("|---|---|---|---|---|---|---|")
+    for r in compactions:
+        b, a = r["before"], r["after"]
+        ratio = f'{a["file"] / a["active"]:.2f}' if a.get("active") else ""
+        print(f'| {r["test"][len("compact "):]} | {r["target"]} | {mib(b["file"])} MiB | {mib(a["file"])} MiB '
+              f'| {mib(a["active"])} MiB | {ratio} | {r["value"] / 1e3:.2f} |')
