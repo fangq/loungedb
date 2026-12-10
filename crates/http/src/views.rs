@@ -179,6 +179,17 @@ pub fn view(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
     let ix = index_of(h, ddoc)?;
     let (q, with_seq) = parse_query(req, &body)?;
     let r = query(h, &ix, view, &q)?;
+    if !req.wants_bjdata() {
+        let seq = match &r {
+            lounge_views::ViewResult::Map { update_seq, .. } | lounge_views::ViewResult::Reduce { update_seq, .. } => {
+                with_seq.then(|| lounge_changes::format_seq(*update_seq))
+            }
+        };
+        let mut out = Vec::with_capacity(256);
+        lounge_views::write_result_json(&r, seq.as_deref(), &mut out);
+        out.push(b'\n');
+        return Ok(crate::util::json_bytes(200, out));
+    }
     let mut out = result_json(&r, with_seq);
     if with_seq {
         if let JValue::Object(o) = &mut out {

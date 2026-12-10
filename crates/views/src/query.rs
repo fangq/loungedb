@@ -530,6 +530,71 @@ pub fn result_json(r: &ViewResult, with_seq: bool) -> JValue {
     JValue::Object(o)
 }
 
+/// [`result_json`] written as JSON text without building it, `update_seq` (when given)
+/// shown as the text it is.
+pub fn write_result_json(r: &ViewResult, update_seq: Option<&str>, out: &mut Vec<u8>) {
+    use lounge_jvalue::write_json_str;
+    let seq = |out: &mut Vec<u8>| {
+        if let Some(q) = update_seq {
+            out.extend_from_slice(b"\"update_seq\":");
+            write_json_str(q, out);
+            out.push(b',');
+        }
+    };
+    match r {
+        ViewResult::Map {
+            total_rows,
+            offset,
+            rows,
+            ..
+        } => {
+            out.extend_from_slice(format!("{{\"total_rows\":{total_rows},\"offset\":{offset},").as_bytes());
+            seq(out);
+            out.extend_from_slice(b"\"rows\":[");
+            for (i, row) in rows.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"{\"id\":");
+                write_json_str(&row.id, out);
+                out.extend_from_slice(b",\"key\":");
+                row.key.write_json(out);
+                out.extend_from_slice(b",\"value\":");
+                row.value.write_json(out);
+                if let Some(d) = &row.doc {
+                    out.extend_from_slice(b",\"doc\":");
+                    d.write_json(out);
+                }
+                out.push(b'}');
+            }
+        }
+        ViewResult::Reduce { rows, .. } => {
+            out.push(b'{');
+            seq(out);
+            out.extend_from_slice(b"\"rows\":[");
+            for (i, (k, v)) in rows.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"{\"key\":");
+                k.write_json(out);
+                match v.as_object().and_then(|o| o.get(crate::index::OVERFLOW)) {
+                    Some(reason) => {
+                        out.extend_from_slice(b",\"error\":\"reduce_overflow_error\",\"reason\":");
+                        reason.write_json(out);
+                    }
+                    None => {
+                        out.extend_from_slice(b",\"value\":");
+                        v.write_json(out);
+                    }
+                }
+                out.push(b'}');
+            }
+        }
+    }
+    out.extend_from_slice(b"]}");
+}
+
 /// Reduce results by (database, index signature), valid while the index stays at the same
 /// sequence and purge sequence; by query.
 struct CachedReduces {
@@ -579,4 +644,62 @@ fn reduce_cache_put(key: (u64, [u8; 16]), meta: &Meta, q: String, rows: &[(JValu
         e.by_query.clear();
     }
     e.by_query.insert(q, rows.to_vec());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn j(t: &str) -> JValue {
+        serde_json::from_str::<JValue>(t).unwrap()
+    }
+
+    #[test]
+    fn results_written_directly_match_their_values() {
+        let row = |id: &str, k: &str, v: &str, doc: Option<&str>| Row {
+            id: id.into(),
+            key: j(k),
+            value: j(v),
+            doc: doc.map(j),
+        };
+        let mut overflow = Object::new();
+        overflow.insert(crate::index::OVERFLOW.into(), j(r#""too big""#));
+        let results = [
+            ViewResult::Map {
+                total_rows: 3,
+                offset: 1,
+                rows: vec![
+                    row("a\"b", r#"[1,"x"]"#, "null", None),
+                    row("c", "{\"k\":2.5}", "\"v\"", Some(r#"{"_id":"c"}"#)),
+                    row("d", "1", "1", Some("null")),
+                ],
+                update_seq: 7,
+            },
+            ViewResult::Map {
+                total_rows: 0,
+                offset: 0,
+                rows: vec![],
+                update_seq: 0,
+            },
+            ViewResult::Reduce {
+                rows: vec![(j("null"), j("3")), (j("[\"a\"]"), JValue::Object(overflow))],
+                update_seq: 9,
+            },
+            ViewResult::Reduce {
+                rows: vec![],
+                update_seq: 0,
+            },
+        ];
+        for r in &results {
+            for seq in [None, Some("9-abc")] {
+                let mut built = result_json(r, seq.is_some());
+                if let (Some(q), JValue::Object(o)) = (seq, &mut built) {
+                    o.insert("update_seq".into(), JValue::Str(q.into()));
+                }
+                let mut out = Vec::new();
+                write_result_json(r, seq, &mut out);
+                assert_eq!(String::from_utf8(out).unwrap(), built.to_json_string());
+            }
+        }
+    }
 }
