@@ -62,6 +62,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         ["_uuids"] => uuids(couch, &req),
         ["_node", rest @ ..] => crate::node::node(couch, rest, &req),
         ["_membership"] => crate::node::membership(couch, &req),
+        ["_cluster_setup"] => crate::node::cluster_setup(couch, &req),
         ["_reshard", rest @ ..] => reshard_req(couch, rest, &req),
         ["_dbs_info"] => crate::node::dbs_info(couch, &req),
         ["_active_tasks"] | ["_scheduler", ..] => crate::replicate::scheduler(couch, &path, &req),

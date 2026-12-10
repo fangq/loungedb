@@ -23,6 +23,7 @@ mod shardmap;
 mod stats;
 mod updates;
 mod util;
+mod utils;
 mod uuids;
 mod views;
 
@@ -198,6 +199,10 @@ async fn handle_inner(
             .await
             .map_err(|_| ApiError::bad_request("an unreadable body"))?;
         return Ok(cluster::rpc(couch, op, &parts.headers, body).await);
+    }
+    // Fauxton's files: public, as the page itself asks for a login
+    if let Some(r) = utils::serve(&couch, &parts.method, parts.uri.path(), &parts.headers) {
+        return r;
     }
     let hot = node::hot(&couch);
     let limit = hot.max_request.unwrap_or(couch.config.max_http_request_size);

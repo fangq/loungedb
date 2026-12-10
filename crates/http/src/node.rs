@@ -293,6 +293,92 @@ fn config(couch: &Couch, path: &[&str], req: &Req) -> ApiResult {
     }
 }
 
+/// `/_cluster_setup` (server admins), as CouchDB's setup app answers it: `GET` the state
+/// (`single_node_enabled`/`_disabled` on a node of its own, `cluster_enabled`/`_finished`
+/// with `[cluster] nodes`, `cluster_disabled` with no admin), `POST` an action:
+/// `enable_single_node` and `finish_cluster` make the system databases (an admin given is
+/// set); `enable_cluster` sets the admin given; the nodes themselves come from `[cluster]
+/// nodes`, so `add_node` is refused.
+pub fn cluster_setup(couch: &Couch, req: &Req) -> ApiResult {
+    access::check_server_admin(req)?;
+    let dbs_given = |v: Option<&JValue>| -> Vec<String> {
+        match v {
+            Some(JValue::Array(a)) => a.iter().filter_map(|d| d.as_str().map(String::from)).collect(),
+            _ => vec!["_users".into(), "_replicator".into()],
+        }
+    };
+    let have = |dbs: &[String]| dbs.iter().all(|d| couch.get_db(d).is_ok());
+    let clustered = couch.cluster_nodes().len() > 1;
+    match req.method {
+        Method::GET => {
+            let wanted = req.json_param("ensure_dbs_exist")?;
+            let dbs = dbs_given(wanted.as_ref());
+            let state = if setting(couch, "couchdb", "single_node").as_deref() == Some("true") {
+                "single_node_enabled"
+            } else if !clustered {
+                if has_admins(couch) && have(&dbs) {
+                    "single_node_enabled"
+                } else {
+                    "single_node_disabled"
+                }
+            } else if !has_admins(couch) {
+                "cluster_disabled"
+            } else if have(&dbs) {
+                "cluster_finished"
+            } else {
+                "cluster_enabled"
+            };
+            Ok(json(200, &obj(vec![("state", s(state))])))
+        }
+        Method::POST => {
+            let body = req.json_object()?;
+            let get = |k: &str| body.get(k).and_then(JValue::as_str);
+            let set_admin = || {
+                if let (Some(u), Some(p)) = (get("username"), get("password")) {
+                    let hashed = lounge_auth::password::hash_admin(p, couch.iterations());
+                    with_ini(couch, |ini| {
+                        ini.entry("admins".into()).or_default().insert(u.into(), hashed);
+                    });
+                    invalidate(couch);
+                }
+            };
+            let make_dbs = |dbs: &[String]| -> Result<(), ApiError> {
+                for d in dbs {
+                    if couch.get_db(d).is_err() {
+                        couch.create_db(d)?;
+                    }
+                }
+                Ok(())
+            };
+            let bad = |m: &str| Err(ApiError::bad_request(m.to_string()));
+            match get("action").unwrap_or("missing") {
+                "enable_single_node" => {
+                    set_admin();
+                    make_dbs(&dbs_given(body.get("ensure_dbs_exist")))?;
+                }
+                "enable_cluster" => {
+                    if clustered && has_admins(couch) {
+                        return bad("Cluster is already enabled");
+                    }
+                    set_admin();
+                }
+                "finish_cluster" => {
+                    let dbs = dbs_given(body.get("ensure_dbs_exist"));
+                    if clustered && have(&dbs) {
+                        return bad("Cluster is already finished");
+                    }
+                    make_dbs(&dbs)?;
+                }
+                "add_node" => return bad("loungedb's nodes are those of `[cluster] nodes` on every node"),
+                "receive_cookie" => {}
+                other => return bad(&format!("Invalid Action'{other}'")),
+            }
+            Ok(json(201, &obj(vec![("ok", JValue::Bool(true))])))
+        }
+        _ => Err(ApiError::method_not_allowed("GET,POST")),
+    }
+}
+
 /// `/_membership`.
 pub fn membership(couch: &Couch, req: &Req) -> ApiResult {
     access::check_server_admin(req)?;

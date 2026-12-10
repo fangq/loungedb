@@ -33,7 +33,9 @@ for CouchDB API coverage. Tests cover 95% of the lines (`make coverage`).
 
 ```sh
 cargo run -p loungedb -- --data ./data --admin admin:secret   # serve on 127.0.0.1:5984
+scripts/build-fauxton.sh          # build Fauxton (CouchDB's web interface) into share/www: /_utils
 compat/run-interop.sh             # replicate with a real CouchDB 3 (Docker), both ways
+compat/run-fauxton.sh             # a headless browser walks Fauxton's pages against loungedb
 make hooks                        # once: check formatting before each commit
 make pretty                       # format the code (cargo fmt)
 make lint test                    # clippy and all tests
@@ -42,6 +44,12 @@ cargo run --release -p lounge-http --example bench   # throughput of the main pa
 cargo test --workspace            # all tests
 fixtures/bjdata/gen.sh            # regenerate BJData fixtures (needs jdai's jdaiconv; JDAICONV=...)
 ```
+
+**Fauxton.** `scripts/build-fauxton.sh` builds Apache Fauxton (the version CouchDB pins) in
+a `node:20` container into `share/www`; loungedb serves it at `http://127.0.0.1:5984/_utils/`
+from there (or from `[chttpd] docroot`, or `COUCHDB_FAUXTON_DOCROOT`, as CouchDB reads it).
+Databases, documents, views, Mango queries and indexes, permissions, the configuration,
+replication, active tasks and the setup page all work through it.
 
 The BJData conformance tests also run fixtures through jdaiconv when it is found
 (`$JDAICONV`, or `../jdi/build/jdaiconv`).
