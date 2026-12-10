@@ -48,6 +48,27 @@ pub fn ranges(q: usize) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Whether ranges (in order) cover the hash space once, end to end.
+pub fn covers(ranges: &[(u32, u32)]) -> bool {
+    let mut next = 0u64;
+    for &(lo, hi) in ranges {
+        if u64::from(lo) != next || hi < lo {
+            return false;
+        }
+        next = u64::from(hi) + 1;
+    }
+    next == 1 << 32
+}
+
+/// A range's name back as its bounds: `00000000-7fffffff`.
+pub fn parse_range(name: &str) -> Option<(u32, u32)> {
+    let (lo, hi) = name.split_once('-')?;
+    if lo.len() != 8 || hi.len() != 8 {
+        return None;
+    }
+    Some((u32::from_str_radix(lo, 16).ok()?, u32::from_str_radix(hi, 16).ok()?))
+}
+
 /// The range a database's shard covers, as CouchDB names shard directories:
 /// `00000000-7fffffff`.
 pub fn range_name((lo, hi): (u32, u32)) -> String {
@@ -71,14 +92,14 @@ impl Db {
     pub fn single(db: Database) -> Db {
         Db {
             name: db.name().to_string(),
-            shards: vec![Range::one(Shard::Local(db))],
+            shards: vec![Range::one(Shard::from(db))],
             ranges: ranges(1),
         }
     }
 
     /// A database of the given shards, in range order ([`ranges`] of their number).
     pub fn sharded(name: &str, shards: Vec<Database>) -> Result<Db, Error> {
-        Db::with_shards(name, shards.into_iter().map(Shard::Local).collect())
+        Db::with_shards(name, shards.into_iter().map(Shard::from).collect())
     }
 
     /// A database of the given shards (here or on other nodes), in range order.
@@ -98,6 +119,30 @@ impl Db {
         Ok(Db {
             name: name.into(),
             ranges: ranges(shards.len()),
+            shards,
+        })
+    }
+
+    /// A database of these ranges (sorted, covering the hash space), each with its copies on
+    /// the nodes named, tagged by them in feed sequences ([`copies::Range::with_nodes`]).
+    pub fn with_layout(
+        name: &str,
+        ranges: Vec<(u32, u32)>,
+        copies: Vec<(Vec<Shard>, Vec<String>)>,
+    ) -> Result<Db, Error> {
+        if copies.iter().any(|(c, _)| c.is_empty()) {
+            return Err(invalid("a range needs at least one copy"));
+        }
+        if copies.is_empty() || ranges.len() != copies.len() || !covers(&ranges) {
+            return Err(invalid("ranges that do not cover the hash space once"));
+        }
+        let shards = copies
+            .into_iter()
+            .map(|(c, nodes)| copies::Range::with_nodes(c, &nodes))
+            .collect();
+        Ok(Db {
+            name: name.into(),
+            ranges,
             shards,
         })
     }

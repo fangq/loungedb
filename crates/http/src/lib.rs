@@ -18,6 +18,7 @@ mod ndarray;
 mod node;
 mod pwrules;
 mod replicate;
+mod reshard;
 mod shardmap;
 mod stats;
 mod updates;

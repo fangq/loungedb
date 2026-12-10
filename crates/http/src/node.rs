@@ -228,6 +228,7 @@ pub fn node(couch: &Couch, rest: &[&str], req: &Req) -> ApiResult {
                 ),
             ]),
         )),
+        ["_dbs", rest @ ..] => crate::shardmap::dbs_req(couch, rest, req),
         ["_restart"] => Err(ApiError::new(
             501,
             "not_implemented",

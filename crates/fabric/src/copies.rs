@@ -7,9 +7,10 @@
 //! - **Writes** go to every copy. A document's answer is a success if a copy took it (the
 //!   others that missed it get it from internal replication, as in CouchDB), else the first
 //!   error that is not "unavailable" (a conflict...), else "unavailable".
-//! - **Feeds** read one copy; the sequence they give says which (the copy's number in the top
-//!   16 bits). Resumed on another copy (its node gone), a range starts over: sequences of two
-//!   copies do not match, so the feed may give a change again but never misses one.
+//! - **Feeds** read one copy; the sequence they give says which (the copy's tag in the top 16
+//!   bits: a mark of its node, so that it still names the same copy after copies are added
+//!   or moved). Resumed on another copy (its node gone), a range starts over: sequences of
+//!   two copies do not match, so the feed may give a change again but never misses one.
 //!
 //! With one copy every call goes to it as it is.
 
@@ -32,6 +33,12 @@ pub fn split_seq(tagged: u64) -> (usize, u64) {
     ((tagged >> COPY_SHIFT) as usize, tagged & SEQ_MASK)
 }
 
+/// A node's copy tag: 16 bits of its name's crc32, never 0 (a copy on a node of its own is
+/// tagged 0, by position).
+pub fn copy_tag(node: &str) -> usize {
+    (crc32fast::hash(node.as_bytes()) as usize % 0xFFFF) + 1
+}
+
 pub fn tag_seq(copy: usize, seq: u64) -> u64 {
     ((copy as u64) << COPY_SHIFT) | (seq & SEQ_MASK)
 }
@@ -43,17 +50,43 @@ fn unavailable(e: &Error) -> bool {
 /// The copies of a shard.
 pub struct Range {
     copies: Vec<Shard>,
+    /// Each copy's tag in feed sequences (distinct; its position by default).
+    tags: Vec<usize>,
 }
 
 impl Range {
-    /// A range of these copies (at least one).
+    /// A range of these copies (at least one), tagged by position.
     pub fn new(copies: Vec<Shard>) -> Range {
         assert!(!copies.is_empty(), "a range has at least one copy");
-        Range { copies }
+        let tags = (0..copies.len()).collect();
+        Range { copies, tags }
+    }
+
+    /// A range of these copies tagged by their nodes' names ([`copy_tag`]): a sequence keeps
+    /// naming its copy when the copies change. Tags that collide are told apart in order.
+    pub fn with_nodes(copies: Vec<Shard>, nodes: &[String]) -> Range {
+        assert!(!copies.is_empty(), "a range has at least one copy");
+        let mut tags: Vec<usize> = Vec::with_capacity(copies.len());
+        for i in 0..copies.len() {
+            let mut t = nodes.get(i).map_or(i, |n| copy_tag(n));
+            while tags.contains(&t) {
+                t = (t % 0xFFFF) + 1;
+            }
+            tags.push(t);
+        }
+        Range { copies, tags }
     }
 
     pub fn one(s: Shard) -> Range {
-        Range { copies: vec![s] }
+        Range {
+            copies: vec![s],
+            tags: vec![0],
+        }
+    }
+
+    /// The position of the copy a sequence's tag names.
+    fn copy_of(&self, tag: usize) -> Option<usize> {
+        self.tags.iter().position(|t| *t == tag)
     }
 
     pub fn copies(&self) -> &[Shard] {
@@ -256,24 +289,26 @@ impl Range {
         style: ChangesStyle,
         f: &mut dyn FnMut(Change) -> bool,
     ) -> R<u64> {
-        let (copy, seq) = split_seq(since);
+        let (tag, seq) = split_seq(since);
+        let copy = self.copy_of(tag);
         // the copy the sequence came from first, then the others from the start
         let mut order: Vec<usize> = (0..self.copies.len()).collect();
-        if copy < order.len() {
+        if let Some(copy) = copy {
             order.retain(|c| *c != copy);
             order.insert(0, copy);
         }
         let mut last = None;
         for c in order {
-            let from = if c == copy { seq } else { 0 };
+            let from = if Some(c) == copy { seq } else { 0 };
+            let t = self.tags[c];
             let mut got = false;
             let r = self.copies[c].changes(from, descending, style, &mut |mut ch| {
                 got = true;
-                ch.seq = tag_seq(c, ch.seq);
+                ch.seq = tag_seq(t, ch.seq);
                 f(ch)
             });
             match r {
-                Ok(upd) => return Ok(tag_seq(c, upd)),
+                Ok(upd) => return Ok(tag_seq(t, upd)),
                 // gone before it gave anything: the next copy
                 Err(e) if unavailable(&e) && !got => last = Some(e),
                 Err(e) => return Err(e),
@@ -287,7 +322,7 @@ impl Range {
         let mut last = None;
         for (i, c) in self.copies.iter().enumerate() {
             match c.info() {
-                Ok(info) => return Ok(tag_seq(i, info.update_seq)),
+                Ok(info) => return Ok(tag_seq(self.tags[i], info.update_seq)),
                 Err(e) if unavailable(&e) => last = Some(e),
                 Err(e) => return Err(e),
             }
@@ -296,8 +331,8 @@ impl Range {
     }
 
     pub fn pending_changes(&self, since: u64) -> R<u64> {
-        let (copy, seq) = split_seq(since);
-        match self.copies.get(copy) {
+        let (tag, seq) = split_seq(since);
+        match self.copy_of(tag).map(|c| &self.copies[c]) {
             Some(c) => match c.pending_changes(seq) {
                 Err(e) if unavailable(&e) => self.read(|c| c.pending_changes(0)),
                 r => r,

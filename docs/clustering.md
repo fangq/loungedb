@@ -1,9 +1,9 @@
 # Clustering (Phase 8): design
 
-Status: steps 1-3 (below) are built: databases of several shards, spread over several
+Status: steps 1-4 (below) are built: databases of several shards, spread over several
 nodes, with copies of each shard kept the same by internal replication (`lounge-fabric`,
-`PUT /db?q=N&n=M`, `[cluster] q`, `n`, `nodes`). Step 4 (moving shards, resharding) is
-design only. This note picks up where plan.md's Phase 8 leaves
+`PUT /db?q=N&n=M`, `[cluster] q`, `n`, `nodes`), copies moved by editing the shard map, and
+ranges split by `/_reshard` jobs. This note picks up where plan.md's Phase 8 leaves
 off and ties each part to what exists in the code now. CouchDB's own modules are named
 where loungedb follows them (`mem3`, `fabric`, `rexi`).
 
@@ -122,8 +122,8 @@ Copies of a range converge in two ways:
 - **Moving a shard:** add a copy in `by_node`/`by_range` (it fills by internal replication),
   wait until it has caught up, then drop the old copy, as `_reshard`'s move jobs do. Writes
   continue throughout, because the old copy keeps answering until the map changes.
-- **Splitting a range** (resharding) comes last, after everything above has run in
-  production: two new shard files fill from the old one by the hash of each document's id.
+- **Splitting a range** (resharding): two new shard files fill from the old one by the hash
+  of each document's id (step 4 below).
 
 ## Order of work
 
@@ -175,7 +175,35 @@ Copies of a range converge in two ways:
      202), read repair (a copy back from away answers stale reads until the next round),
      `_users` and the other system databases shared between nodes, purges and `_local`
      documents between copies, and a security object changed while a copy was away.
-4. Shard moves, then resharding.
+4. **Done.** Shard moves, then resharding:
+   - the shard map names its ranges (`by_range`), so ranges need not be equal; a feed's
+     sequence tags each range's part with a mark of the copy's node, not its place, so it
+     keeps naming that copy when copies change (a sequence of another layout, as after a
+     split, starts over);
+   - **moving a copy**: `GET`, edit and `PUT /_node/_local/_dbs/{db}` (`by_range`; a stale
+     `_rev`, a changed `shard_suffix` or ranges that do not cover the hash space are
+     refused). Add the new copy first: it is made where it is named and filled by internal
+     replication; once it has caught up, drop the old one from the map. Every node opens the
+     database again with the new map as it learns of it (keeping the files it has open); a
+     node that lost a copy keeps the file a few seconds, for requests under way, then drains
+     it into the copies that hold its range now (a write that reached it late is not lost)
+     and removes it. Replacing a copy in one step works too, but reads of that range can
+     miss documents until the drain has run;
+   - **splitting**: `POST /_reshard/jobs {"type": "split", "db": ...}` (every range, or one
+     by `range` or `shard`). A job copies each node's copy of the range into two half files
+     by the hash of each id (`_local` documents too), tops them off until a pass finds
+     nothing new, puts the halves in the map on the same nodes, and waits for the old file
+     to be drained and removed; `/_reshard/state` and a job's `state` stop and resume
+     jobs. A database of one file is split the same way, its file being the whole range;
+     its file is drained into the halves. Jobs are kept in memory: one cut short by a
+     restart leaves half files no map names, which are drained back and removed;
+   - `GET /{db}/_shards`, `/{db}/_shards/{docid}`, `POST /{db}/_sync_shards`;
+   - tests: a range moved between nodes and another split on a third node, through HTTP,
+     with writes during the split (`tests/cluster.rs`); a database of one file split while
+     written to, a half split again, jobs stopped and resumed (`tests/reshard.rs`); the
+     Elixir suite on one shard, four, and three nodes: 572 of 572.
+   - Not done: views are built for the halves when first queried (CouchDB builds them
+     before switching), and merging ranges back.
 
 ## Risks
 

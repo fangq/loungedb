@@ -113,7 +113,7 @@ fn mixed(q: usize) -> Db {
                     rpc: rpc.clone(),
                 })
             } else {
-                Shard::Local(d)
+                Shard::from(d)
             }
         })
         .collect();
@@ -139,7 +139,7 @@ fn copied(q: usize, n: usize, down: bool) -> Db {
                             rpc: nobody.clone(),
                         })
                     } else {
-                        Shard::Local(lounge_db::Database::in_memory("d").unwrap())
+                        Shard::from(lounge_db::Database::in_memory("d").unwrap())
                     }
                 })
                 .collect()

@@ -149,7 +149,16 @@ impl Couch {
     pub(crate) fn announce_db(&self, name: &str, map: &ShardMap) -> Result<(), ApiError> {
         let args = wire::obj(vec![
             ("db", wire::s(name)),
-            ("q", wire::u(map.q as u64)),
+            ("q", wire::u(map.q() as u64)),
+            (
+                "ranges",
+                JValue::Array(
+                    map.ranges
+                        .iter()
+                        .map(|r| wire::s(&lounge_fabric::range_name(*r)))
+                        .collect(),
+                ),
+            ),
             ("suffix", wire::s(&map.suffix)),
             (
                 "placement",
@@ -238,8 +247,16 @@ fn serve(couch: &Couch, op: &str, body: &[u8]) -> Result<JValue, Error> {
     match op {
         "cluster_create_db" => {
             let name = wire::get_str(&a, "db")?;
+            // the ranges named (a node before them sends only q: equal ones)
+            let ranges = match a.get("ranges").and_then(JValue::as_array) {
+                Some(l) => l
+                    .iter()
+                    .filter_map(|r| r.as_str().and_then(lounge_fabric::parse_range))
+                    .collect(),
+                None => lounge_fabric::ranges(wire::get_u64(&a, "q")? as usize),
+            };
             let map = ShardMap {
-                q: wire::get_u64(&a, "q")? as usize,
+                ranges,
                 suffix: wire::get_str(&a, "suffix")?,
                 placement: wire::get_list(&a, "placement")?
                     .iter()
@@ -254,6 +271,24 @@ fn serve(couch: &Couch, op: &str, body: &[u8]) -> Result<JValue, Error> {
             };
             couch.adopt_db(&name, &map).map_err(to_db)?;
             return Ok(JValue::Null);
+        }
+        "reshard_copy" => {
+            let db = wire::get_str(&a, "db")?;
+            let range = lounge_fabric::parse_range(&wire::get_str(&a, "range")?)
+                .ok_or_else(|| Error::from_parts("bad_request", "a bad range"))?;
+            let since = wire::get_list(&a, "since")?;
+            let since = [
+                since.first().and_then(wire::as_u64).unwrap_or(0),
+                since.get(1).and_then(wire::as_u64).unwrap_or(0),
+            ];
+            let locals = wire::get_bool(&a, "locals").unwrap_or(false);
+            let (to, sent, _) = couch
+                .split_copy_here(&db, range, &wire::get_str(&a, "suffix")?, since, locals)
+                .map_err(to_db)?;
+            return Ok(wire::obj(vec![
+                ("since", JValue::Array(to.iter().map(|n| wire::u(*n)).collect())),
+                ("sent", wire::u(sent)),
+            ]));
         }
         "cluster_delete_db" => {
             let name = wire::get_str(&a, "db")?;
@@ -359,11 +394,16 @@ impl Couch {
     }
 }
 
+/// How long a shard file this node let go of stays as it is before it is drained and
+/// removed: requests that had it open finish first.
+const RETIRE_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl Couch {
-    /// After the shard map changed through another node: databases it no longer has are
-    /// closed here, and shard files no database of the map uses are removed (a database
-    /// made through another node gets its files here when first opened).
-    fn reconcile_shards(&self) {
+    /// After the shard map changed (through another node, or here): databases it no longer
+    /// has are closed here; open databases whose map changed open again with the new one;
+    /// shard files no database uses are removed, those of a live database (a copy moved
+    /// away, a range split) once drained into the shards now holding their range.
+    pub(crate) fn reconcile_shards(&self) {
         // all of it under the lock of the open databases: making a database (here or for
         // another node) holds it from its first file to its map entry
         let mut dbs = self.lock();
@@ -371,7 +411,13 @@ impl Couch {
         // open databases of several shards that are gone from the map
         let gone: Vec<String> = dbs
             .iter()
-            .filter(|(n, h)| !live.contains(*n) && (h.db.q() > 1 || h.db.has_remote()))
+            .filter(|(n, h)| !live.contains(*n) && (h.db.q() > 1 || h.db.has_remote() || h.map.is_some()))
+            .map(|(n, _)| n.clone())
+            .collect();
+        // ... or whose map changed: they open again, as the map has them now
+        let changed: Vec<String> = dbs
+            .iter()
+            .filter(|(n, h)| live.contains(*n) && self.shard_map(n).ok().flatten() != h.map)
             .map(|(n, _)| n.clone())
             .collect();
         for n in &gone {
@@ -382,14 +428,40 @@ impl Couch {
                 }
             }
         }
+        // a changed one opens again at once, with the files it has open (requests that have
+        // the old handle go on with them); its feeds end, to be resumed by their clients
+        for n in &changed {
+            let Some(old) = dbs.remove(n) else { continue };
+            old.notifier.close();
+            let reuse: std::collections::HashMap<std::path::PathBuf, std::sync::Arc<lounge_db::Database>> = old
+                .db
+                .shards()
+                .iter()
+                .flat_map(|r| r.copies())
+                .filter_map(|c| c.local_arc())
+                .filter_map(|d| d.path().map(|p| (p.to_path_buf(), d.clone())))
+                .collect();
+            if let Ok(Some(map)) = self.shard_map(n) {
+                if let Ok(db) = self.open_shards_reusing(n, &map, &reuse) {
+                    if let Ok(h) = self.handle_for(n, db, Some(map)) {
+                        dbs.insert(n.clone(), h);
+                    }
+                }
+            }
+        }
         // files no live map names and no open database uses
         let Some(dir) = &self.config.data_dir else { return };
         let mut keep = std::collections::HashSet::new();
+        // a live database's file names (stem and suffix), to tell its let-go files by
+        let mut owner: std::collections::HashMap<String, String> = Default::default();
         for n in &live {
             if let Ok(Some(map)) = self.shard_map(n) {
                 for (_, p) in self.shard_paths(n, &map).unwrap_or_default() {
                     keep.insert(p);
                 }
+                let file = crate::couch::file_name(n);
+                let stem = file.strip_suffix(".redb").unwrap_or(&file);
+                owner.insert(format!("{stem}{}.redb", map.suffix), n.clone());
             }
         }
         for h in dbs.values() {
@@ -399,17 +471,48 @@ impl Couch {
                 }
             }
         }
-        if let Ok(rd) = std::fs::read_dir(dir.join("shards")) {
-            for range in rd.flatten() {
-                let Ok(files) = std::fs::read_dir(range.path()) else {
-                    continue;
-                };
-                for f in files.flatten() {
-                    let p = f.path();
-                    if p.extension().is_some_and(|e| e == "redb") && !keep.contains(&p) {
-                        lounge_views::files::forget(0, Some(&p), true);
-                        let _ = std::fs::remove_file(&p);
+        // the half files of splits under way
+        keep.extend(self.reshard.protected());
+        let mut drain = Vec::new();
+        {
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            retired.retain(|p, _| !keep.contains(p) && p.exists());
+            if let Ok(rd) = std::fs::read_dir(dir.join("shards")) {
+                for range in rd.flatten() {
+                    let Ok(files) = std::fs::read_dir(range.path()) else {
+                        continue;
+                    };
+                    for f in files.flatten() {
+                        let p = f.path();
+                        if p.extension().is_none_or(|e| e != "redb") || keep.contains(&p) {
+                            continue;
+                        }
+                        let name = p.file_name().and_then(|f| f.to_str()).and_then(|f| owner.get(f));
+                        match name {
+                            // a live database's: drained first, a moment after it was let go
+                            Some(name) => {
+                                let since = retired
+                                    .entry(p.clone())
+                                    .or_insert_with(|| (name.clone(), std::time::Instant::now()))
+                                    .1;
+                                if since.elapsed() >= RETIRE_AFTER {
+                                    drain.push((name.clone(), p));
+                                }
+                            }
+                            None => {
+                                retired.remove(&p);
+                                lounge_views::files::forget(0, Some(&p), true);
+                                let _ = std::fs::remove_file(&p);
+                            }
+                        }
                     }
+                }
+            }
+            // the single file of a database that was split (let go by its split)
+            let shards_dir = dir.join("shards");
+            for (p, (name, since)) in retired.iter() {
+                if !p.starts_with(&shards_dir) && since.elapsed() >= RETIRE_AFTER && live.contains(name) {
+                    drain.push((name.clone(), p.clone()));
                 }
             }
         }
@@ -417,6 +520,61 @@ impl Couch {
         for n in &gone {
             self.db_event("deleted", n);
         }
+        for (name, p) in drain {
+            if self.drain_shard(&name, &p) {
+                self.retired.lock().unwrap_or_else(|e| e.into_inner()).remove(&p);
+                lounge_views::files::forget(0, Some(&p), true);
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
+    /// Pushes a let-go shard file of a live database into the copies of every range of the
+    /// database's map that overlaps its range (only the documents of that range where it is
+    /// narrower: a split), `_local` documents too. True when each such range has a copy that
+    /// took it all (the others get it from that one).
+    fn drain_shard(&self, name: &str, path: &std::path::Path) -> bool {
+        // a shard file's range is its directory's name; a database's single file has all
+        let range = match path
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|d| d.to_str())
+            .and_then(lounge_fabric::parse_range)
+        {
+            Some(r) => r,
+            None if self.path_of_db(name).as_deref() == Some(path) => (0, u32::MAX),
+            None => return false,
+        };
+        let Ok(h) = self.get_db(name) else { return false };
+        // a file still open somewhere (a request that had it) cannot be opened: next round
+        let Ok(d) = lounge_db::Database::open(name, path) else {
+            return false;
+        };
+        let source = lounge_fabric::Shard::from(d);
+        for (i, r) in h.db.shard_ranges().iter().enumerate() {
+            if r.1 < range.0 || r.0 > range.1 {
+                continue;
+            }
+            let filter = (r.0 > range.0 || r.1 < range.1).then_some(*r);
+            let mut took = false;
+            for copy in h.db.shards()[i].copies() {
+                let pushed = lounge_fabric::sync::sync_range(&source, copy, 0, filter)
+                    .and_then(|_| lounge_fabric::sync::copy_locals(&source, copy, Some(*r)));
+                took |= pushed.is_ok();
+            }
+            if !took {
+                return false;
+            }
+        }
+        if let Ok(info) = h.db.info() {
+            h.notify(info.update_seq);
+        }
+        true
+    }
+
+    /// Whether shard files wait to be drained (a node of its own looks after them too).
+    pub(crate) fn has_retired(&self) -> bool {
+        !self.retired.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 }
 
@@ -431,6 +589,8 @@ pub fn start_sync(couch: &Arc<Couch>) {
                 Some(c) => {
                     if c.cluster_nodes().len() > 1 {
                         c.sync_round();
+                    } else if c.has_retired() || c.reshard.busy() {
+                        c.reconcile_shards();
                     }
                     crate::node::setting(&c, "cluster", "sync_interval_ms")
                         .and_then(|v| v.parse().ok())

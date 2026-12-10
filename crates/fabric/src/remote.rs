@@ -51,10 +51,17 @@ impl Remote {
     }
 }
 
-/// A shard: here or on another node.
+/// A shard: here (shared: a database opened again with another layout keeps the files it
+/// has open) or on another node.
 pub enum Shard {
-    Local(Database),
+    Local(std::sync::Arc<Database>),
     Remote(Remote),
+}
+
+impl From<Database> for Shard {
+    fn from(d: Database) -> Shard {
+        Shard::Local(std::sync::Arc::new(d))
+    }
 }
 
 fn found(v: &JValue) -> Option<&JValue> {
@@ -86,6 +93,14 @@ fn obj_of(v: JValue) -> R<Object> {
 impl Shard {
     /// The database, when it is on this node.
     pub fn local(&self) -> Option<&Database> {
+        match self {
+            Shard::Local(d) => Some(d),
+            Shard::Remote(_) => None,
+        }
+    }
+
+    /// The database, when it is on this node, to share.
+    pub fn local_arc(&self) -> Option<&std::sync::Arc<Database>> {
         match self {
             Shard::Local(d) => Some(d),
             Shard::Remote(_) => None,

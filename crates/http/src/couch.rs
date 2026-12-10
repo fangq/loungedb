@@ -76,6 +76,9 @@ pub struct DbHandle {
     design_cache: std::sync::Mutex<DesignCache>,
     name: String,
     couch: std::sync::Weak<Couch>,
+    /// The shard map it was opened with (none for a database of one file): a change of the
+    /// map makes it open again.
+    pub(crate) map: Option<crate::shardmap::ShardMap>,
 }
 
 type DesignCache = std::collections::HashMap<String, (Vec<(u64, u64)>, Arc<dyn std::any::Any + Send + Sync>)>;
@@ -150,6 +153,12 @@ pub struct Couch {
     pub(crate) shard_dbs: std::sync::OnceLock<lounge_fabric::Shard>,
     /// The clients of the other nodes of the cluster.
     pub(crate) rpcs: Mutex<HashMap<String, Arc<dyn lounge_fabric::Rpc>>>,
+    /// Shard files this node no longer holds (a copy moved away, a range split), with when
+    /// they were let go: after a moment they are drained into the shards that hold their
+    /// range now, then removed.
+    pub(crate) retired: Mutex<HashMap<std::path::PathBuf, (String, std::time::Instant)>>,
+    /// Shard splits (`/_reshard`).
+    pub(crate) reshard: crate::reshard::Reshard,
     started: std::time::Instant,
 }
 
@@ -217,6 +226,8 @@ impl Couch {
             stats: Default::default(),
             shard_dbs: Default::default(),
             rpcs: Default::default(),
+            retired: Default::default(),
+            reshard: Default::default(),
             started: std::time::Instant::now(),
         };
         // kept in the data directory, so they survive restarts
@@ -316,6 +327,11 @@ impl Couch {
         lounge_auth::password::random_salt()
     }
 
+    /// Where a database of one file keeps it.
+    pub(crate) fn path_of_db(&self, name: &str) -> Option<PathBuf> {
+        self.path_of(name)
+    }
+
     fn path_of(&self, name: &str) -> Option<PathBuf> {
         self.config.data_dir.as_ref().map(|d| d.join(file_name(name)))
     }
@@ -324,7 +340,22 @@ impl Couch {
         self.dbs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn handle(&self, name: &str, db: lounge_fabric::Db) -> Result<Arc<DbHandle>, ApiError> {
+    /// A handle of a database opened with these shards (the shard map's).
+    pub(crate) fn handle_for(
+        &self,
+        name: &str,
+        db: lounge_fabric::Db,
+        map: Option<crate::shardmap::ShardMap>,
+    ) -> Result<Arc<DbHandle>, ApiError> {
+        self.handle(name, db, map)
+    }
+
+    fn handle(
+        &self,
+        name: &str,
+        db: lounge_fabric::Db,
+        map: Option<crate::shardmap::ShardMap>,
+    ) -> Result<Arc<DbHandle>, ApiError> {
         // the feeds' starting point, from this node's shards: opening a database asks no other
         // node (one might be waiting on this node: it is announcing the database)
         let mut seq = 0;
@@ -338,6 +369,7 @@ impl Couch {
             design_cache: Default::default(),
             name: name.into(),
             couch: self.me.clone(),
+            map,
         }))
     }
 
@@ -352,20 +384,21 @@ impl Couch {
         if let Some(h) = dbs.get(name) {
             return Ok(h.clone());
         }
+        // a shard map first: a database of one file that was split keeps that file until it
+        // has been drained into its shards
+        if let Some(map) = self.shard_map(name)? {
+            let db = self.open_shards(name, &map)?;
+            let h = self.handle(name, db, Some(map))?;
+            dbs.insert(name.into(), h.clone());
+            return Ok(h);
+        }
         match self.path_of(name) {
             Some(p) if p.is_file() => {
-                let h = self.handle(name, lounge_fabric::Db::single(Database::open(name, &p)?))?;
+                let h = self.handle(name, lounge_fabric::Db::single(Database::open(name, &p)?), None)?;
                 dbs.insert(name.into(), h.clone());
                 Ok(h)
             }
-            _ => match self.shard_map(name)? {
-                Some(map) => {
-                    let h = self.handle(name, self.open_shards(name, &map)?)?;
-                    dbs.insert(name.into(), h.clone());
-                    Ok(h)
-                }
-                None => Err(ApiError::new(404, "not_found", "Database does not exist.")),
-            },
+            _ => Err(ApiError::new(404, "not_found", "Database does not exist.")),
         }
     }
 
@@ -410,12 +443,13 @@ impl Couch {
             ));
         }
         // several shards, or copies of one on several nodes
+        let mut opened_map = None;
         let db = if q > 1 || n > 1 {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
             let map = crate::shardmap::ShardMap {
-                q,
+                ranges: lounge_fabric::ranges(q),
                 suffix: format!(".{secs}"),
                 // over the cluster's nodes, in turn (all here on a node of its own)
                 placement: self.placement(q, n),
@@ -430,6 +464,7 @@ impl Couch {
                 let _ = self.remove_shard_map(name);
                 return Err(e);
             }
+            opened_map = Some(map);
             db
         } else {
             lounge_fabric::Db::single(match self.path_of(name) {
@@ -441,7 +476,7 @@ impl Couch {
                 None => Database::in_memory(name)?,
             })
         };
-        let h = self.handle(name, db)?;
+        let h = self.handle(name, db, opened_map)?;
         dbs.insert(name.into(), h.clone());
         drop(dbs);
         self.db_event("created", name);
@@ -491,7 +526,7 @@ impl Couch {
         }
         let db = self.open_shards(name, map)?;
         self.put_shard_map(name, map)?;
-        let h = self.handle(name, db)?;
+        let h = self.handle(name, db, Some(map.clone()))?;
         dbs.insert(name.into(), h);
         drop(dbs);
         self.db_event("created", name);
@@ -521,6 +556,11 @@ impl Couch {
             drop(open);
             self.remove_shards(name, &map)?;
             self.remove_shard_map(name)?;
+            // the file of one it was split from, not drained yet
+            if let Some(p) = self.path_of(name).filter(|p| p.exists()) {
+                self.retired.lock().unwrap_or_else(|e| e.into_inner()).remove(&p);
+                let _ = std::fs::remove_file(&p);
+            }
             drop(dbs);
             self.db_event("deleted", name);
             return Ok(());

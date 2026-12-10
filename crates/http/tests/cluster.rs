@@ -415,3 +415,131 @@ async fn a_node_away_learns_of_databases_made_and_deleted() {
         let _ = std::fs::remove_dir_all(&node.dir);
     }
 }
+
+/// Step 4: a range moved to another node (a copy added, filled, then the old one dropped)
+/// and another range split on the node that holds it, through `/_node/_local/_dbs` and
+/// `/_reshard`, while the database answers throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shards_move_and_split() {
+    let n = cluster("m").await;
+    let couches: Vec<_> = n.iter().map(|x| x.couch.clone()).collect();
+    let sync_all = |rounds: usize| {
+        let cs = couches.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                for _ in 0..rounds {
+                    for c in &cs {
+                        c.sync_round();
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    ok(&n[0], "PUT", "/m?q=2&n=1", None).await;
+    let docs: Vec<Value> = (0..60).map(|i| json!({"_id": format!("d{i:02}"), "n": i})).collect();
+    ok(&n[0], "POST", "/m/_bulk_docs", Some(json!({"docs": docs}))).await;
+    ok(&n[0], "PUT", "/m/_local/ck", Some(json!({"seq": 7}))).await;
+    let shards = ok(&n[0], "GET", "/m/_shards", None).await;
+    assert_eq!(
+        shards["shards"],
+        json!({"00000000-7fffffff": ["n1@test"], "80000000-ffffffff": ["n2@test"]})
+    );
+    let id_range = ok(&n[1], "GET", "/m/_shards/d07", None).await;
+    assert_eq!(id_range["nodes"].as_array().unwrap().len(), 1);
+
+    // the first range gets a copy on the third node...
+    let mut doc = ok(&n[0], "GET", "/_node/_local/_dbs/m", None).await;
+    doc["by_range"]["00000000-7fffffff"] = json!(["n1@test", "n3@test"]);
+    ok(&n[0], "PUT", "/_node/_local/_dbs/m", Some(doc.clone())).await;
+    // (a stale revision is refused, as is a map that does not cover the hash space)
+    assert_eq!(
+        call(&n[0], "PUT", "/_node/_local/_dbs/m", Some(doc.clone())).await.0,
+        409
+    );
+    let mut bad = ok(&n[0], "GET", "/_node/_local/_dbs/m", None).await;
+    bad["by_range"].as_object_mut().unwrap().remove("80000000-ffffffff");
+    assert_eq!(call(&n[0], "PUT", "/_node/_local/_dbs/m", Some(bad)).await.0, 400);
+    sync_all(3).await;
+    assert!(shard_files(&n[2]).contains(&"00000000-7fffffff".to_string()));
+    // ... then the first node's copy goes; it is drained into the third's and removed
+    let mut doc = ok(&n[2], "GET", "/_node/_local/_dbs/m", None).await;
+    doc["by_range"]["00000000-7fffffff"] = json!(["n3@test"]);
+    ok(&n[2], "PUT", "/_node/_local/_dbs/m", Some(doc)).await;
+    // (the map reaches every node, which lets go of its old file; a while later it is
+    // drained and removed)
+    sync_all(2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+    sync_all(2).await;
+    assert!(!shard_files(&n[0]).contains(&"00000000-7fffffff".to_string()));
+    for node in &n {
+        let all = ok(node, "GET", "/m/_all_docs", None).await;
+        assert_eq!(all["total_rows"], 60, "{}", node.url);
+    }
+    assert_eq!(ok(&n[1], "GET", "/m/_local/ck", None).await["seq"], 7);
+
+    // the second range (on the second node) is split, asked through the first
+    let jobs = ok(
+        &n[0],
+        "POST",
+        "/_reshard/jobs",
+        Some(json!({"type": "split", "db": "m", "range": "80000000-ffffffff"})),
+    )
+    .await;
+    let id = jobs[0]["id"].as_str().unwrap().to_string();
+    // writes go on while it runs
+    let mut written = 0;
+    let mut state = Value::Null;
+    for i in 0..200 {
+        ok(&n[1], "PUT", &format!("/m/w{i:03}"), Some(json!({"w": i}))).await;
+        written += 1;
+        state = ok(&n[0], "GET", &format!("/_reshard/jobs/{id}"), None).await;
+        if state["job_state"] == "completed" || state["job_state"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(state["job_state"], "completed", "{state}");
+    assert_eq!(state["split_state"], "completed");
+    sync_all(2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+    sync_all(2).await;
+    let shards = ok(&n[2], "GET", "/m/_shards", None).await;
+    assert_eq!(
+        shards["shards"],
+        json!({
+            "00000000-7fffffff": ["n3@test"],
+            "80000000-bfffffff": ["n2@test"],
+            "c0000000-ffffffff": ["n2@test"]
+        })
+    );
+    assert_eq!(
+        shard_files(&n[1]),
+        vec!["80000000-bfffffff".to_string(), "c0000000-ffffffff".to_string()]
+    );
+    for node in &n {
+        let info = ok(node, "GET", "/m", None).await;
+        assert_eq!(info["doc_count"], 60 + written, "{}", node.url);
+        assert_eq!(info["cluster"]["q"], 3);
+        let ch = ok(node, "GET", "/m/_changes", None).await;
+        assert_eq!(ch["results"].as_array().unwrap().len(), 60 + written);
+    }
+    let summary = ok(&n[0], "GET", "/_reshard", None).await;
+    assert_eq!(
+        (summary["completed"].clone(), summary["state"].clone()),
+        (json!(1), json!("running"))
+    );
+    // a range that is no shard is refused
+    assert_eq!(
+        call(
+            &n[0],
+            "POST",
+            "/_reshard/jobs",
+            Some(json!({"type": "split", "db": "m", "range": "80000000-ffffffff"}))
+        )
+        .await
+        .0,
+        400
+    );
+}

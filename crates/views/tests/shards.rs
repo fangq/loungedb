@@ -54,7 +54,7 @@ fn mixed() -> Db {
                     rpc: rpc.clone(),
                 })
             } else {
-                Shard::Local(d)
+                Shard::from(d)
             }
         })
         .collect();

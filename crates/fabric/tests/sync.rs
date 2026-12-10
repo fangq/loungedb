@@ -48,8 +48,8 @@ fn state(s: &Shard) -> Vec<serde_json::Value> {
 
 #[test]
 fn copies_converge() {
-    let a = Shard::Local(Database::in_memory("s").unwrap());
-    let b = Shard::Local(Database::in_memory("s").unwrap());
+    let a = Shard::from(Database::in_memory("s").unwrap());
+    let b = Shard::from(Database::in_memory("s").unwrap());
     // what both took
     let r1 = put(&a, r#"{"_id":"both","v":1}"#);
     sync(&a, &b, 0).unwrap();

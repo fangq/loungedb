@@ -19,7 +19,11 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `/_db_updates` (from `_global_changes`, which an admin creates, as in CouchDB 3) | 6 | done | global_changes |
 | `/_node/{node}/_config` (GET/PUT/DELETE; startup settings apply on restart), `_stats`, `_prometheus`, `_system` (minimal), `/_membership` | 6 | done (`_stats`: requests, methods, status codes, request time, feeds, open dbs; `_prometheus` with the same) | chttpd_node |
 | `/_utils` (Fauxton) | – | won't (yet) | |
-| `/_membership`, `/_cluster_setup`, `/_reshard` | 8 | won't (yet) | mem3, setup |
+| `/_membership` | 8 | done | mem3 |
+| `/_reshard`, `/_reshard/state`, `/_reshard/jobs[/{id}[/state]]` (split jobs) | 8 | done | mem3_reshard_httpd |
+| `/_node/{node}/_dbs[/{db}]` (the shard map; a `PUT` moves copies) | 8 | done | mem3, node-local `_dbs` |
+| `/{db}/_shards[/{docid}]`, `POST /{db}/_sync_shards` | 8 | done | chttpd_db |
+| `/_cluster_setup` | 8 | won't (yet) | setup (nodes come from `[cluster] nodes`) |
 | `/_search_analyze`, `/_nouveau_analyze` | – | won't (yet) | |
 
 ## Database

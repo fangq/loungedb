@@ -62,6 +62,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         ["_uuids"] => uuids(couch, &req),
         ["_node", rest @ ..] => crate::node::node(couch, rest, &req),
         ["_membership"] => crate::node::membership(couch, &req),
+        ["_reshard", rest @ ..] => reshard_req(couch, rest, &req),
         ["_dbs_info"] => crate::node::dbs_info(couch, &req),
         ["_active_tasks"] | ["_scheduler", ..] => crate::replicate::scheduler(couch, &path, &req),
         ["_all_dbs"] => only(&req, &[Method::GET], || {
@@ -99,6 +100,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 access::check_db_admin(&h, &req)?;
             }
             match rest {
+                ["_shards", ..] | ["_sync_shards"] => crate::shardmap::shards_req(couch, &h, rest, &req),
                 ["_all_docs"] => all_docs(&h, &req, Listing::All),
                 ["_design_docs"] => all_docs(&h, &req, Listing::Design),
                 ["_local_docs"] => all_docs(&h, &req, Listing::Local),
@@ -317,15 +319,22 @@ pub(crate) fn db_info(couch: &Couch, h: &DbHandle) -> Result<JValue, ApiError> {
             "compact_running",
             JValue::Bool(h.compacting.load(std::sync::atomic::Ordering::Acquire)),
         ),
-        (
-            "cluster",
+        ("cluster", {
+            // q: the ranges; n: the copies of each (the most of any); w and r: as many
+            // as answer (a write and a read need one copy)
+            let n = h
+                .map
+                .as_ref()
+                .and_then(|m| m.placement.iter().map(Vec::len).max())
+                .unwrap_or(1)
+                .max(1);
             obj(vec![
-                ("q", JValue::Int(1)),
-                ("n", JValue::Int(1)),
+                ("q", JValue::Int(h.db.q() as i64)),
+                ("n", JValue::Int(n as i64)),
                 ("w", JValue::Int(1)),
                 ("r", JValue::Int(1)),
-            ]),
-        ),
+            ])
+        }),
     ]))
 }
 
@@ -1932,4 +1941,38 @@ fn all_docs_json(
         out.push(("update_seq", s(h.db.seq()?.format())));
     }
     Ok(obj(out))
+}
+
+/// `/_reshard`, `/_reshard/state`, `/_reshard/jobs[/{id}[/state]]` (server admins only), as
+/// `mem3_reshard_httpd` answers them.
+fn reshard_req(couch: &Couch, rest: &[&str], req: &Req) -> ApiResult {
+    access::check_server_admin(req)?;
+    match (rest, &req.method) {
+        ([], &Method::GET) => Ok(json(200, &couch.reshard_summary())),
+        (["state"], &Method::GET) => Ok(json(200, &couch.reshard_state())),
+        (["state"], &Method::PUT) => {
+            couch.set_reshard_state(&req.json_body()?)?;
+            Ok(json(200, &obj(vec![("ok", JValue::Bool(true))])))
+        }
+        (["jobs"], &Method::GET) => Ok(json(200, &couch.reshard_jobs())),
+        (["jobs"], &Method::POST) => {
+            let created = couch.create_reshard_jobs(&req.json_body()?)?;
+            Ok(json(201, &JValue::Array(created)))
+        }
+        (["jobs", id], &Method::GET) => Ok(json(200, &couch.reshard_job(id)?)),
+        (["jobs", id], &Method::DELETE) => {
+            couch.remove_reshard_job(id)?;
+            Ok(json(200, &obj(vec![("ok", JValue::Bool(true))])))
+        }
+        (["jobs", id, "state"], &Method::GET) => Ok(json(200, &couch.reshard_job_state(id)?)),
+        (["jobs", id, "state"], &Method::PUT) => {
+            couch.set_reshard_job_state(id, &req.json_body()?)?;
+            Ok(json(200, &obj(vec![("ok", JValue::Bool(true))])))
+        }
+        ([] | ["state"], _) => Err(ApiError::method_not_allowed("GET,PUT")),
+        (["jobs"], _) => Err(ApiError::method_not_allowed("GET,POST")),
+        (["jobs", _], _) => Err(ApiError::method_not_allowed("GET,DELETE")),
+        (["jobs", _, "state"], _) => Err(ApiError::method_not_allowed("GET,PUT")),
+        _ => Err(ApiError::not_found("missing")),
+    }
 }

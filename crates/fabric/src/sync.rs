@@ -29,6 +29,17 @@ pub struct Synced {
 
 /// Pushes the source's changes after `since` to the target.
 pub fn sync(source: &Shard, target: &Shard, since: u64) -> R<Synced> {
+    sync_range(source, target, since, None)
+}
+
+/// Whether a document belongs to a range of the hash space (`None`: any).
+pub fn in_range(id: &str, range: Option<(u32, u32)>) -> bool {
+    range.is_none_or(|(lo, hi)| (lo..=hi).contains(&crc32fast::hash(id.as_bytes())))
+}
+
+/// [`sync`] of the documents in a range of the hash space only (`None`: all): what a shard
+/// split, or a shard dropped from a node, gives the shards that now hold its range.
+pub fn sync_range(source: &Shard, target: &Shard, since: u64, range: Option<(u32, u32)>) -> R<Synced> {
     let mut out = Synced {
         seq: since,
         ..Default::default()
@@ -47,7 +58,7 @@ pub fn sync(source: &Shard, target: &Shard, since: u64) -> R<Synced> {
         };
         let mut docs = Vec::new();
         for (_, id, revs) in &batch {
-            if id.starts_with("_local/") {
+            if id.starts_with("_local/") || !in_range(id, range) {
                 continue;
             }
             let missing = target.revs_diff(id, revs)?.missing;
@@ -137,4 +148,31 @@ pub fn save_checkpoint(source: &Shard, target_node: &str, seq: u64) -> Result<()
         }
     }
     source.put_local(&d).map(|_| ())
+}
+
+/// Copies the source's `_local` documents in a range (all but internal replication's
+/// checkpoints, which are the source's own) to the target, where it has none of the same
+/// id: replication checkpoints and the like survive a split (couch_db_split's
+/// copy_local_docs).
+pub fn copy_locals(source: &Shard, target: &Shard, range: Option<(u32, u32)>) -> R<u64> {
+    let mut n = 0;
+    let all = source.local_docs(&lounge_db::AllDocsQuery {
+        include_docs: true,
+        ..Default::default()
+    })?;
+    for row in all.rows {
+        if row.id.starts_with("_local/shard-sync-") || !in_range(&row.id, range) {
+            continue;
+        }
+        if target.get_local(&row.id).is_ok() {
+            continue;
+        }
+        let Some(mut body) = row.doc else { continue };
+        body.shift_remove("_rev");
+        let mut d = Doc::from_json(JValue::Object(body))?;
+        d.revs = Default::default();
+        target.put_local(&d)?;
+        n += 1;
+    }
+    Ok(n)
 }
