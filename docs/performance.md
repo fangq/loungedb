@@ -47,6 +47,35 @@ Sharding on one node buys nothing by itself; it is the layout the cluster (steps
 docs/clustering.md) spreads over nodes. A query that must ask every shard costs about q
 times one shard's query; `skip` costs more, as it does in CouchDB clusters.
 
+### Second round (2026-12-10)
+
+Same benchmark and machine; the "before" column is the q=1 table above. Over HTTP (`ab -k`,
+one keep-alive connection, release server) a GET went from 50.6k to 60.5k requests/s, and
+from 318k to 371k with 16 connections.
+
+| path | before | q=1 now | q=4 now | what changed |
+|---|---|---|---|---|
+| `_bulk_docs`, 1000 per request | 66-75k docs/s | 92k | 79k | count blocks updated once per write; bodies parsed straight into values |
+| GET one document | 95-109k | 168k | 162k | JSON written from the stored BJData (no document built) |
+| `GET _jpath` | 140-190k | 251k | 247k | |
+| `_all_docs ranges of 100` | 4.9k | 12.7k | 6.5k | winners read without the revision tree; JSON written from the rows |
+| `_all_docs?include_docs` | | 296k rows/s | 280k | documents as stored text |
+| view query `key=&limit=20` | 3.9k | 37.6k | 13.4k | parsed design documents kept; an index known current reads nothing; results written directly |
+| view reduce `group=true` | 3.9k | 23.7k | 21.0k | |
+| `_find` with an index | 9.7k | 21.5k | 14.3k | documents read in runs; first page sized to the limit |
+| `_find` without an index | 84-87 | 202 | 130 | winners without the tree; ASCII `$eq` without ICU |
+| `_changes?include_docs` | 103k rows/s | 208k | 208k | documents as stored text |
+| `GET _region` 8³ | | 20.8k | 21.2k | decoded tiles kept (by content) |
+| `_bulk_get`, 100 with `revs=true` | 2.0k | 3.3k | | documents as stored text, `_revisions` included |
+
+The "stored text" path (`Database::open_doc_text`, `open_docs_text`, `open_revs_text`)
+transcodes a body's BJData to JSON without building it (`lounge_bjdata::write_json_members`).
+It declines what JSON shows another way (attachments, N-D arrays, array data stored apart,
+high-precision numbers, repeated keys) and the members that need more than the revision path
+(`revs_info`, `local_seq`, conflicts of a branched tree); those documents take the value path.
+Tests hold the two paths to the same bytes. A single PUT stays at one fsync'd commit (~0.4 ms
+here), as CouchDB's.
+
 ## Designs
 
 - **JSON output** (`JValue::write_json`): the same bytes serde_json would produce, without
