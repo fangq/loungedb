@@ -17,6 +17,11 @@ hmac = "0.12"
 sha2 = "0.10"
 sha1 = "0.10"
 getrandom = "0.3"
+base64 = "0.22"
+# JWT signatures (verification only)
+rsa = { version = "0.9", default-features = false, features = ["std", "pem", "sha2"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pem", "std"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pem", "std"] }
 
 [lints]
 workspace = true

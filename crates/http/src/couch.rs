@@ -39,6 +39,9 @@ pub struct Config {
     /// This node's name in `/_membership` and `/_node/{name}` (`[couchdb] node_name`; CouchDB
     /// takes it from vm.args).
     pub node_name: String,
+    /// Every `(section, key, value)` the ini files gave, in order: the runtime configuration
+    /// starts from them (the fields above win where they say otherwise).
+    pub ini: Vec<(String, String, String)>,
 }
 
 impl Default for Config {
@@ -56,6 +59,7 @@ impl Default for Config {
             default_security: "admin_only".into(),
             port: 5984,
             bind_address: "127.0.0.1".into(),
+            ini: Vec::new(),
         }
     }
 }

@@ -82,13 +82,13 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 ## Elixir suite (test/elixir/test) pass rate
 
 `compat/run-elixir.sh` runs CouchDB's own suite (from a CouchDB checkout, `main` as of
-2026-12) against loungedb in Docker. Last run: **492 of 500 tests pass (98.4%)**; 6 more
+2026-12) against loungedb in Docker. Last run: **504 of 512 tests pass (98.4%)**; 6 more
 are excluded by the suite itself. Replication with CouchDB 3.5.3 both ways, by either
 side's replicator: passing (`compat/run-interop.sh`).
 
 Left out on purpose (`compat/skip-loungedb.elixir`): clustering, resharding and partitions;
-CoffeeScript and Erlang views and filters; show, list, update and rewrite functions; JWT
-and proxy auth; `_index_info`; tests that read CouchDB internals (Erlang-encoded sequences,
+CoffeeScript and Erlang views and filters; show, list, update and rewrite functions;
+`_index_info`; tests that read CouchDB internals (Erlang-encoded sequences,
 its own revision hashes, a dev cluster's `local.ini`).
 
 Still failing:
@@ -120,4 +120,4 @@ encoded.
 | `[chttpd_auth_lockout]`, `[couch_httpd_auth] password_regexp` | 6 | done | |
 | `validate_doc_update` in design docs (forbidden/unauthorized) | 6 | done | applied to replicated edits too |
 | `require_valid_user`, `public_fields`, `iterations` | 6 | done | as `Config` fields |
-| JWT, proxy auth | 6 | todo | |
+| JWT (HS/RS/ES 256-512, `[jwt_keys]`, required claims, roles claim name or path), proxy auth (with or without a secret), `[chttpd] authentication_handlers` | 6 | done | couch_httpd_auth, jwtf |

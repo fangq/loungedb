@@ -116,6 +116,7 @@ fn parse_args(
                 let text = std::fs::read_to_string(&f).map_err(|e| format!("cannot read {f}: {e}"))?;
                 let entries = parse_ini(&text).map_err(|e| format!("{f}: {e}"))?;
                 apply_ini(&mut config, &mut host, &mut port, &entries)?;
+                config.ini.extend(entries);
             }
             "--data" => config.data_dir = Some(PathBuf::from(value()?)),
             "--bind" => bind = Some(value()?.parse().map_err(|e| format!("bad --bind: {e}"))?),
@@ -246,9 +247,17 @@ mod tests {
         assert_eq!(c.admins.len(), 3);
         assert!(c.log_requests);
         let dir = std::env::temp_dir().join(format!("lounge-ini-{}", std::process::id()));
-        std::fs::write(&dir, "[chttpd]\nbind_address = ::1\nport = 7000\n").unwrap();
-        let (_, b) = parse_args(args(&["--config", dir.to_str().unwrap()]), None).unwrap();
+        std::fs::write(
+            &dir,
+            "[chttpd]\nbind_address = ::1\nport = 7000\nauthentication_handlers = jwt, default\n",
+        )
+        .unwrap();
+        let (c, b) = parse_args(args(&["--config", dir.to_str().unwrap()]), None).unwrap();
         assert_eq!(b, "[::1]:7000".parse().unwrap());
+        // every setting is kept for the runtime configuration
+        assert!(c
+            .ini
+            .contains(&("chttpd".into(), "authentication_handlers".into(), "jwt, default".into())));
         std::fs::write(&dir, "[chttpd]\nbind_address = no such host\n").unwrap();
         assert!(parse_args(args(&["--config", dir.to_str().unwrap()]), None).is_err());
         std::fs::write(&dir, "[x\n").unwrap();

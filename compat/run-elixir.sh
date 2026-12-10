@@ -45,13 +45,21 @@ sed -e '/:excoveralls/d' -e '/:credo,/d' -e 's/{:junit_formatter, "~> 3.4", only
 [ -d "$W/src/gun" ] || git -c advice.detachedHead=false clone -q --depth 1 -b CouchDB-2.8.0-1 https://github.com/apache/couchdb-gun.git "$W/src/gun"
 [ -d "$W/src/cowlib" ] || git -c advice.detachedHead=false clone -q --depth 1 -b 2.22.0 https://github.com/apache/couchdb-cowlib.git "$W/src/cowlib"
 [ -d "$W/src/jiffy" ] || git -c advice.detachedHead=false clone -q --depth 1 -b 2.1.0 https://github.com/apache/couchdb-jiffy.git "$W/src/jiffy"
+# JwtAuthTest signs its tokens with CouchDB's own jwtf (and b64url), from the checkout
+for app in b64url jwtf; do
+    [ -d "$W/src/$app" ] || cp -r "$SRC/src/$app" "$W/src/$app"
+done
 
 # the suite addresses /_node/node1@127.0.0.1, the node name of CouchDB's dev cluster, and
-# CouchDB's `make elixir` runs it with default_security=admin_local and iterations=9
+# CouchDB's `make elixir` runs it with default_security=admin_local and iterations=9, and
+# test/elixir/test/config/test-config.ini turns on the jwt and proxy handlers
 cat >"$W/lounge.ini" <<'EOF'
 [couchdb]
 node_name = node1@127.0.0.1
 default_security = admin_local
+
+[chttpd]
+authentication_handlers = jwt, proxy, cookie, default
 
 [chttpd_auth]
 iterations = 9

@@ -1073,3 +1073,132 @@ async fn stats_and_prometheus() {
         .await;
     assert_eq!(s, 401);
 }
+
+fn hs256(secret: &[u8], claims: Value) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use hmac::Mac;
+    let msg = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(json!({"alg": "HS256", "typ": "JWT"}).to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    );
+    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
+    m.update(msg.as_bytes());
+    format!("{msg}.{}", URL_SAFE_NO_PAD.encode(m.finalize().into_bytes()))
+}
+
+/// `[chttpd] authentication_handlers` with `jwt` and `proxy`, as JwtAuthTest and
+/// ProxyAuthTest use them.
+#[tokio::test]
+async fn jwt_and_proxy_handlers() {
+    let t = T::new();
+    let session = |h: Vec<(&'static str, String)>| {
+        let t = &t;
+        async move {
+            let hs: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            t.with("GET", "/_session", None, &hs).await
+        }
+    };
+    // off by default: a bearer token is not looked at
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let secret = b"zxczxc12zxczxc12";
+    let tok = hs256(
+        secret,
+        json!({"sub": "couch@apache.org", "exp": now + 60, "_couchdb.roles": ["testing"]}),
+    );
+    let (_, v) = session(vec![("authorization", format!("Bearer {tok}"))]).await;
+    assert_eq!(v["userCtx"]["name"], Value::Null);
+    assert_eq!(v["info"]["authentication_handlers"], json!(["cookie", "default"]));
+    t.config("chttpd", "authentication_handlers", "proxy, jwt, cookie, default")
+        .await;
+    t.config(
+        "jwt_keys",
+        "hmac:_default",
+        &base64::engine::general_purpose::STANDARD.encode(secret),
+    )
+    .await;
+    let (s, v) = session(vec![("authorization", format!("Bearer {tok}"))]).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["userCtx"], json!({"name": "couch@apache.org", "roles": ["testing"]}));
+    assert_eq!(v["info"]["authenticated"], "jwt");
+    assert_eq!(
+        v["info"]["authentication_handlers"],
+        json!(["proxy", "jwt", "cookie", "default"])
+    );
+    // refused tokens are errors, as in CouchDB
+    let old = hs256(secret, json!({"sub": "x", "exp": now - 1}));
+    let (s, v) = session(vec![("authorization", format!("Bearer {old}"))]).await;
+    assert_eq!((s, v["reason"].as_str()), (401, Some("exp not in future")));
+    let forged = hs256(b"other", json!({"sub": "x", "exp": now + 60}));
+    let (s, v) = session(vec![("authorization", format!("Bearer {forged}"))]).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (400, Some("Bad HMAC in authentication token"))
+    );
+    // Basic still works
+    let (_, v) = session(vec![]).await;
+    assert_eq!(v["info"]["authenticated"], "default");
+    // proxy without a secret
+    let (_, v) = session(vec![
+        ("authorization", String::new()),
+        ("x-auth-couchdb-username", "couch@apache.org".into()),
+        ("x-auth-couchdb-roles", "test_role_1, test_role_2".into()),
+    ])
+    .await;
+    assert_eq!(v["userCtx"]["roles"], json!(["test_role_1", "test_role_2"]));
+    assert_eq!(v["info"]["authenticated"], "proxy");
+    // with one: the token must be the HMAC of the name (SHA-1 or SHA-256)
+    t.config("chttpd_auth", "proxy_use_secret", "true").await;
+    t.config("chttpd_auth", "secret", "s3cret").await;
+    let proxied = |token: String| {
+        vec![
+            ("authorization", String::new()),
+            ("x-auth-couchdb-username", "bob".to_string()),
+            ("x-auth-couchdb-token", token),
+        ]
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    use hmac::Mac;
+    let mut m = hmac::Hmac::<sha1::Sha1>::new_from_slice(b"s3cret").unwrap();
+    m.update(b"bob");
+    let sha1_token = hex(&m.finalize().into_bytes());
+    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"s3cret").unwrap();
+    m.update(b"bob");
+    let sha256_token = hex(&m.finalize().into_bytes());
+    for tok in [sha1_token, sha256_token] {
+        let (_, v) = session(proxied(tok)).await;
+        assert_eq!(v["userCtx"]["name"], "bob");
+    }
+    let (_, v) = session(proxied("00".repeat(20))).await;
+    assert_eq!(v["userCtx"]["name"], Value::Null);
+}
+
+/// Settings from the ini files a server starts with are its runtime configuration.
+#[tokio::test]
+async fn ini_settings_reach_the_runtime_config() {
+    let couch = Couch::new(Config {
+        admins: vec![(ADM.into(), "pass".into())],
+        iterations: 5,
+        ini: vec![
+            (
+                "chttpd".into(),
+                "authentication_handlers".into(),
+                "proxy, default".into(),
+            ),
+            ("chttpd_auth".into(), "authentication_db".into(), "people".into()),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let t = T { app: router(couch) };
+    let v = t
+        .ok("GET", "/_node/_local/_config/chttpd/authentication_handlers", None)
+        .await;
+    assert_eq!(v, "proxy, default");
+    let v = t.ok("GET", "/_session", None).await;
+    assert_eq!(v["info"]["authentication_handlers"], json!(["proxy", "default"]));
+    assert_eq!(v["info"]["authentication_db"], "people");
+}

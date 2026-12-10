@@ -5,6 +5,14 @@
 //! the user's salt, `name:HEXTIME`)), as CouchDB makes it (with its own secret, so cookies
 //! do not move between servers; a new password with a new salt ends the sessions), valid
 //! for 600 seconds.
+//!
+//! The handlers run in the order `[chttpd] authentication_handlers` gives (`cookie, default`
+//! by default; also `proxy` and `jwt`), the first that knows the request deciding.
+//! - `proxy`: a trusted proxy's `X-Auth-CouchDB-UserName` and `-Roles` (the header names in
+//!   `[chttpd_auth] x_auth_*`); with `proxy_use_secret`, `X-Auth-CouchDB-Token` must be the
+//!   hex HMAC (SHA-256 or SHA-1) of the name with `[chttpd_auth] secret`.
+//! - `jwt`: `Authorization: Bearer`, checked by [`lounge_auth::jwt`] against `[jwt_keys]`
+//!   and `[jwt_auth]`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -145,6 +153,136 @@ fn incorrect() -> ApiError {
 pub enum Via {
     Default,
     Cookie,
+    Proxy,
+    Jwt,
+}
+
+impl Via {
+    fn name(self) -> &'static str {
+        match self {
+            Via::Default => "default",
+            Via::Cookie => "cookie",
+            Via::Proxy => "proxy",
+            Via::Jwt => "jwt",
+        }
+    }
+}
+
+/// `[chttpd] authentication_handlers`, as names (the old `{chttpd_auth, x}` forms too;
+/// unknown ones are left out, as `chttpd:authentication_handler_map/1` does).
+fn handlers(couch: &Couch) -> Vec<&'static str> {
+    let text =
+        crate::node::setting(couch, "chttpd", "authentication_handlers").unwrap_or_else(|| "cookie, default".into());
+    let mut out = Vec::new();
+    let mut rest = text.as_str();
+    while !rest.trim().is_empty() {
+        let r = rest.trim_start().trim_start_matches(',').trim_start();
+        let (item, next) = if r.starts_with('{') {
+            let end = r.find('}').map_or(r.len(), |i| i + 1);
+            (&r[..end], &r[end..])
+        } else {
+            let end = r.find(',').unwrap_or(r.len());
+            (&r[..end], &r[end..])
+        };
+        let compact: String = item.chars().filter(|c| !c.is_whitespace()).collect();
+        let name = match compact.as_str() {
+            "cookie" | "{chttpd_auth,cookie_authentication_handler}" => Some("cookie"),
+            "default" | "{chttpd_auth,default_authentication_handler}" => Some("default"),
+            "proxy" | "{chttpd_auth,proxy_authentication_handler}" => Some("proxy"),
+            "jwt" | "{chttpd_auth,jwt_authentication_handler}" => Some("jwt"),
+            _ => None,
+        };
+        if let Some(n) = name {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        rest = next;
+    }
+    out
+}
+
+/// `couch_httpd_auth:proxy_auth_user/1`.
+fn proxy_user(couch: &Couch, req: &Req) -> Option<UserCtx> {
+    let conf = |k: &str, d: &str| crate::node::setting(couch, "chttpd_auth", k).unwrap_or_else(|| d.into());
+    let name = req.header(&conf("x_auth_username", "X-Auth-CouchDB-UserName").to_ascii_lowercase())?;
+    let roles = req
+        .header(&conf("x_auth_roles", "X-Auth-CouchDB-Roles").to_ascii_lowercase())
+        .map(|r| {
+            r.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if conf("proxy_use_secret", "false") == "true" {
+        let secret = crate::node::setting(couch, "chttpd_auth", "secret")?;
+        let token = req.header(&conf("x_auth_token", "X-Auth-CouchDB-Token").to_ascii_lowercase())?;
+        let token = decode_hex(token.trim())?;
+        let ok = match token.len() {
+            32 => {
+                let mut m = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
+                m.update(name.as_bytes());
+                m.verify_slice(&token).is_ok()
+            }
+            20 => {
+                let mut m = Hmac::<sha1::Sha1>::new_from_slice(secret.as_bytes()).ok()?;
+                m.update(name.as_bytes());
+                m.verify_slice(&token).is_ok()
+            }
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some(UserCtx {
+        name: Some(name.to_string()),
+        roles,
+    })
+}
+
+fn decode_hex(t: &str) -> Option<Vec<u8>> {
+    if !t.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..t.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(t.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// `couch_httpd_auth:jwt_authentication_handler/1`: `None` without a bearer token.
+fn jwt_user(couch: &Couch, req: &Req) -> Option<Result<UserCtx, ApiError>> {
+    let token = req.header("authorization")?.strip_prefix("Bearer ")?;
+    let get = |k: &str| crate::node::setting(couch, "jwt_auth", k);
+    let to_api = |e: lounge_auth::jwt::JwtError| match e {
+        lounge_auth::jwt::JwtError::BadRequest(m) => ApiError::bad_request(m),
+        lounge_auth::jwt::JwtError::Unauthorized(m) => ApiError::new(401, "unauthorized", m),
+        lounge_auth::jwt::JwtError::NotFound(m) => ApiError::not_found(m),
+        lounge_auth::jwt::JwtError::Misconfigured(m) => ApiError::new(500, "misconfigured_server", m),
+    };
+    let required =
+        match lounge_auth::jwt::parse_required_claims(&get("required_claims").unwrap_or_else(|| "exp".into())) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(to_api(e))),
+        };
+    let key = |kty: &str, kid: &str| crate::node::setting(couch, "jwt_keys", &format!("{kty}:{kid}"));
+    let st = lounge_auth::jwt::JwtSettings {
+        required,
+        roles_claim_path: get("roles_claim_path"),
+        roles_claim_name: get("roles_claim_name").unwrap_or_else(|| "_couchdb.roles".into()),
+        key: &key,
+        now: now(),
+    };
+    Some(
+        lounge_auth::jwt::verify(token, &st)
+            .map(|(name, roles)| UserCtx {
+                name: Some(name),
+                roles,
+            })
+            .map_err(to_api),
+    )
 }
 
 /// Who a request is: in admin party everyone is an admin; otherwise Basic credentials
@@ -155,15 +293,39 @@ pub fn authenticate(couch: &Couch, req: &Req) -> Result<(UserCtx, Via), ApiError
         return Ok((UserCtx::admin(""), Via::Default));
     }
     let mut found = (UserCtx::default(), Via::Default);
-    // the handlers in chttpd's order: cookie, then default (Basic)
-    let cookie = req.header("cookie").and_then(|c| {
-        c.split(';')
-            .filter_map(|kv| kv.trim().strip_prefix("AuthSession="))
-            .find_map(|v| check_cookie(couch, v))
-    });
-    if let Some(k) = cookie {
-        found = (k.user, Via::Cookie);
-    } else if let Some(h) = req.header("authorization").filter(|h| h.starts_with("Basic ")) {
+    for handler in handlers(couch) {
+        if let Some(f) = run_handler(couch, req, handler)? {
+            found = f;
+            break;
+        }
+    }
+    let open = req.path.is_empty() || (req.path.len() == 1 && matches!(req.path[0].as_str(), "_up" | "_session"));
+    if couch.config.require_valid_user && found.0.name.is_none() && !open {
+        return Err(ApiError::new(401, "unauthorized", "Authentication required."));
+    }
+    Ok(found)
+}
+
+/// One handler: who the request is by it, or `None` to try the next.
+fn run_handler(couch: &Couch, req: &Req, handler: &str) -> Result<Option<(UserCtx, Via)>, ApiError> {
+    match handler {
+        "cookie" => Ok(req
+            .header("cookie")
+            .and_then(|c| {
+                c.split(';')
+                    .filter_map(|kv| kv.trim().strip_prefix("AuthSession="))
+                    .find_map(|v| check_cookie(couch, v))
+            })
+            .map(|k| (k.user, Via::Cookie))),
+        "proxy" => Ok(proxy_user(couch, req).map(|u| (u, Via::Proxy))),
+        "jwt" => jwt_user(couch, req).transpose().map(|u| u.map(|u| (u, Via::Jwt))),
+        _ => basic_user(couch, req).map(|u| u.map(|u| (u, Via::Default))),
+    }
+}
+
+/// `default`: Basic credentials, wrong ones an error.
+fn basic_user(couch: &Couch, req: &Req) -> Result<Option<UserCtx>, ApiError> {
+    if let Some(h) = req.header("authorization").filter(|h| h.starts_with("Basic ")) {
         let creds = STANDARD
             .decode(h["Basic ".len()..].trim())
             .ok()
@@ -173,19 +335,15 @@ pub fn authenticate(couch: &Couch, req: &Req) -> Result<(UserCtx, Via), ApiError
         // keyed by name and salt, as couch_auth_lockout is (a new password starts afresh)
         let key = format!("{name}\0{}", lookup(couch, name).map(|k| k.salt).unwrap_or_default());
         lockout_check(couch, &key)?;
-        match check_password(couch, name, pass) {
-            Some(k) => found.0 = k.user,
+        return match check_password(couch, name, pass) {
+            Some(k) => Ok(Some(k.user)),
             None => {
                 lockout_count(couch, &key);
-                return Err(incorrect());
+                Err(incorrect())
             }
-        }
+        };
     }
-    let open = req.path.is_empty() || (req.path.len() == 1 && matches!(req.path[0].as_str(), "_up" | "_session"));
-    if couch.config.require_valid_user && found.0.name.is_none() && !open {
-        return Err(ApiError::new(401, "unauthorized", "Authentication required."));
-    }
-    Ok(found)
+    Ok(None)
 }
 
 /// `couch_auth_lockout`: `[chttpd_auth_lockout] mode` (enforce, warn or off), `threshold`
@@ -272,10 +430,7 @@ fn cookie_header(value: &str, max_age: u64) -> HeaderValue {
 pub fn session(couch: &Couch, req: &Req, via: Via) -> Result<Response, ApiError> {
     match req.method {
         Method::GET | Method::HEAD => {
-            let authenticated = match via {
-                Via::Cookie => "cookie",
-                Via::Default => "default",
-            };
+            let authenticated = via.name();
             Ok(json(
                 200,
                 &obj(vec![
@@ -286,7 +441,7 @@ pub fn session(couch: &Couch, req: &Req, via: Via) -> Result<Response, ApiError>
                             ("authentication_db", s(couch.users_db())),
                             (
                                 "authentication_handlers",
-                                JValue::Array(vec![s("cookie"), s("default")]),
+                                JValue::Array(handlers(couch).into_iter().map(s).collect()),
                             ),
                         ];
                         if req.user.name.is_some() {

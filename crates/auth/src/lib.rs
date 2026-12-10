@@ -16,6 +16,7 @@ use lounge_db::{Doc, Error, Validator};
 use lounge_js::{FnId, Js};
 use lounge_jvalue::{JValue, Object};
 
+pub mod jwt;
 pub mod password;
 pub mod users;
 

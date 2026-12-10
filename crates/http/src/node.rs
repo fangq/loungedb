@@ -28,6 +28,14 @@ pub fn initial(couch: &Couch) -> Ini {
     let mut set = |sec: &str, k: &str, v: String| {
         ini.entry(sec.to_string()).or_default().insert(k.to_string(), v);
     };
+    set("chttpd_auth", "timeout", "600".into());
+    set("chttpd_auth", "authentication_db", "_users".into());
+    set("couch_httpd_auth", "authentication_db", "_users".into());
+    for (sec, k, v) in &c.ini {
+        if sec != "admins" {
+            set(sec, k, v.clone());
+        }
+    }
     set("couchdb", "max_document_size", c.max_document_size.to_string());
     set("couchdb", "uuid", couch.uuid.clone());
     set("couchdb", "default_security", c.default_security.clone());
@@ -40,9 +48,6 @@ pub fn initial(couch: &Couch) -> Ini {
     set("chttpd", "require_valid_user", c.require_valid_user.to_string());
     set("chttpd_auth", "iterations", c.iterations.to_string());
     set("chttpd_auth", "public_fields", c.public_fields.join(", "));
-    set("chttpd_auth", "timeout", "600".into());
-    set("chttpd_auth", "authentication_db", "_users".into());
-    set("couch_httpd_auth", "authentication_db", "_users".into());
     set("log", "level", if c.log_requests { "info" } else { "notice" }.into());
     for (name, pw) in &c.admins {
         // as CouchDB shows them once hashed: never the clear text

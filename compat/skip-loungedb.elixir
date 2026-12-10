@@ -16,8 +16,6 @@ skip_modules = [
   "ShowDocumentsTest", "ListViewsTest", "UpdateDocumentsTest", "RewriteTest", "RewriteJSTest",
   # needs a disk-space monitor or Erlang node access
   "DiskMonitorTest",
-  # not implemented yet
-  "JwtAuthTest", "JwtRolesClaimTest", "ProxyAuthTest",
   # /{db}/_index_info, new in CouchDB main
   "IndexInfoTest"
 ]
