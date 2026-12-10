@@ -84,8 +84,9 @@ async fn a_database_mostly_unused_is_compacted() {
         "on",
         &[("smoosh", "staleness", "0"), ("smoosh.ratio_dbs", "min_size", "0")],
     );
-    let (file, active) = churn(&app).await;
-    assert!(file > 5 * active, "{file} on disk for {active} in use");
+    // smoosh may begin while the attachment is still being replaced (staleness 0): the file
+    // need not be large here, but 6 MB were written, and it ends below twice what is in use
+    let (_, active) = churn(&app).await;
     // in use: the last revision and its attachment (200 KB as stored), as CouchDB counts it
     assert!((190_000..400_000).contains(&active), "active {active}");
     // the channels, as smoosh's status gives them

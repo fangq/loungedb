@@ -506,3 +506,56 @@ fn active_counts_the_leaves_when_attachments_change_in_part() {
     let (_, after) = db.sizes().unwrap();
     assert!((3 << 20..4 << 20).contains(&after), "after compaction {after}");
 }
+
+#[test]
+fn active_stays_right_when_a_revision_is_replaced_during_compaction() {
+    // compaction drops what was stale when it began; a revision replaced while it runs stays
+    // stored, and counted stale, until the next one
+    let db = Database::in_memory("t").unwrap();
+    let noise = |seed: u64| {
+        let mut x = seed | 1;
+        let b: Vec<u8> = (0..300_000)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect();
+        STANDARD.encode(b)
+    };
+    let att = |seed: u64| json!({"a": {"content_type": "application/octet-stream", "data": noise(seed)}});
+    let r1 = put(&db, json!({"_id": "d", "_attachments": att(10)})).unwrap();
+    let r2 = put(
+        &db,
+        json!({"_id": "d", "_rev": r1.to_string(), "_attachments": att(20)}),
+    )
+    .unwrap();
+    let mut replaced = false;
+    db.compact_with(&mut |phase, done, total| {
+        if phase == "revisions" && done == total && !replaced {
+            replaced = true;
+            put(
+                &db,
+                json!({"_id": "d", "_rev": r2.to_string(), "_attachments": att(30)}),
+            )
+            .unwrap();
+        }
+    })
+    .unwrap();
+    assert!(replaced);
+    let (_, active) = db.sizes().unwrap();
+    assert!((300_000..400_000).contains(&active), "active {active}");
+    let d = get(
+        &db,
+        "d",
+        OpenOptions {
+            attachments: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(d["_attachments"]["a"]["data"], json!(noise(30)));
+    // the next compaction drops the revision replaced during the last
+    db.compact().unwrap();
+    let (file, active) = db.sizes().unwrap();
+    assert!((300_000..400_000).contains(&active), "active {active}");
+    assert!(file < 2 * active, "{file} for {active}");
+}

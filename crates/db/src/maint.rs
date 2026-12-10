@@ -1,5 +1,6 @@
 //! `_local` documents, the security object, purge and compaction.
 
+use std::collections::HashSet;
 use std::ops::Bound;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -350,9 +351,11 @@ impl Database {
     ///    way and holds new ones for as long as it takes.
     pub fn compact_with(&self, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), Error> {
         // what was stale when this began is gone once the revisions are pruned and their data
-        // swept (what goes stale meanwhile waits for the next compaction)
-        let stale = u64_be(self.store().read()?.get(META, crate::db::STALE)?);
-        self.prune_revisions(progress)?;
+        // swept; what goes stale meanwhile stays, still counted, for the next compaction (so
+        // the revisions pruned are those of the same snapshot)
+        let snap = self.store().read()?;
+        let stale = u64_be(snap.get(META, crate::db::STALE)?);
+        self.prune_revisions(snap, progress)?;
         self.sweep_blobs(progress)?;
         if stale > 0 {
             let mut w = self.store().write()?;
@@ -368,10 +371,15 @@ impl Database {
         Ok(())
     }
 
-    fn prune_revisions(&self, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), Error> {
+    /// Drops the bodies of the revisions that were not leaves in the snapshot `r` (not those
+    /// that stopped being leaves since).
+    fn prune_revisions(
+        &self,
+        r: lounge_storage::ReadTxn,
+        progress: &mut dyn FnMut(&str, u64, u64),
+    ) -> Result<(), Error> {
         let mut changed: Vec<FullDocInfo> = Vec::new();
         {
-            let r = self.store().read()?;
             let total = r.len(BY_ID)?;
             let mut done = 0u64;
             let mut err = None;
@@ -402,16 +410,27 @@ impl Database {
             }
             progress("revisions", total, total);
         }
+        drop(r);
         // in runs, so that writers wait for one run at most
         for run in changed.chunks(1000) {
             let mut w = self.store().write()?;
-            for old in run {
-                // re-read under the write transaction: it may have changed since
-                let Some(old) = load_info(&w, &old.id)? else { continue };
-                let tree = keytree::map(
-                    &old.tree,
-                    |_, _, v, leaf| if leaf { v.clone() } else { RevValue::Missing },
-                );
+            for then in run {
+                // the inner revisions of the snapshot, as the document is now (it may have
+                // changed since)
+                let inner: HashSet<Rev> = keytree::fold(&then.tree, HashSet::new(), |mut acc, pos, k, v, leaf| {
+                    if !leaf && v.leaf().is_some() {
+                        acc.insert(Rev::new(pos, k.clone()));
+                    }
+                    acc
+                });
+                let Some(old) = load_info(&w, &then.id)? else { continue };
+                let tree = keytree::map(&old.tree, |pos, k, v, leaf| {
+                    if !leaf && inner.contains(&Rev::new(pos, k.clone())) {
+                        RevValue::Missing
+                    } else {
+                        v.clone()
+                    }
+                });
                 for gone in stored_revs(&old.tree).difference(&stored_revs(&tree)) {
                     w.delete(BODIES, &body_key(&old.id, gone))?;
                 }
