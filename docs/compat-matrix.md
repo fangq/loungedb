@@ -57,7 +57,8 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `_design/{ddoc}/_view/{view}` (GET, POST, `/queries`) | 5 | done | couch_mrview_http |
 | `_design/{ddoc}/_info` | 5 | done | |
 | `_design/{ddoc}/_update/{fn}[/{docid}]` (the request object, code, headers, body/json/base64) | 5 | done | chttpd_show |
-| `_design/{ddoc}/_show`, `_list`, `_rewrite` | 5 | won't (yet) | deprecated in CouchDB |
+| `_design/{ddoc}/_show/{fn}[/{docid}]`, `_list/{fn}[/{ddoc}]/{view}` (also over `_all_docs`) | 5 | done | chttpd_show, couch_mrview_show; CouchDB's render.js and mimeparse.js run as they are |
+| `_design/{ddoc}/_rewrite` | 5 | won't (yet) | deprecated in CouchDB |
 
 ## Known differences
 
@@ -82,7 +83,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 ## Elixir suite (test/elixir/test) pass rate
 
 `compat/run-elixir.sh` runs CouchDB's own suite (from a CouchDB checkout, `main` as of
-2026-12) against loungedb in Docker. Last run: **517 of 524 tests pass (98.7%)**; 6 more
+2026-12) against loungedb in Docker. Last run (2026-12-10): **all 572 tests pass**; 6 more
 are excluded by the suite itself. Replication with CouchDB 3.5.3 both ways, by either
 side's replicator: passing (`compat/run-interop.sh`).
 
@@ -92,23 +93,23 @@ integration 1933 tests, find 340, mapreduce 209 (the pending ones are pending up
 
 Both suites also run on databases of 4 shards (`Q=4`, docs/clustering.md step 1): the same
 results. The Elixir suite also runs against the first of three nodes with databases of six
-shards spread over them (`CLUSTER=3 Q=6 compat/run-elixir.sh`, step 2): 517 of 524, the same.
+shards spread over them (`CLUSTER=3 Q=6 compat/run-elixir.sh`, step 2).
 
 Left out on purpose (`compat/skip-loungedb.elixir`): clustering, resharding and partitions;
-CoffeeScript and Erlang views and filters; show, list and rewrite functions;
+CoffeeScript and Erlang views, filters and lists; rewrite functions;
 `_index_info`; tests that read CouchDB internals (Erlang-encoded sequences,
 its own revision hashes, a dev cluster's `local.ini`).
 
-Still failing:
-
-| Difference | Tests |
-|---|---|
-| A 304 for a document has no `Content-Length: 0` (hyper drops it) | BasicsTest (etag) |
-| `$or` across indexed fields does not pick an index | JSONIndexSelectionTest "with or" |
-| `_users/_changes` as a logged-in non-admin is 403, CouchDB says 401 | UsersDbSecurityTest |
-| Session details later in the tests (roles after a `_users` change, `info` for a user) | CookieAuthTest, UsersDbTest |
-| Wrong passwords are not slower than right ones (the cache keeps only good ones) | PasswordCacheTest |
-| doc_ids replication counts | ReplicationTest "replication by doc ids" |
+The seven that failed before (2026-12-09) and what fixed them: a 304 now carries
+`Content-Length: 0` (an empty body of unknown length, which hyper lets the header through
+for); `$or` branches that all require a field make an index on it usable; password hashes
+are counted fast and slow as `couch_passwords_cache` counts them, a cached password checked
+by its fast hash only; Basic `_:_` is no credentials; an admin with a user document has its
+roles too; a user document in conflict cannot log in; `_users/_all_docs` and `_changes` are
+401 for all but server admins; `doc_ids` are URL-decoded; `[couchdb]
+users_db_security_editable`, `[chttpd_auth] pbkdf2_prf` (sha, sha224-512) and
+`upgrade_hash_on_auth` (a stored hash made again with today's settings, after the login) are
+honoured; and show and list functions run.
 
 Attachments: compressible types are stored gzip-encoded as CouchDB stores them
 (`[attachments] compression_level`, `compressible_types`); `att_encoding_info`, encoded

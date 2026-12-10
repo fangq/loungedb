@@ -270,3 +270,18 @@ pub fn with_etag(mut r: Response, rev: &str) -> Response {
     }
     r
 }
+
+/// A 304 with `Content-Length: 0`, as CouchDB answers. hyper drops that header from a
+/// bodiless response whose body it knows to be empty, so the (empty) body here is a stream
+/// of unknown length: hyper then writes the header as given and sends no body.
+pub fn not_modified(content_type: &str) -> Response {
+    let stream = futures_util::stream::empty::<Result<axum::body::Bytes, std::io::Error>>();
+    let mut r = Response::new(axum::body::Body::from_stream(stream));
+    *r.status_mut() = axum::http::StatusCode::NOT_MODIFIED;
+    if let Ok(v) = HeaderValue::from_str(content_type) {
+        r.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    r.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    r
+}

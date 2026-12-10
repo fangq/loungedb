@@ -41,6 +41,7 @@ pub fn before_update(
     db_admin: bool,
     replicated: bool,
     iterations: u64,
+    prf: password::Prf,
 ) -> Result<(), Error> {
     if !db_admin {
         if replicated {
@@ -50,12 +51,12 @@ pub fn before_update(
             return Err(Error::NotFound("missing"));
         }
     }
-    save(doc, iterations);
+    save(doc, iterations, prf);
     Ok(())
 }
 
 /// `save_doc/1` with the pbkdf2 scheme.
-fn save(doc: &mut Doc, iterations: u64) {
+fn save(doc: &mut Doc, iterations: u64, prf: password::Prf) {
     let Some(JValue::Str(pw)) = doc.body.get("password") else {
         return;
     };
@@ -66,7 +67,7 @@ fn save(doc: &mut Doc, iterations: u64) {
         _ => password::random_salt(),
     };
     let mut body = Object::with_capacity(doc.body.len() + 5);
-    for (k, v) in password::hash_fields(&pw, &salt, iterations) {
+    for (k, v) in password::hash_fields(&pw, &salt, iterations, prf) {
         body.insert(k.into(), v);
     }
     for (k, v) in &doc.body {
@@ -110,6 +111,7 @@ pub fn roles(user: &Object) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::password::Prf;
     use crate::tests::{doc, user};
     use crate::DdocValidator;
     use lounge_db::Validator;
@@ -120,7 +122,7 @@ mod tests {
             "org.couchdb.user:ann",
             serde_json::json!({"name": "ann", "type": "user", "roles": [], "password": "pw", "password_sha": "x"}),
         );
-        before_update(&mut d, &UserCtx::default(), false, false, 7).unwrap();
+        before_update(&mut d, &UserCtx::default(), false, false, 7, Prf::Sha256).unwrap();
         let keys: Vec<&str> = d.body.keys().map(|k| &**k).collect();
         assert_eq!(
             keys,
@@ -140,14 +142,14 @@ mod tests {
         // a new password, keeping the salt when asked
         d.body.insert("password".into(), JValue::Str("pw2".into()));
         d.body.insert("preserve_salt".into(), JValue::Bool(true));
-        before_update(&mut d, &user("ann", &[]), false, false, 7).unwrap();
+        before_update(&mut d, &user("ann", &[]), false, false, 7, Prf::Sha256).unwrap();
         assert_eq!(d.body["salt"], salt);
         assert!(password::verify(&d.body, "pw2"));
         assert!(!d.body.contains_key("preserve_salt"));
         // no password: unchanged
         let mut plain = doc("org.couchdb.user:bo", serde_json::json!({"name": "bo"}));
         let before = plain.clone();
-        before_update(&mut plain, &UserCtx::admin("root"), true, true, 7).unwrap();
+        before_update(&mut plain, &UserCtx::admin("root"), true, true, 7, Prf::Sha256).unwrap();
         assert_eq!(plain, before);
     }
 
@@ -155,19 +157,19 @@ mod tests {
     fn who_may_save() {
         let mut d = doc("org.couchdb.user:ann", serde_json::json!({"name": "ann"}));
         assert_eq!(
-            before_update(&mut d, &user("bob", &[]), false, false, 1)
+            before_update(&mut d, &user("bob", &[]), false, false, 1, Prf::Sha256)
                 .unwrap_err()
                 .status(),
             404
         );
         assert_eq!(
-            before_update(&mut d, &user("ann", &[]), false, true, 1)
+            before_update(&mut d, &user("ann", &[]), false, true, 1, Prf::Sha256)
                 .unwrap_err()
                 .status(),
             403
         );
-        before_update(&mut d, &user("ann", &[]), false, false, 1).unwrap();
-        before_update(&mut d, &user("bob", &[]), true, true, 1).unwrap();
+        before_update(&mut d, &user("ann", &[]), false, false, 1, Prf::Sha256).unwrap();
+        before_update(&mut d, &user("bob", &[]), true, true, 1, Prf::Sha256).unwrap();
     }
 
     #[test]

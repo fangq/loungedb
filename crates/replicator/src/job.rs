@@ -79,6 +79,15 @@ pub struct Spec {
     pub poll_timeout_ms: u64,
 }
 
+/// A `doc_ids` entry as couch_replicator_parse reads it (`couch_httpd:unquote/1`, i.e.
+/// mochiweb's): `%XX` decoded, `+` a space.
+fn unquote(id: &str) -> String {
+    let plus = id.replace('+', " ");
+    percent_encoding::percent_decode_str(&plus)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
 impl Spec {
     pub fn from_json(o: &Map<String, Value>) -> Result<Spec, RepError> {
         let flag = |k: &str| matches!(o.get(k), Some(Value::Bool(true)));
@@ -91,7 +100,12 @@ impl Spec {
                             .map(String::from)
                             .ok_or_else(|| RepError::Bad("`doc_ids` must be a list of strings".into()))
                     })
-                    .collect::<Result<Vec<_>, _>>()?,
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .map(|id| unquote(&id))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
             ),
             _ => return Err(RepError::Bad("`doc_ids` must be an array".into())),
         };
@@ -917,6 +931,9 @@ mod tests {
     #[test]
     fn specs_and_ids() {
         let o = |v: Value| v.as_object().unwrap().clone();
+        // ids decoded as CouchDB decodes them, sorted, once each
+        let s = Spec::from_json(&o(json!({"doc_ids": ["b", "_design%2Ffoo", "a+b", "b"]}))).unwrap();
+        assert_eq!(s.doc_ids.unwrap(), ["_design/foo", "a b", "b"]);
         let s = Spec::from_json(&o(json!({"continuous": true, "doc_ids": ["a"]}))).unwrap();
         assert!(s.continuous && !s.create_target);
         assert_eq!(s.batch_size, 500);

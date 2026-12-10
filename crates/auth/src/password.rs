@@ -8,7 +8,7 @@
 use hmac::Hmac;
 use lounge_jvalue::{JValue, Object};
 use sha1::{Digest, Sha1};
-use sha2::Sha256;
+use sha2::{Sha224, Sha256, Sha384, Sha512};
 
 /// CouchDB's default `[chttpd_auth] iterations`.
 pub const DEFAULT_ITERATIONS: u64 = 600_000;
@@ -18,6 +18,9 @@ pub const DEFAULT_ITERATIONS: u64 = 600_000;
 pub enum Prf {
     Sha256,
     Sha1,
+    Sha224,
+    Sha384,
+    Sha512,
 }
 
 impl Prf {
@@ -25,6 +28,9 @@ impl Prf {
         match s {
             "sha256" => Some(Prf::Sha256),
             "sha" => Some(Prf::Sha1),
+            "sha224" => Some(Prf::Sha224),
+            "sha384" => Some(Prf::Sha384),
+            "sha512" => Some(Prf::Sha512),
             _ => None,
         }
     }
@@ -33,6 +39,9 @@ impl Prf {
         match self {
             Prf::Sha256 => "sha256",
             Prf::Sha1 => "sha",
+            Prf::Sha224 => "sha224",
+            Prf::Sha384 => "sha384",
+            Prf::Sha512 => "sha512",
         }
     }
 }
@@ -43,17 +52,19 @@ pub fn hex(b: &[u8]) -> String {
 
 /// `couch_passwords:pbkdf2/4`: the derived key, as hex, the PRF's output length.
 pub fn pbkdf2(prf: Prf, password: &[u8], salt: &[u8], iterations: u32) -> String {
+    macro_rules! with {
+        ($h:ty, $len:expr) => {{
+            let mut k = [0u8; $len];
+            pbkdf2::pbkdf2::<Hmac<$h>>(password, salt, iterations.max(1), &mut k).expect("any key length");
+            hex(&k)
+        }};
+    }
     match prf {
-        Prf::Sha256 => {
-            let mut k = [0u8; 32];
-            pbkdf2::pbkdf2::<Hmac<Sha256>>(password, salt, iterations.max(1), &mut k).expect("any key length");
-            hex(&k)
-        }
-        Prf::Sha1 => {
-            let mut k = [0u8; 20];
-            pbkdf2::pbkdf2::<Hmac<Sha1>>(password, salt, iterations.max(1), &mut k).expect("any key length");
-            hex(&k)
-        }
+        Prf::Sha256 => with!(Sha256, 32),
+        Prf::Sha1 => with!(Sha1, 20),
+        Prf::Sha224 => with!(Sha224, 28),
+        Prf::Sha384 => with!(Sha384, 48),
+        Prf::Sha512 => with!(Sha512, 64),
     }
 }
 
@@ -78,11 +89,11 @@ pub fn same(a: &str, b: &str) -> bool {
 }
 
 /// The fields `couch_users_db:save_doc/1` adds for a pbkdf2 password, in its order.
-pub fn hash_fields(password: &str, salt: &str, iterations: u64) -> Vec<(&'static str, JValue)> {
-    let key = pbkdf2(Prf::Sha256, password.as_bytes(), salt.as_bytes(), iterations as u32);
+pub fn hash_fields(password: &str, salt: &str, iterations: u64, prf: Prf) -> Vec<(&'static str, JValue)> {
+    let key = pbkdf2(prf, password.as_bytes(), salt.as_bytes(), iterations as u32);
     vec![
         ("password_scheme", JValue::Str("pbkdf2".into())),
-        ("pbkdf2_prf", JValue::Str("sha256".into())),
+        ("pbkdf2_prf", JValue::Str(prf.name().into())),
         ("salt", JValue::Str(salt.into())),
         ("iterations", JValue::UInt(iterations)),
         ("derived_key", JValue::Str(key.into())),
@@ -196,12 +207,28 @@ mod tests {
     }
 
     #[test]
+    fn prfs() {
+        // RFC 6070-style vectors (password "password", salt "salt", one iteration)
+        let k = |prf| pbkdf2(prf, b"password", b"salt", 1);
+        assert_eq!(k(Prf::Sha1), "0c60c80f961f0e71f3a9b524af6012062fe037a6");
+        assert_eq!(
+            k(Prf::Sha512),
+            "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce"
+        );
+        for prf in [Prf::Sha1, Prf::Sha224, Prf::Sha256, Prf::Sha384, Prf::Sha512] {
+            assert_eq!(Prf::parse(prf.name()), Some(prf));
+        }
+        assert_eq!(k(Prf::Sha384).len(), 96);
+        assert_eq!(k(Prf::Sha224).len(), 56);
+    }
+
+    #[test]
     fn verify_schemes() {
         let salt = random_salt();
         assert_eq!(salt.len(), 32);
         assert_ne!(salt, random_salt());
         let mut u = Object::new();
-        for (k, v) in hash_fields("secret", &salt, 10) {
+        for (k, v) in hash_fields("secret", &salt, 10, Prf::Sha256) {
             u.insert(k.into(), v);
         }
         assert!(verify(&u, "secret"));

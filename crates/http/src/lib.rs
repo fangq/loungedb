@@ -62,7 +62,7 @@ async fn handle(State(couch): State<Arc<Couch>>, request: Request) -> Response {
     let mut resp = match jsonp {
         Some(Err(e)) => e.into_response(),
         cb => {
-            let r = match handle_inner(couch.clone(), request, None).await {
+            let r = match auth::with_upgrades(&couch, handle_inner(couch.clone(), request, None)).await {
                 Ok(r) => r,
                 Err(e) => e.into_response(),
             };

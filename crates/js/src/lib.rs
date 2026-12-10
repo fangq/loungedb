@@ -27,7 +27,10 @@ function isArray(a) { return Array.isArray(a); }
 function toJSON(o) { return JSON.stringify(o); }
 function require(path, base) {
   // CommonJS modules stored in the design document, relative to `base`
-  var parts = (base ? base.split("/").slice(0, -1) : []).concat(path.split("/"));
+  // "./x" and "../x" from the requiring module's place; any other path from the design
+  // document's root (util.js resolveModule)
+  var relative = path.charAt(0) === ".";
+  var parts = (base && relative ? base.split("/").slice(0, -1) : []).concat(path.split("/"));
   var stack = [];
   for (var i = 0; i < parts.length; i++) {
     if (parts[i] === "" || parts[i] === ".") continue;
@@ -132,6 +135,40 @@ function __filter(id, d, r) { return __fns[id](JSON.parse(d), JSON.parse(r)) ? t
 function __logs_take() { var l = __logs; __logs = []; return JSON.stringify(l); }
 "#;
 
+/// What render.js (CouchDB's, unchanged) needs of the query server around it: its answers
+/// (`respond`) are collected, a list's rows come from a queue filled before the call
+/// (`readline`), and show and list functions see `provides`, `registerType`, `start`, `send`
+/// and `getRow` as globals, as loop.js gives them.
+const RENDER_GLUE: &str = r#"
+var __out = [], __rows = [], __row_at = 0;
+function respond(o) { __out.push(o); }
+function readline() {
+  if (__row_at < __rows.length) return JSON.stringify(["list_row", __rows[__row_at++]]);
+  return JSON.stringify(["list_end"]);
+}
+function errstr(e) { return e && e.toString ? e.toString() : String(e); }
+var provides = Mime.provides, registerType = Mime.registerType;
+var start = Render.start, send = Render.send, getRow = Render.getRow;
+function __thrown(e) {
+  if (Array.isArray(e) && (e[0] == "error" || e[0] == "fatal")) return JSON.stringify({ thrown: [String(e[1]), String(e[2])] });
+  if (e && e.error && e.reason) return JSON.stringify({ thrown: [String(e.error), String(e.reason)] });
+  return JSON.stringify({ thrown: ["render_error", "function raised error: " + errstr(e)] });
+}
+function __show(id, d, r) {
+  __out = [];
+  try { Render.show(__fns[id], __ddoc, [JSON.parse(d), JSON.parse(r)]); }
+  catch (e) { return __thrown(e); }
+  return JSON.stringify({ out: __out });
+}
+function __list(id, head, rows, r) {
+  __out = []; __rows = JSON.parse(rows); __row_at = 0;
+  try { Render.list(__fns[id], __ddoc, [JSON.parse(head), JSON.parse(r)]); }
+  catch (e) { return __thrown(e); }
+  finally { __rows = []; }
+  return JSON.stringify({ out: __out });
+}
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// A function does not compile or throws.
@@ -189,9 +226,15 @@ impl Js {
         };
         // sloppy mode, as CouchDB's query server runs functions (strict is rquickjs's default)
         js.run(|ctx| {
-            let mut o = rquickjs::context::EvalOptions::default();
-            o.strict = false;
-            ctx.eval_with_options::<(), _>(PRELUDE, o)
+            let sloppy = || {
+                let mut o = rquickjs::context::EvalOptions::default();
+                o.strict = false;
+                o
+            };
+            ctx.eval_with_options::<(), _>(PRELUDE, sloppy())?;
+            ctx.eval_with_options::<(), _>(include_str!("couch/mimeparse.js"), sloppy())?;
+            ctx.eval_with_options::<(), _>(include_str!("couch/render.js"), sloppy())?;
+            ctx.eval_with_options::<(), _>(RENDER_GLUE, sloppy())
         })?;
         Ok(js)
     }
@@ -323,6 +366,57 @@ impl Js {
         match v.get("up") {
             Some(serde_json::Value::Array(p)) if p.len() == 2 => Ok((p[0].clone(), p[1].clone())),
             _ => Err(Error::Script("bad update output".into())),
+        }
+    }
+
+    /// Runs a show function (`shows.<name>`) on a document (`null` for none) and a request
+    /// object, as render.js runs it: the response object (`{body}` for a string).
+    pub fn show(&self, f: FnId, doc: &str, req: &str) -> Result<serde_json::Value, Error> {
+        let out = self.render_out(self.call("__show", (f.0, doc.to_string(), req.to_string()))?)?;
+        match out.first().and_then(|o| o.as_array()) {
+            Some(r) if r.len() == 2 && r[0] == "resp" => Ok(r[1].clone()),
+            _ => Err(Error::Script("bad show output".into())),
+        }
+    }
+
+    /// Runs a list function (`lists.<name>`) over a view's rows (`rows`: a JSON array) with
+    /// its head and a request object: the response of `start()` (code, headers) and the text
+    /// sent, all chunks together.
+    pub fn list(&self, f: FnId, head: &str, rows: &str, req: &str) -> Result<(serde_json::Value, String), Error> {
+        let out = self.render_out(self.call("__list", (f.0, head.to_string(), rows.to_string(), req.to_string()))?)?;
+        let mut start = serde_json::Value::Object(Default::default());
+        let mut body = String::new();
+        for o in &out {
+            let Some(r) = o.as_array() else { continue };
+            // ["start", chunks, resp], ["chunks", chunks(, resp)], ["end", chunks(, resp)]:
+            // CouchDB starts the response at the first text sent, with the headers given by
+            // then (a start() after getRow() still counts while nothing was sent)
+            if body.is_empty() {
+                if let Some(resp @ serde_json::Value::Object(_)) = r.get(2) {
+                    start = resp.clone();
+                }
+            }
+            if let Some(serde_json::Value::Array(chunks)) = r.get(1) {
+                for c in chunks {
+                    match c {
+                        serde_json::Value::String(t) => body.push_str(t),
+                        other => body.push_str(&other.to_string()),
+                    }
+                }
+            }
+        }
+        Ok((start, body))
+    }
+
+    fn render_out(&self, out: String) -> Result<Vec<serde_json::Value>, Error> {
+        let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| Error::Script(e.to_string()))?;
+        if let Some(serde_json::Value::Array(t)) = v.get("thrown") {
+            let text = |i: usize| t.get(i).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            return Err(Error::Thrown(text(0), text(1)));
+        }
+        match v.get("out") {
+            Some(serde_json::Value::Array(o)) => Ok(o.clone()),
+            _ => Err(Error::Script("bad render output".into())),
         }
     }
 

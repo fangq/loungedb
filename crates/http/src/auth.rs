@@ -22,7 +22,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use lounge_auth::{password, users, UserCtx};
-use lounge_jvalue::{JValue, Object};
+use lounge_jvalue::JValue;
 use sha2::{Digest, Sha256};
 
 use crate::util::{json, obj, s, ApiError, Req};
@@ -56,19 +56,45 @@ struct Known {
     /// The stored hash, for the password cache.
     stored: String,
     /// `None`: an admin; else the user document.
-    doc: Option<Object>,
+    doc: Option<lounge_db::Doc>,
 }
 
 /// A user document from the authentication database, if there is one.
-fn user_doc(couch: &Couch, name: &str) -> Option<Object> {
+fn user_doc(couch: &Couch, name: &str) -> Option<lounge_db::Doc> {
     let h = couch.get_db(&couch.users_db()).ok()?;
     // an authentication database gets its validation function once it is used
     couch.ensure_auth_ddoc(&h);
+    read_user_doc(&h, name)
+}
+
+/// [`user_doc`] without making the database an authentication database.
+fn read_user_doc(h: &crate::couch::DbHandle, name: &str) -> Option<lounge_db::Doc> {
     let doc = h.db.get_doc(&format!("{}{name}", users::PREFIX), None).ok()?;
     if doc.deleted {
         return None;
     }
-    Some(doc.body)
+    Some(doc)
+}
+
+/// A user document in conflict cannot authenticate (chttpd_auth_cache:
+/// maybe_validate_user_creds/1), unless `[chttpd_auth] allow_conflicted_user_docs`.
+fn check_conflicts(couch: &Couch, name: &str) -> Result<(), ApiError> {
+    let Ok(h) = couch.get_db(&couch.users_db()) else {
+        return Ok(());
+    };
+    let Ok(Some(info)) = h.db.doc_info(&format!("{}{name}", users::PREFIX)) else {
+        return Ok(());
+    };
+    let live = info.leaves().iter().filter(|l| !l.deleted).count();
+    let allowed = crate::node::setting(couch, "chttpd_auth", "allow_conflicted_user_docs").as_deref() == Some("true");
+    if live > 1 && !allowed {
+        return Err(ApiError::new(
+            401,
+            "unauthorized",
+            "User document conflicts must be resolved before the document is used for authentication purposes.",
+        ));
+    }
+    Ok(())
 }
 
 /// The admin or user named, as the server knows them now.
@@ -79,19 +105,29 @@ fn lookup(couch: &Couch, name: &str) -> Option<Known> {
             Some(rest) => rest.split(',').nth(1).unwrap_or_default().to_string(),
             None => String::new(),
         };
+        // an admin with a user document too has its roles as well (couch_auth_cache:
+        // get_user_creds/2, add_roles/2)
+        let mut user = UserCtx::admin(name);
+        let doc = couch
+            .get_db(&couch.users_db())
+            .ok()
+            .and_then(|h| read_user_doc(&h, name));
+        if let Some(doc) = doc {
+            user.roles.extend(users::roles(&doc.body));
+        }
         return Some(Known {
-            user: UserCtx::admin(name),
+            user,
             salt,
             stored: stored.clone(),
             doc: None,
         });
     }
     let doc = user_doc(couch, name)?;
-    let get = |k: &str| doc.get(k).and_then(JValue::as_str).unwrap_or_default().to_string();
+    let get = |k: &str| doc.body.get(k).and_then(JValue::as_str).unwrap_or_default().to_string();
     Some(Known {
         user: UserCtx {
             name: Some(name.to_string()),
-            roles: users::roles(&doc),
+            roles: users::roles(&doc.body),
         },
         salt: get("salt"),
         stored: format!("{}{}", get("derived_key"), get("password_sha")),
@@ -99,31 +135,150 @@ fn lookup(couch: &Couch, name: &str) -> Option<Known> {
     })
 }
 
-/// Checks a password, remembering ones already checked against the same stored hash.
+/// Checks a password as couch_httpd_auth:authenticate/5 does with couch_passwords_cache: a
+/// password checked good against the stored hash is remembered (by a fast hash) for that
+/// stored hash; while it is, a password is compared with the remembered one only (right or
+/// wrong), else checked against the stored hash (slowly) and remembered when good.
 fn check_password(couch: &Couch, name: &str, pass: &str) -> Option<Known> {
+    use std::sync::atomic::Ordering;
     let k = lookup(couch, name)?;
-    let digest: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
-    let cached = couch
+    let fast = || {
+        couch.stats.password_fast.fetch_add(1, Ordering::Relaxed);
+        <[u8; 32]>::from(Sha256::digest(pass.as_bytes()))
+    };
+    let remembered = couch
         .pw_cache
         .lock()
         .expect("cache lock")
         .get(name)
-        .is_some_and(|(stored, d)| *stored == k.stored && *d == digest);
-    if !cached {
-        let ok = match &k.doc {
-            None => password::verify_admin(&k.stored, pass),
-            Some(doc) => password::verify(doc, pass),
-        };
-        if !ok {
+        .filter(|(stored, _)| *stored == k.stored)
+        .map(|(_, d)| *d);
+    if let Some(d) = remembered {
+        if fast() != d {
             return None;
         }
-        let mut cache = couch.pw_cache.lock().expect("cache lock");
-        if cache.len() > 10_000 {
-            cache.clear();
-        }
-        cache.insert(name.to_string(), (k.stored.clone(), digest));
+        upgrade_hash(couch, &k, pass);
+        return Some(k);
     }
+    couch.stats.password_slow.fetch_add(1, Ordering::Relaxed);
+    let ok = match &k.doc {
+        None => password::verify_admin(&k.stored, pass),
+        Some(doc) => password::verify(&doc.body, pass),
+    };
+    if !ok {
+        return None;
+    }
+    upgrade_hash(couch, &k, pass);
+    let digest = fast();
+    let mut cache = couch.pw_cache.lock().expect("cache lock");
+    if cache.len() > 10_000 {
+        cache.clear();
+    }
+    cache.insert(name.to_string(), (k.stored.clone(), digest));
     Some(k)
+}
+
+tokio::task_local! {
+    /// User documents whose password hash a request's authentication found out of date, with
+    /// the password checked: hashed again once the request is answered.
+    static UPGRADES: std::cell::RefCell<Vec<(lounge_db::Doc, String)>>;
+}
+
+/// Runs a request, then starts the password hash upgrades its authentication asked for. They
+/// run in the background a moment later, as CouchDB's hasher does: a request (or the next
+/// one) that saves the user document itself goes first, and the upgrade, finding the
+/// document changed, gives way. One upgrade per user at a time.
+pub async fn with_upgrades<T>(couch: &std::sync::Arc<Couch>, f: impl std::future::Future<Output = T>) -> T {
+    let (out, upgrades) = UPGRADES
+        .scope(std::cell::RefCell::new(Vec::new()), async {
+            let out = f.await;
+            (out, UPGRADES.with(|u| u.take()))
+        })
+        .await;
+    for (doc, pass) in upgrades {
+        let key = format!("{}\0{}", couch.users_db(), doc.id);
+        if !upgrading().lock().expect("upgrades lock").insert(key.clone()) {
+            continue;
+        }
+        let c = couch.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(UPGRADE_DELAY).await;
+            let _ = tokio::task::spawn_blocking(move || save_upgrade(&c, doc, &pass)).await;
+            upgrading().lock().expect("upgrades lock").remove(&key);
+        });
+    }
+    out
+}
+
+/// How long after the request a password hash upgrade runs.
+const UPGRADE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The user documents being upgraded now.
+fn upgrading() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// couch_password_hasher:maybe_upgrade_password_hash/6: a user document whose password hash
+/// is not made as `[chttpd_auth] iterations` and `pbkdf2_prf` now say is hashed again, with
+/// the password just checked and its salt kept (`upgrade_hash_on_auth`, on by default).
+fn upgrade_hash(couch: &Couch, k: &Known, pass: &str) {
+    let Some(doc) = &k.doc else { return };
+    if crate::node::setting(couch, "chttpd_auth", "upgrade_hash_on_auth").as_deref() == Some("false") {
+        return;
+    }
+    let get = |f: &str| doc.body.get(f);
+    let (iterations, prf) = (couch.iterations(), couch.pbkdf2_prf());
+    let current = match get("password_scheme").and_then(JValue::as_str) {
+        None | Some("simple") => return,
+        Some("pbkdf2") => {
+            get("pbkdf2_prf").and_then(JValue::as_str) == Some(prf.name())
+                && match get("iterations") {
+                    Some(JValue::Int(n)) => u64::try_from(*n).ok() == Some(iterations),
+                    Some(JValue::UInt(n)) => *n == iterations,
+                    _ => false,
+                }
+        }
+        Some(_) => false,
+    };
+    if current {
+        return;
+    }
+    let queued = UPGRADES.try_with(|u| {
+        let mut u = u.borrow_mut();
+        if !u.iter().any(|(d, _)| d.id == doc.id) {
+            u.push((doc.clone(), pass.to_string()));
+        }
+    });
+    if queued.is_err() {
+        save_upgrade(couch, doc.clone(), pass);
+    }
+}
+
+fn save_upgrade(couch: &Couch, mut d: lounge_db::Doc, pass: &str) {
+    let Ok(h) = couch.get_db(&couch.users_db()) else { return };
+    d.body.insert("password".into(), JValue::Str(pass.into()));
+    d.body.insert("preserve_salt".into(), JValue::Bool(true));
+    if users::before_update(
+        &mut d,
+        &UserCtx::admin(""),
+        true,
+        false,
+        couch.iterations(),
+        couch.pbkdf2_prf(),
+    )
+    .is_err()
+    {
+        return;
+    }
+    // a change since the document was read wins (a conflict); the next login tries again
+    if let Ok(rs) = h.db.update_docs(vec![d], lounge_db::UpdateOptions::default()) {
+        if rs.iter().any(Result::is_ok) {
+            if let Ok(info) = h.db.info() {
+                h.notify(info.update_seq);
+            }
+        }
+    }
 }
 
 /// The user a session cookie stands for, if it is genuine and current.
@@ -309,14 +464,17 @@ pub fn authenticate(couch: &Couch, req: &Req) -> Result<(UserCtx, Via), ApiError
 /// One handler: who the request is by it, or `None` to try the next.
 fn run_handler(couch: &Couch, req: &Req, handler: &str) -> Result<Option<(UserCtx, Via)>, ApiError> {
     match handler {
-        "cookie" => Ok(req
-            .header("cookie")
-            .and_then(|c| {
+        "cookie" => {
+            let found = req.header("cookie").and_then(|c| {
                 c.split(';')
                     .filter_map(|kv| kv.trim().strip_prefix("AuthSession="))
                     .find_map(|v| check_cookie(couch, v))
-            })
-            .map(|k| (k.user, Via::Cookie))),
+            });
+            if let Some(name) = found.as_ref().and_then(|k| k.user.name.as_deref()) {
+                check_conflicts(couch, name)?;
+            }
+            Ok(found.map(|k| (k.user, Via::Cookie)))
+        }
         "proxy" => Ok(proxy_user(couch, req).map(|u| (u, Via::Proxy))),
         "jwt" => jwt_user(couch, req).transpose().map(|u| u.map(|u| (u, Via::Jwt))),
         _ => basic_user(couch, req).map(|u| u.map(|u| (u, Via::Default))),
@@ -326,15 +484,22 @@ fn run_handler(couch: &Couch, req: &Req, handler: &str) -> Result<Option<(UserCt
 /// `default`: Basic credentials, wrong ones an error.
 fn basic_user(couch: &Couch, req: &Req) -> Result<Option<UserCtx>, ApiError> {
     if let Some(h) = req.header("authorization").filter(|h| h.starts_with("Basic ")) {
-        let creds = STANDARD
+        // as couch_httpd_auth:basic_name_pw/1: undecodable is a bad request; no ':', or the
+        // name and password "_" (how a client logs out), is no credentials at all
+        let raw = STANDARD
             .decode(h["Basic ".len()..].trim())
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .ok_or_else(incorrect)?;
-        let (name, pass) = creds.split_once(':').unwrap_or((&creds, ""));
+            .map_err(|_| ApiError::bad_request("Authorization header has invalid base64 value"))?;
+        let creds = String::from_utf8(raw).map_err(|_| incorrect())?;
+        let Some((name, pass)) = creds.split_once(':') else {
+            return Ok(None);
+        };
+        if (name, pass) == ("_", "_") {
+            return Ok(None);
+        }
         // keyed by name and salt, as couch_auth_lockout is (a new password starts afresh)
         let key = format!("{name}\0{}", lookup(couch, name).map(|k| k.salt).unwrap_or_default());
         lockout_check(couch, &key)?;
+        check_conflicts(couch, name)?;
         return match check_password(couch, name, pass) {
             Some(k) => Ok(Some(k.user)),
             None => {
@@ -479,6 +644,7 @@ pub fn session(couch: &Couch, req: &Req, via: Via) -> Result<Response, ApiError>
                     get("password"),
                 )
             };
+            check_conflicts(couch, &name)?;
             let Some(k) = check_password(couch, &name, &pass) else {
                 // couch_httpd_auth: the cookie cleared, and to ?fail= when given
                 let body = obj(vec![

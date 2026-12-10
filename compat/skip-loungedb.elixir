@@ -12,8 +12,8 @@ skip_modules = [
   "PartitionViewUpdateTest", "ViewPartitionTest", "PartitionedCoveringIndexTest",
   # query servers other than JavaScript
   "CoffeeTest", "ErlangViewsTest",
-  # render functions CouchDB 3 deprecated (show, list, rewrite): not implemented
-  "ShowDocumentsTest", "ListViewsTest", "RewriteTest", "RewriteJSTest",
+  # rewrite functions, which CouchDB 3 deprecated: not implemented
+  "RewriteTest", "RewriteJSTest",
   # needs a disk-space monitor or Erlang node access
   "DiskMonitorTest",
   # /{db}/_index_info, new in CouchDB main
@@ -22,11 +22,7 @@ skip_modules = [
 
 # Single tests: "module" => ["test name", ...]
 skip_tests = %{
-  # show functions (deprecated, not implemented)
   "DesignDocsTest" => [
-    "commonjs require",
-    "circular commonjs dependencies",
-    "module id values are as expected",
     "design doc info reports updates_pending across all shard copies"
   ],
   # the revisions it gives are CouchDB's own hashes (Erlang term_to_binary of the edit);
@@ -37,6 +33,8 @@ skip_tests = %{
   "ConfigTest" => ["Auto-reload config"],
   # an Erlang filter function
   "ChangesTest" => ["erlang function filtered changes"],
+  # a list function in an Erlang design document
+  "ListViewsTest" => ["multiple languages in design docs"],
   # the source's update sequence is decoded as an Erlang term (CouchDB's shard vector)
   "ReplicationTest" => ["create_target filter option - remote-to-remote"],
   # CouchDB answers a bad _security object with a 500; loungedb with a 400

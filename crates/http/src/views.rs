@@ -201,6 +201,30 @@ pub fn view(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
     Ok(req.reply(200, &out))
 }
 
+/// A view's result as JSON (`total_rows`, `offset`, `rows`, ...), for a request's query
+/// parameters (and JSON body): what a list function reads.
+pub(crate) fn result_for(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Result<JValue, ApiError> {
+    let body = match req.method {
+        Method::POST if !req.body.is_empty() => match req.json_body()? {
+            JValue::Object(o) => o,
+            _ => return Err(ApiError::bad_request("Request body must be a JSON object")),
+        },
+        _ => Object::new(),
+    };
+    let ix = index_of(h, ddoc)?;
+    let (q, with_seq) = parse_query(req, &body)?;
+    let r = query(h, &ix, view, &q)?;
+    let mut out = result_json(&r, with_seq);
+    if with_seq {
+        if let JValue::Object(o) = &mut out {
+            if let Some(JValue::Int(n)) = o.get("update_seq").cloned() {
+                o.insert("update_seq".into(), s(lounge_changes::format_seq(n as u64)));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// `POST .../_view/{view}/queries`: several queries, one result each.
 pub fn queries(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
     if req.method != Method::POST {

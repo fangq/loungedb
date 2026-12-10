@@ -131,3 +131,73 @@ fn limits() {
         .unwrap();
     assert!(js.map(&[hog], "{}").is_err() || js.map(&[hog], "{}").unwrap()[0].is_err());
 }
+
+#[test]
+fn shows_and_lists_as_render_js_runs_them() {
+    let js = Js::with_defaults().unwrap();
+    js.set_ddoc(r#"{"lib":{"m":"exports.x = 'X';"}}"#).unwrap();
+    // a show: a string is the body; provides picks by Accept, registerType adds a type
+    let plain = js
+        .compile("function(doc, req) { return doc ? doc.name : 'none'; }")
+        .unwrap();
+    let r = js
+        .show(plain, r#"{"name":"tom"}"#, r#"{"headers":{},"path":[]}"#)
+        .unwrap();
+    assert_eq!(r["body"], "tom");
+    let prov = js
+        .compile(
+            "function(doc, req) { registerType('foo', 'application/x-foo');
+               provides('html', function() { return 'H' + require('lib/m').x; });
+               provides('foo', function() { return 'F'; }); }",
+        )
+        .unwrap();
+    let r = js
+        .show(prov, "null", r#"{"headers":{"Accept":"application/x-foo"},"path":[]}"#)
+        .unwrap();
+    assert_eq!(
+        (r["body"].as_str(), r["headers"]["Content-Type"].as_str()),
+        (Some("F"), Some("application/x-foo"))
+    );
+    let r = js
+        .show(prov, "null", r#"{"headers":{"Accept":"text/html"},"path":[]}"#)
+        .unwrap();
+    assert_eq!(r["body"], "HX");
+    let err = js
+        .show(prov, "null", r#"{"headers":{"Accept":"text/monkeys"},"path":[]}"#)
+        .unwrap_err();
+    assert!(matches!(err, lounge_js::Error::Thrown(e, _) if e == "not_acceptable"));
+    // a missing document on a document's path is not found
+    let err = js
+        .show(
+            plain_throw(&js),
+            "null",
+            r#"{"headers":{},"path":["db","_design","d","_show","s","id"]}"#,
+        )
+        .unwrap_err();
+    assert!(matches!(err, lounge_js::Error::Thrown(e, _) if e == "not_found"));
+    // a list: rows by getRow, text by send and return; a start() after getRow() but before
+    // any text still sets the response
+    let list = js
+        .compile(
+            "function(head, req) { var r; getRow(); start({code: 400, headers: {'X-H': 'h'}});
+               send('n=' + head.total_rows + ';'); while (r = getRow()) send(r.key); return '.'; }",
+        )
+        .unwrap();
+    let (start, body) = js
+        .list(
+            list,
+            r#"{"total_rows":3}"#,
+            r#"[{"key":"a"},{"key":"b"},{"key":"c"}]"#,
+            r#"{"headers":{}}"#,
+        )
+        .unwrap();
+    assert_eq!(body, "n=3;bc.");
+    assert_eq!(
+        (start["code"].as_u64(), start["headers"]["X-H"].as_str()),
+        (Some(400), Some("h"))
+    );
+}
+
+fn plain_throw(js: &Js) -> lounge_js::FnId {
+    js.compile("function(doc, req) { return doc.name; }").unwrap()
+}

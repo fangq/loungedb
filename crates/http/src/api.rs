@@ -80,13 +80,16 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         [db, rest @ ..] => {
             let h = couch.get_db(db)?;
             access::check_member(couch, &h, &req)?;
-            let listing = matches!(
-                rest,
-                ["_all_docs" | "_design_docs" | "_local_docs" | "_find" | "_explain" | "_bulk_get" | "_index", ..]
-                    | ["_design", _, "_view", ..]
-            ) || (req.method == Method::GET && req.param("open_revs").is_some());
-            if listing {
+            if matches!(rest, ["_all_docs", ..]) {
                 access::check_users_listing(couch, &h, &req)?;
+            }
+            let reading = matches!(
+                rest,
+                ["_design_docs" | "_local_docs" | "_find" | "_explain" | "_bulk_get" | "_index", ..]
+            ) || (req.method == Method::GET && req.param("open_revs").is_some());
+            let view = matches!(rest, ["_design", _, "_view" | "_list", ..]);
+            if reading || view {
+                access::check_users_reading(couch, &h, &req, view)?;
             }
             let admin_only = matches!(
                 rest,
@@ -191,6 +194,12 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 [id, "_region", p @ ..] if !id.starts_with('_') => crate::ndarray::region(couch, &h, id, &p.join("/"), &req),
                 ["_design", name, "_update", rest @ ..] => {
                     crate::updates::update(couch, &h, &format!("_design/{name}"), rest, &req)
+                }
+                ["_design", name, "_show", rest @ ..] => {
+                    crate::updates::show(couch, &h, &format!("_design/{name}"), rest, &req)
+                }
+                ["_design", name, "_list", rest @ ..] => {
+                    crate::updates::list(couch, &h, &format!("_design/{name}"), rest, &req)
                 }
                 ["_design", name, "_jpath", p @ ..] => crate::ndarray::jpath(&h, &format!("_design/{name}"), &p.join("/"), &req),
                 ["_design", name, att @ ..] if !att[0].starts_with('_') => {
@@ -379,7 +388,10 @@ fn security(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
     match req.method {
         Method::GET | Method::HEAD => Ok(json(200, &access::sec_json(h)?)),
         Method::PUT => {
-            if couch.is_users_db(h.db.name()) {
+            // `[couchdb] users_db_security_editable` (chttpd_db:check_users_db_security_editable/2)
+            let editable =
+                crate::node::setting(couch, "couchdb", "users_db_security_editable").as_deref() == Some("true");
+            if couch.is_users_db(h.db.name()) && !editable {
                 return Err(ApiError::new(
                     403,
                     "forbidden",
@@ -789,10 +801,7 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
             .any(|t| t == tag || t.strip_prefix("W/") == Some(tag.as_str()) || t == "*")
     });
     if plain && matches {
-        let mut r = raw(304, "application/json", Vec::new());
-        r.headers_mut()
-            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-        return Ok(with_etag(r, &rev));
+        return Ok(with_etag(crate::util::not_modified("application/json"), &rev));
     }
     let r = match d {
         Ok(d) => req.reply(200, &JValue::Object(d)),
@@ -978,7 +987,7 @@ fn get_att(h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
     let digest = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, a.digest);
     let etag = format!("\"{digest}\"");
     if req.header("if-none-match") == Some(etag.as_str()) {
-        let mut r = raw(304, &a.content_type, Vec::new());
+        let mut r = crate::util::not_modified(&a.content_type);
         r.headers_mut()
             .insert(header::ETAG, HeaderValue::from_str(&etag).expect("base64 is ASCII"));
         return Ok(r);
@@ -1557,6 +1566,11 @@ fn all_docs_queries(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
         results.push(all_docs_value(h, &one, listing)?);
     }
     Ok(req.reply(200, &obj(vec![("results", JValue::Array(results))])))
+}
+
+/// `_all_docs` as a value, for a list function to read.
+pub(crate) fn all_docs_result(h: &DbHandle, req: &Req) -> Result<JValue, ApiError> {
+    all_docs_value(h, req, Listing::All)
 }
 
 fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, ApiError> {

@@ -260,6 +260,13 @@ impl Couch {
             .unwrap_or(self.config.iterations)
     }
 
+    /// `[chttpd_auth] pbkdf2_prf` now: the PRF of new password hashes (sha256 by default).
+    pub fn pbkdf2_prf(&self) -> lounge_auth::password::Prf {
+        crate::node::setting(self, "chttpd_auth", "pbkdf2_prf")
+            .and_then(|v| lounge_auth::password::Prf::parse(v.trim()))
+            .unwrap_or(lounge_auth::password::Prf::Sha256)
+    }
+
     /// The database of users (`[chttpd_auth] authentication_db`, or the older
     /// `[couch_httpd_auth]` one; `_users` by default).
     pub fn users_db(&self) -> String {

@@ -226,6 +226,19 @@ impl Selector {
     }
 
     /// The top-level conjuncts: conditions that must all hold (for index selection).
+    /// Whether a document must have the field at `path` to match (mango_selector:
+    /// has_required_fields/2): a condition on it other than `$exists: false`, seen through
+    /// `$and`, or required by every branch of an `$or`.
+    pub fn requires(&self, path: &[String]) -> bool {
+        match self {
+            Selector::And(v) => v.iter().any(|s| s.requires(path)),
+            Selector::Or(v) => !v.is_empty() && v.iter().all(|s| s.requires(path)),
+            Selector::Field(p, Cond::And(cs)) => p == path && cs.iter().any(|c| !matches!(c, Cond::Exists(false))),
+            Selector::Field(p, c) => p == path && !matches!(c, Cond::Exists(false)),
+            Selector::Nor(_) | Selector::Not(_) => false,
+        }
+    }
+
     pub fn conjuncts(&self) -> Vec<(&[String], &Cond)> {
         let mut out = Vec::new();
         fn walk<'a>(s: &'a Selector, out: &mut Vec<(&'a [String], &'a Cond)>) {
@@ -543,6 +556,18 @@ mod tests {
         ] {
             assert!(Selector::parse(&j(bad)).is_err(), "{bad}");
         }
+        let req = |sel: &str, f: &str| Selector::parse(&j(sel)).unwrap().requires(&split_field(f));
+        assert!(req(r#"{"a":1}"#, "a"));
+        assert!(!req(r#"{"a":{"$exists":false}}"#, "a"));
+        assert!(req(r#"{"$and":[{"b":1},{"a":{"$gt":1}}]}"#, "a"));
+        assert!(req(r#"{"$or":[{"a":1},{"a":2}]}"#, "a"));
+        assert!(!req(r#"{"$or":[{"a":1},{"b":2}]}"#, "a"));
+        assert!(req(
+            r#"{"c":{"$gt":"a"},"$or":[{"m":"Foo"},{"$and":[{"m":"Bar"}]}]}"#,
+            "m"
+        ));
+        assert!(!req(r#"{"$nor":[{"a":1}]}"#, "a"));
+        assert!(!req(r#"{"a":{"$not":{"$eq":1}}}"#, "b"));
         let s = Selector::parse(&j(r#"{"a":{"$gt":1,"$lt":5},"b":2,"$or":[{"c":1}]}"#)).unwrap();
         let c: Vec<String> = s.conjuncts().iter().map(|(p, _)| p.join(".")).collect();
         assert_eq!(c, ["a", "a", "b"], "$or is not a conjunct");

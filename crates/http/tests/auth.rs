@@ -137,8 +137,9 @@ async fn users_and_sessions() {
         t.call("PUT", "/_users/org.couchdb.user:bob", Some(edit), &ann).await.0,
         404
     );
-    assert_eq!(t.call("GET", "/_users/_all_docs", None, &ann).await.0, 403);
-    assert_eq!(t.call("GET", "/_users/_changes", None, &ann).await.0, 403);
+    // server admins only, everyone else 401 (chttpd_auth_request:require_admin/1)
+    assert_eq!(t.call("GET", "/_users/_all_docs", None, &ann).await.0, 401);
+    assert_eq!(t.call("GET", "/_users/_changes", None, &ann).await.0, 401);
     assert_eq!(t.call("GET", "/_users/_all_docs", None, &admin()).await.0, 200);
     assert_eq!(
         t.call("PUT", "/_users/_security", Some(json!({})), &admin()).await.0,

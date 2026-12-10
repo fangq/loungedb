@@ -593,10 +593,6 @@ enum Plan {
 }
 
 /// Whether a condition makes a document need the field (so the index has it).
-fn requires_field(c: &Cond) -> bool {
-    !matches!(c, Cond::Exists(false))
-}
-
 fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
     let conj = f.selector.conjuncts();
     let conds_on = |field: &str| -> Vec<&Cond> {
@@ -615,7 +611,7 @@ fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
             sort_fields.contains(&fname.as_str())
                 || fname == "_id"
                 || fname == "_rev"
-                || conds_on(fname).iter().any(|c| requires_field(c))
+                || f.selector.requires(&lounge_mango::split_field(fname))
         });
         // ... and the sort, can_use_sort/3: after columns the selector holds constant, the sort
         // fields are the next columns

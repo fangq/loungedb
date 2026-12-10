@@ -64,21 +64,44 @@ pub fn check_db_admin(h: &DbHandle, req: &Req) -> Result<(), ApiError> {
     Security::from_json(&sec_json(h)?).check_admin(&req.user).map_err(err)
 }
 
-/// Requests on `_users` that list documents rather than name one: admins only.
+/// `_all_docs` and `_changes` of `_users`: server admins only, everyone else 401, as
+/// chttpd_auth_request:require_admin/1 answers.
+/// That rule matches the name `_users` (or `.../_users`); another authentication database
+/// is guarded as other system databases are ([`check_users_reading`]).
 pub fn check_users_listing(couch: &Couch, h: &DbHandle, req: &Req) -> Result<(), ApiError> {
-    if couch.is_users_db(h.db.name()) && !is_db_admin(h, req)? {
-        // anonymous: log in first (401); a user: not allowed (403)
-        return Err(if req.user.name.is_none() {
-            ApiError::new(401, "unauthorized", "You are not a db or server admin.")
-        } else {
-            ApiError::new(
-                403,
-                "forbidden",
-                "Only admins can access _all_docs of system databases.",
-            )
-        });
+    let name = h.db.name();
+    if name != "_users" && !name.ends_with("/_users") {
+        return check_users_reading(couch, h, req, false);
+    }
+    if !req.user.is_admin() {
+        return Err(ApiError::new(401, "unauthorized", "You are not a server admin."));
     }
     Ok(())
+}
+
+/// Other requests on `_users` that read many documents (`_find`, `_bulk_get`, ...): its
+/// admins only. Its views read its design documents, which only its admins may
+/// (couch_users_db:after_doc_read/2).
+pub fn check_users_reading(couch: &Couch, h: &DbHandle, req: &Req, view: bool) -> Result<(), ApiError> {
+    if !couch.is_users_db(h.db.name()) || is_db_admin(h, req)? {
+        return Ok(());
+    }
+    Err(if view {
+        ApiError::new(
+            403,
+            "forbidden",
+            "Only administrators can view design docs in the users database.",
+        )
+    } else if req.user.name.is_none() {
+        // anonymous: log in first (401); a user: not allowed (403)
+        ApiError::new(401, "unauthorized", "You are not a db or server admin.")
+    } else {
+        ApiError::new(
+            403,
+            "forbidden",
+            "Only admins can access _all_docs of system databases.",
+        )
+    })
 }
 
 /// The design documents of a database (id and body), cached until one changes.
@@ -246,7 +269,15 @@ pub fn update(
         early.push(match weak {
             Some((403, _, m)) => Some(lounge_db::Error::Forbidden(m)),
             Some((_, _, m)) => Some(lounge_db::Error::BadRequest(m)),
-            None => users::before_update(d, &req.user, admin, !opts.new_edits, couch.iterations()).err(),
+            None => users::before_update(
+                d,
+                &req.user,
+                admin,
+                !opts.new_edits,
+                couch.iterations(),
+                couch.pbkdf2_prf(),
+            )
+            .err(),
         });
     }
     if early.iter().all(Option::is_none) {

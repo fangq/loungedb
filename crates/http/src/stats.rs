@@ -30,6 +30,10 @@ pub struct Stats {
     /// Clients reading a longpoll, continuous or eventsource feed now.
     feeds: AtomicI64,
     times: Mutex<Times>,
+    /// Passwords checked against the cache (a fast hash), and against their stored hash (a
+    /// slow one), as CouchDB's `password_hashing_fast` and `password_hashing_slow` count them.
+    pub(crate) password_fast: AtomicU64,
+    pub(crate) password_slow: AtomicU64,
 }
 
 #[derive(Default)]
@@ -208,6 +212,22 @@ pub fn to_json(couch: &Couch) -> JValue {
                     JValue::UInt(couch.open_count() as u64),
                     "counter",
                     "number of open databases",
+                ),
+            ),
+            (
+                "password_hashing_fast",
+                stat(
+                    count(st.password_fast.load(Ordering::Relaxed)),
+                    "counter",
+                    "number of fast password hashes (cached)",
+                ),
+            ),
+            (
+                "password_hashing_slow",
+                stat(
+                    count(st.password_slow.load(Ordering::Relaxed)),
+                    "counter",
+                    "number of slow password hashes (uncached)",
                 ),
             ),
         ]),
