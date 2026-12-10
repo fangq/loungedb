@@ -173,6 +173,24 @@ impl Database {
                 return true;
             }
             let id = String::from_utf8_lossy(k).into_owned();
+            if !q.include_docs {
+                match FullDocInfo::peek_winner(v) {
+                    Ok(Some((rev, _))) => {
+                        rows.push(DocRow {
+                            rev: Some(rev),
+                            id,
+                            deleted: false,
+                            doc: None,
+                        });
+                        return true;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        err = Some(e);
+                        return false;
+                    }
+                }
+            }
             match FullDocInfo::decode(&id, v) {
                 Ok(info) => {
                     rows.push(DocRow {

@@ -356,7 +356,7 @@ fn fmt_int(b: &mut [u8; 40], v: i128) -> &[u8] {
 
 /// A JSON string as serde_json escapes it: `"`, `\\` and control characters (`\b \f \n \r \t`,
 /// others as `\u00XX`); everything else as is.
-fn write_json_str(s: &str, out: &mut Vec<u8>) {
+pub fn write_json_str(s: &str, out: &mut Vec<u8>) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.reserve(s.len() + 2);
     out.push(b'"');

@@ -529,3 +529,45 @@ async fn node_and_dbs_info() {
     let (_, m) = t.get("/_membership").await;
     assert_eq!(m["all_nodes"], json!(["loungedb@localhost"]));
 }
+
+/// Listings are written as JSON straight from their rows: the same text, member order
+/// included, as the value `_all_docs/queries` builds for the same query.
+#[tokio::test]
+async fn listings_written_directly_match_their_values() {
+    let t = T::new();
+    t.put("/db", json!({})).await;
+    for i in 0..5 {
+        t.put(&format!("/db/d{i}"), json!({"n": i, "s": "quote \" and \\ and \n"}))
+            .await;
+    }
+    let (_, r) = t.get("/db/d1").await;
+    t.delete(&format!("/db/d1?rev={}", r["_rev"].as_str().unwrap())).await;
+    // a conflict: the winner of a branched tree
+    t.post(
+        "/db/_bulk_docs",
+        json!({"new_edits": false, "docs": [{"_id": "d2", "_rev": "1-ffff", "n": 9}]}),
+    )
+    .await;
+    t.put("/db/_design/x", json!({"views": {}})).await;
+    t.put("/db/_local/l", json!({"v": 1})).await;
+    let cases = [
+        ("_all_docs", json!({})),
+        (
+            "_all_docs",
+            json!({"include_docs": true, "conflicts": true, "update_seq": true}),
+        ),
+        ("_all_docs", json!({"descending": true, "skip": 1, "limit": 2})),
+        ("_all_docs", json!({"keys": ["d0", "d1", "nope", "d2"]})),
+        ("_all_docs", json!({"keys": ["d3", "nope"], "include_docs": true})),
+        ("_design_docs", json!({})),
+        ("_local_docs", json!({"include_docs": true})),
+    ];
+    for (listing, q) in cases {
+        let (s, direct) = t.post(&format!("/db/{listing}"), q.clone()).await;
+        assert_eq!(s, 200, "{listing} {q}");
+        let (_, built) = t
+            .post(&format!("/db/{listing}/queries"), json!({"queries": [q.clone()]}))
+            .await;
+        assert_eq!(direct.to_string(), built["results"][0].to_string(), "{listing} {q}");
+    }
+}

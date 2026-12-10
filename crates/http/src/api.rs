@@ -1383,7 +1383,15 @@ fn key_param(req: &Req, body: &Object, names: &[&str]) -> Result<Option<String>,
 }
 
 fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
-    Ok(req.reply(200, &all_docs_value(h, req, listing)?))
+    let listed = all_docs_listed(h, req, listing)?;
+    if req.wants_bjdata() {
+        return Ok(req.reply(200, &listed.value(h)?));
+    }
+    // JSON written straight from the rows
+    let mut out = Vec::with_capacity(64 + listed.res.rows.len() * 96);
+    listed.write_json(h, &mut out)?;
+    out.push(b'\n');
+    Ok(crate::util::json_bytes(200, out))
 }
 
 /// `POST /{db}/_all_docs/queries` (and `_design_docs`, `_local_docs`): one result per query
@@ -1412,6 +1420,20 @@ fn all_docs_queries(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
 }
 
 fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, ApiError> {
+    all_docs_listed(h, req, listing)?.value(h)
+}
+
+/// The rows of a listing, and how they are shown.
+struct Listed {
+    res: AllDocs,
+    /// The keys asked for, one per row.
+    keys: Option<Vec<JValue>>,
+    include_docs: bool,
+    listing: Listing,
+    with_seq: bool,
+}
+
+fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing) -> Result<Listed, ApiError> {
     let body = match req.method {
         Method::GET | Method::HEAD => Object::new(),
         Method::POST => {
@@ -1517,14 +1539,13 @@ fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, A
         if listing != Listing::Local {
             res.offset = 0;
         }
-        return all_docs_json(
-            h,
+        return Ok(Listed {
             res,
-            Some(&keys),
+            keys: Some(keys),
             include_docs,
             listing,
-            bool_of("update_seq", false)?,
-        );
+            with_seq: bool_of("update_seq", false)?,
+        });
     }
     let key = key_param(req, &body, &["key"])?;
     let mut q = AllDocsQuery {
@@ -1571,8 +1592,102 @@ fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, A
         };
         res.total_rows = rank("_design0")?.saturating_sub(rank("_design/")?);
     }
-    let with_seq = bool_of("update_seq", false)?;
-    all_docs_json(h, res, None, include_docs, listing, with_seq)
+    Ok(Listed {
+        res,
+        keys: None,
+        include_docs,
+        listing,
+        with_seq: bool_of("update_seq", false)?,
+    })
+}
+
+impl Listed {
+    /// The listing as [`Listed::value`] shows it, written as JSON without building it.
+    fn write_json(self, h: &DbHandle, out: &mut Vec<u8>) -> Result<(), ApiError> {
+        use lounge_jvalue::write_json_str;
+        use std::fmt::Write as _;
+        let Listed {
+            res,
+            keys,
+            include_docs,
+            listing,
+            with_seq,
+        } = self;
+        if listing == Listing::Local {
+            out.extend_from_slice(b"{\"total_rows\":null,\"offset\":null,\"rows\":[");
+        } else {
+            let _ = write!(
+                Utf8(out),
+                "{{\"total_rows\":{},\"offset\":{},\"rows\":[",
+                res.total_rows,
+                res.offset
+            );
+        }
+        let mut rev_text = String::new();
+        for (i, r) in res.rows.into_iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            let key = |out: &mut Vec<u8>| match &keys {
+                Some(k) => k[i].write_json(out),
+                None => write_json_str(&r.id, out),
+            };
+            let Some(rev) = &r.rev else {
+                out.extend_from_slice(b"{\"key\":");
+                key(out);
+                out.extend_from_slice(b",\"error\":\"not_found\"}");
+                continue;
+            };
+            out.extend_from_slice(b"{\"id\":");
+            write_json_str(&r.id, out);
+            out.extend_from_slice(b",\"key\":");
+            key(out);
+            out.extend_from_slice(b",\"value\":{\"rev\":");
+            rev_text.clear();
+            let _ = write!(rev_text, "{rev}");
+            write_json_str(&rev_text, out);
+            if r.deleted {
+                out.extend_from_slice(b",\"deleted\":true");
+            }
+            out.push(b'}');
+            if include_docs {
+                out.extend_from_slice(b",\"doc\":");
+                match r.doc {
+                    Some(d) => JValue::Object(d).write_json(out),
+                    None => out.extend_from_slice(b"null"),
+                }
+            }
+            out.push(b'}');
+        }
+        out.push(b']');
+        if with_seq {
+            out.extend_from_slice(b",\"update_seq\":");
+            write_json_str(&h.db.seq()?.format(), out);
+        }
+        out.push(b'}');
+        Ok(())
+    }
+
+    fn value(self, h: &DbHandle) -> Result<JValue, ApiError> {
+        all_docs_json(
+            h,
+            self.res,
+            self.keys.as_deref(),
+            self.include_docs,
+            self.listing,
+            self.with_seq,
+        )
+    }
+}
+
+/// `write!` into a byte buffer.
+struct Utf8<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for Utf8<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
 }
 
 fn all_docs_json(

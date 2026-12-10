@@ -55,6 +55,11 @@ pub fn json(status: u16, v: &JValue) -> Response {
     let mut body = Vec::with_capacity(256);
     v.write_json(&mut body);
     body.push(b'\n');
+    json_bytes(status, body)
+}
+
+/// A JSON response of text already written.
+pub fn json_bytes(status: u16, body: Vec<u8>) -> Response {
     let mut r = Response::new(Body::from(body));
     *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let h = r.headers_mut();

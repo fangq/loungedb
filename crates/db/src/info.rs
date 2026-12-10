@@ -146,6 +146,47 @@ impl FullDocInfo {
         Ok(r.byte()? != 0)
     }
 
+    /// The winner of a document with one unbranched revision path, read from the encoding
+    /// without building the tree: its last revision. None when the tree branches (or there
+    /// is more than one), for [`FullDocInfo::decode`] to answer.
+    pub fn peek_winner(b: &[u8]) -> Result<Option<(Rev, bool)>, Error> {
+        let mut r = ByteReader { b, at: 0 };
+        if r.byte()? != 1 {
+            return Err(Error::Corrupt("unknown doc info version".into()));
+        }
+        r.varint()?;
+        r.byte()?;
+        if r.varint()? != 1 {
+            return Ok(None);
+        }
+        let mut pos = r.varint()?;
+        loop {
+            let len = r.varint()? as usize;
+            let start = r.at;
+            r.bytes(len)?;
+            let key = start..start + len;
+            let deleted = match r.byte()? {
+                0 => false,
+                t @ (1 | 2) => {
+                    r.varint()?;
+                    r.varint()?;
+                    t == 2
+                }
+                _ => return Err(Error::Corrupt("bad revision value tag".into())),
+            };
+            match r.varint()? {
+                0 => {
+                    if r.at != b.len() {
+                        return Err(Error::Corrupt("trailing bytes in doc info".into()));
+                    }
+                    return Ok(Some((Rev::new(pos, RevId::from_bytes(&b[key])), deleted)));
+                }
+                1 => pos += 1,
+                _ => return Ok(None),
+            }
+        }
+    }
+
     pub fn decode(id: &str, b: &[u8]) -> Result<FullDocInfo, Error> {
         let mut r = ByteReader { b, at: 0 };
         if r.byte()? != 1 {
@@ -257,6 +298,42 @@ impl ByteReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_winner_read_without_the_tree() {
+        let path = |pos: u64, ids: &[&str], deleted: bool| {
+            let mut node = Node::new(
+                RevId::from_bytes(ids.last().unwrap().as_bytes()),
+                leaf(deleted, 9),
+                vec![],
+            );
+            for id in ids.iter().rev().skip(1) {
+                node = Node::new(RevId::from_bytes(id.as_bytes()), RevValue::Missing, vec![node]);
+            }
+            Tree::new(pos, node)
+        };
+        let info = |tree: Vec<Tree<RevId, RevValue>>| FullDocInfo {
+            id: "d".into(),
+            tree,
+            seq: 3,
+            deleted: false,
+        };
+        for one in [
+            info(vec![path(1, &["a"], false)]),
+            info(vec![path(4, &["a", "b", "c"], true)]),
+        ] {
+            assert_eq!(FullDocInfo::peek_winner(&one.encode()).unwrap(), one.winner());
+        }
+        // branches and several trees are left to the full decoding
+        let mut branched = path(1, &["a", "b"], false);
+        branched
+            .root
+            .children
+            .push(Node::new(RevId::from_bytes(b"c"), leaf(false, 4), vec![]));
+        assert_eq!(FullDocInfo::peek_winner(&info(vec![branched]).encode()).unwrap(), None);
+        let two = info(vec![path(1, &["a"], false), path(1, &["b"], false)]);
+        assert_eq!(FullDocInfo::peek_winner(&two.encode()).unwrap(), None);
+    }
 
     fn leaf(deleted: bool, seq: u64) -> RevValue {
         RevValue::Leaf(Leaf {
