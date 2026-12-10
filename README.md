@@ -2,12 +2,15 @@
 
 # loungedb: a CouchDB-compatible document database in Rust, with BJData storage and N-D arrays read and written by region
 
-- **Copyright:** (C) 2026 Qianqian Fang
+- **Copyright:** (C) 2026 Qianqian Fang \<q.fang at neu.edu\>
 - **License:** Apache License 2.0; see LICENSE and NOTICE
 - **Version:** 0.1.0
 - **Github:** https://github.com/fangq/loungedb
 - **Related:** [NeuroJSON](https://neurojson.org), [BJData](https://neurojson.org/bjdata),
   [JData](https://neurojson.org/jdata), [jdai](https://github.com/NeuroJSON/jdai)
+- **Acknowledgement:** This project is part of the [NeuroJSON project](https://neurojson.org)
+  supported by US National Institute of Health (NIH)
+  grant [U24-NS124027](https://reporter.nih.gov/project-details/10308329)
 
 [![CI](https://github.com/fangq/loungedb/actions/workflows/ci.yml/badge.svg)](https://github.com/fangq/loungedb/actions/workflows/ci.yml)
 
