@@ -130,7 +130,7 @@ Small documents (20,000 of about 300 bytes; a JS view with `_stats`; a Mango ind
 | GET one document | 1 | 4,214 | 51,679 | 12× |
 | GET one document | 16 | 21,078 | 336,356 | 16× |
 | PUT one new document | 1 | 850 | 2,312 | 2.7× |
-| PUT one new document | 16 | 5,717 | 2,595 → 3,591 (group commit) | 0.45× → 0.6-0.9× |
+| PUT one new document | 16 | 5,717 | 2,595 → 3,591 (group commit) → 18,646 (batched) | 0.45× → 0.6-0.9× → 3.4× |
 | `_bulk_docs`, 1000 per request | 1 | 39 | 74 → 80 | 1.9-2.5× |
 | `_all_docs`, 100 rows | 16 | 6,436 | 159,743 | 25× |
 | `_all_docs?include_docs`, 100 rows | 16 | 2,170 | 36,861 | 17× |
@@ -197,6 +197,30 @@ What this shows:
 - `PUT _region` (5 ms) is slower than re-sending one tile attachment (1.9 ms): it decodes and
   re-encodes the tile with zstd and rewrites the document's 64 tile references. Its tile
   commit no longer waits for the disk (the document's commit makes it durable).
+
+### Batched concurrent updates
+
+Single-document writes from 16 clients were slower than CouchDB's (4.5k against 5.6k/s), though
+one client was 3.3 times as fast. A durable commit holds redb's write lock while the disk syncs;
+the writers that waited meanwhile then each committed alone, and the first of them began the
+next sync after one or two commits, so a sync served few writes and nothing else ran while it
+did. `update_docs` callers now share the open write transaction (`crates/db/src/batch.rs`):
+each applies its documents in turn, with its own validator, and the last one waiting commits
+for all, as `couch_db_updater` merges the updates queued for a database. An error or a panic in
+one aborts its batch, and the others in it fail with a 500.
+
+`cargo run --release -p lounge-db --example putconc -- <dir> <threads>`, single-document
+updates on a file (NVMe, another job running; noisy):
+
+| threads | before | batched |
+|---:|---:|---:|
+| 1 | 2,100-3,100/s | 2,950/s |
+| 4 | 1,800-2,700/s | 7,600/s |
+| 16 | 1,400-2,300/s | 9,900-14,100/s |
+| 32 | 1,800-2,400/s | 10,800-19,600/s |
+
+Against CouchDB over HTTP (`ROUNDS=1 compat/run-h2h.sh`), PUT with 16 clients went from 4,506 to
+18,646/s (p50 0.85 ms), 3.4 times CouchDB's 5,467; nothing else changed.
 
 ## Designs
 

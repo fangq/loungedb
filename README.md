@@ -135,8 +135,8 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Compression at rest**: document bodies of 1 KiB or more and data chunks are
   zstd-compressed when that saves a tenth or more; incompressible data is recognized from a
   4 KiB probe and stored as it is.
-- **Group commit**: concurrent writers share one disk sync, as `couch_db_updater` gathers
-  the updates waiting for it.
+- **Group commit**: concurrent writers share one transaction and one disk sync, as
+  `couch_db_updater` gathers the updates waiting for it.
 - **Compaction alongside reads and writes, started by itself** after CouchDB's smoosh
   (`[smoosh]`), with progress in `/_active_tasks`.
 
@@ -302,7 +302,8 @@ filters or lists in Erlang or CoffeeScript. A loungedb node cannot join a CouchD
 `compat/run-h2h.sh` runs the same HTTP requests against CouchDB 3.5.3 (the `couchdb:3`
 Docker image) and loungedb: both in that image, on the same 4 CPU cores, with the same
 settings (one shard, quiet logs), one at a time, with the client in a third container on
-other cores. The figures are the best of 3 rounds, on an AMD Ryzen 7 9800X3D also running
+other cores. The figures are the best of 3 rounds (PUT with 16 clients: one round after concurrent
+writes were batched), on an AMD Ryzen 7 9800X3D also running
 another job (expect ±10%; single-document writes, bound by the disk's sync time, vary more).
 
 **Small documents** (20,000 of about 300 bytes, a JavaScript view with `_stats`, a Mango
@@ -313,7 +314,7 @@ index on one field); requests per second, the higher the better:
 | GET one document | 1 | 4,135 | 41,786 | 10× |
 | GET one document | 16 | 21,365 | 333,629 | 16× |
 | PUT one new document | 1 | 709 | 2,326 | 3.3× |
-| PUT one new document | 16 | 5,552 | 4,506 | 0.8× |
+| PUT one new document | 16 | 5,552 | 18,646 | 3.4× |
 | `_bulk_docs`, 1000 documents per request | 1 | 40 | 79 | 2.0× |
 | `_all_docs`, 100 rows | 16 | 6,539 | 164,334 | 25× |
 | `_all_docs?include_docs`, 100 rows | 16 | 2,205 | 36,773 | 17× |
@@ -377,8 +378,8 @@ servers compact back to their data in use. (Disk figures from a one-round run af
 
 - **The server makes most of the difference, not the format.** With the same data stored
   the same way (JSON documents, attachments), loungedb answers document reads, listings and
-  view queries 10-25 times faster, reduces and Mango queries 60-120 times faster, writes in
-  bulk about twice as fast, and moves large documents and attachments 2.6-3 times faster.
+  view queries 10-25 times faster, reduces and Mango queries 60-120 times faster, writes
+  single documents 3.4 times as fast (one client or 16) and in bulk about twice as fast, and moves large documents and attachments 2.6-3 times faster.
 - **BJData and JData matter for arrays.** A volume reads in 1.7 ms as BJData or raw through
   `_region`, against 232 ms as a JSON list on CouchDB; it uploads in 13 ms as BJData tiles,
   against 430-560 ms as a JSON list; and reading or changing a part of it costs what that
@@ -388,7 +389,7 @@ servers compact back to their data in use. (Disk figures from a one-round run af
 - **For small documents BJData is not faster than JSON**: loungedb writes JSON straight from
   the stored BJData, without building the document.
 - **Where CouchDB is ahead:** uploading one large attachment (loungedb compresses it at rest),
-  many concurrent single-document writes (by a fifth), and changing a block through
+  and changing a block through
   `_region` costs more than PUTting the one tile attachment it falls in (5.6 against 2.1 ms:
   the tile is decoded and encoded again, and the document's 64 tile references rewritten).
 
@@ -426,7 +427,9 @@ document bodies and data chunks of 4000 bytes or more go to the log, byte for by
 marker (where, how long, a CRC-32) in the B-tree. redb gives a large value pages whose size is
 a power of two, which no compaction gives back (files 1.3 to 2 times their data); the log does
 not round, and files stay within a few percent of their data. Concurrent writers share disk
-syncs (group commit), and a commit syncs the log before the B-tree that points into it.
+transactions and syncs (group commit): each applies its documents to the open transaction,
+and the last one waiting commits for all; a commit syncs the log before the B-tree that points
+into it.
 
 **Compaction** runs while reads and writes go on: writers move to a new generation of the log,
 the data still in use is copied from a snapshot into another without a lock, and each entry is
