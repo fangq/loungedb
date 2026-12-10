@@ -319,12 +319,16 @@ fn compressible_types_are_stored_gzip_encoded() {
         .unwrap()
         .remove(0)
         .is_err());
-    // a digest given with identity data must match it
-    let wrong = put(
+    // a digest given with inline data is not read (couch_att:inline_from_json): the stored
+    // data's is kept, as clients send the old digest with new data
+    put(
         &db,
         json!({"_id":"g","_attachments":{"t.txt":{"content_type":"text/plain","data":b64("hi"),"digest":"md5-AAAAAAAAAAAAAAAAAAAAAA=="}}}),
-    );
-    assert!(wrong.is_err());
+    )
+    .unwrap();
+    let g = db.attachment("g", None, "t.txt").unwrap();
+    let md5: [u8; 16] = <md5::Md5 as md5::Digest>::digest(db.attachment_raw(&g).unwrap()).into();
+    assert_eq!(g.digest, md5);
     // compression off: stored as it comes
     db.set_att_compression(AttCompression::from_settings(Some("0"), None));
     put(
@@ -361,4 +365,29 @@ fn compression_settings() {
     assert_eq!((c.level, c.types.clone()), (9, vec!["text/x-*".to_string()]));
     assert!(c.compressible("text/x-log") && !c.compressible("text/"));
     assert_eq!(AttCompression::from_settings(Some("junk"), None), d);
+}
+
+/// Found by PouchDB's tests, which know CouchDB's digests: gzip-stored attachments are the
+/// bytes CouchDB's zlib makes (level 8, its gzip header), so their digests agree.
+#[test]
+fn gzip_digests_are_couchdbs() {
+    let db = Database::in_memory("z").unwrap();
+    let big: String = (0..20000u32)
+        .map(|i| format!("line {i} of some text {}\n", i * 7919 % 1000))
+        .collect();
+    put(
+        &db,
+        json!({"_id":"d","_attachments":{
+            "small.txt":{"content_type":"text/plain","data":b64("This is a base64 encoded text")},
+            "big.txt":{"content_type":"text/plain","data":b64(&big)}
+        }}),
+    )
+    .unwrap();
+    let digest = |name: &str| {
+        let a = db.attachment("d", None, name).unwrap();
+        format!("md5-{}", STANDARD.encode(a.digest))
+    };
+    // what CouchDB 3 (and C zlib: compressobj(8, DEFLATED, 31)) gives
+    assert_eq!(digest("small.txt"), "md5-qUUYqS41RhwF0TrCsTAxFg==");
+    assert_eq!(digest("big.txt"), "md5-DddDzdw5rhA45JzrF9QE3g==");
 }

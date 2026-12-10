@@ -111,8 +111,12 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
             }
         }
         Some("_design") => Filter::Design,
+        // couch_changes:check_selector/1: every selector error is a bad_request
         Some("_selector") => match body.get("selector") {
-            Some(sel) => Filter::Selector(crate::find::selector_of(sel)?),
+            Some(sel @ JValue::Object(_)) => {
+                Filter::Selector(crate::find::selector_of(sel).map_err(|e| ApiError::bad_request(e.reason))?)
+            }
+            Some(_) => return Err(ApiError::bad_request("Selector error: expected a JSON object")),
             None => return Err(ApiError::bad_request("Selector must be specified in POST payload")),
         },
         Some("_view") => {

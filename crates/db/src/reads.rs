@@ -28,6 +28,10 @@ pub struct AllDocsQuery {
     pub conflicts: bool,
     /// With `include_docs`, JData payloads as byte arrays (BJData responses).
     pub binary: bool,
+    /// With `include_docs`, attachment data inline (`attachments=true`).
+    pub attachments: bool,
+    /// With `attachments`, gzip-stored data as stored, with its encoding.
+    pub att_encoding_info: bool,
 }
 
 impl Default for AllDocsQuery {
@@ -42,6 +46,8 @@ impl Default for AllDocsQuery {
             include_docs: false,
             conflicts: false,
             binary: false,
+            attachments: false,
+            att_encoding_info: false,
         }
     }
 }
@@ -195,6 +201,8 @@ impl Database {
             let o = OpenOptions {
                 conflicts: q.conflicts,
                 binary: q.binary,
+                attachments: q.attachments,
+                att_encoding_info: q.att_encoding_info,
                 ..Default::default()
             };
             // in the same snapshot, with the infos already read
@@ -268,6 +276,16 @@ impl Database {
         conflicts: bool,
         binary: bool,
     ) -> Result<AllDocs, Error> {
+        let o = OpenOptions {
+            conflicts,
+            binary,
+            ..Default::default()
+        };
+        self.all_docs_keys_with(keys, include_docs, &o)
+    }
+
+    /// [`Database::all_docs_keys`], the documents opened with `o`.
+    pub fn all_docs_keys_with(&self, keys: &[String], include_docs: bool, o: &OpenOptions) -> Result<AllDocs, Error> {
         let r = self.store().read()?;
         // from the same snapshot as the rows
         let total_rows = u64_be(r.get(META, DOC_COUNT)?);
@@ -277,12 +295,7 @@ impl Database {
                 Some(info) if !info.tree.is_empty() => {
                     let (rev, deleted) = info.winner().expect("non-empty tree");
                     let doc = if include_docs && !deleted {
-                        let o = OpenOptions {
-                            conflicts,
-                            binary,
-                            ..Default::default()
-                        };
-                        Some(self.open_doc(id, &o)?)
+                        Some(self.open_doc(id, o)?)
                     } else {
                         None
                     };

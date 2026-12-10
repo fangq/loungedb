@@ -139,8 +139,21 @@ fn parse_args(
     Ok((config, bind))
 }
 
-#[tokio::main]
-async fn main() {
+/// The stack of the runtime's threads (requests run on them): revision trees and nested
+/// documents are walked recursively, and a database may raise its `_revs_limit` far above
+/// CouchDB's 1000. Only the pages used are committed.
+const THREAD_STACK: usize = 64 << 20;
+
+fn main() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()
+        .expect("a tokio runtime");
+    rt.block_on(serve());
+}
+
+async fn serve() {
     let (config, bind) = match parse_args(std::env::args().skip(1), std::env::var("LOUNGEDB_ADMINS").ok()) {
         Ok(x) => x,
         Err(msg) => {

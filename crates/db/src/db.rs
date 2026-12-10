@@ -357,7 +357,12 @@ impl Database {
         // group by id, in order of first appearance
         let mut order: Vec<String> = Vec::new();
         let mut groups: HashMap<String, Vec<(usize, Doc)>> = HashMap::new();
-        for (i, doc) in docs.into_iter().enumerate() {
+        for (i, mut doc) in docs.into_iter().enumerate() {
+            // revisions past revs_limit would be stemmed right after the merge: leaving them
+            // out first gives the same tree, and keeps a long history (thousands of
+            // revisions, #4204) from becoming a path that deep, which the tree's recursive
+            // walks could not take
+            doc.revs.ids.truncate(revs_limit as usize);
             if let Err(e) = validate_doc_id(&doc.id) {
                 results[i] = Some(Err(e));
                 continue;

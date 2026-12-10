@@ -1576,3 +1576,77 @@ async fn index_files_after_a_restart() {
     assert_eq!(left, ["notes.txt", "short.redb"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Behaviours PouchDB's integration suite relies on (compat/run-pouchdb.sh).
+#[tokio::test]
+async fn pouchdb_integration_behaviours() {
+    let t = T::new();
+    t.ok("PUT", "/p", None).await;
+    for id in ["0", "1", "2"] {
+        t.ok("PUT", &format!("/p/{id}"), Some(json!({}))).await;
+    }
+    // _all_docs: keys go alone (or with key equal to the one key)
+    let (s, v) = t
+        .call("POST", "/p/_all_docs?key=%221%22", Some(json!({"keys": ["1", "2"]})))
+        .await;
+    assert_eq!((s, v["error"].as_str()), (400, Some("query_parse_error")));
+    let v = t
+        .ok("POST", "/p/_all_docs?key=%221%22", Some(json!({"keys": ["1"]})))
+        .await;
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+    // ... and attachments=true gives their data
+    t.ok(
+        "PUT",
+        "/p/a",
+        Some(json!({"_attachments": {"f.txt": {"content_type": "text/plain", "data": "aGk="}}})),
+    )
+    .await;
+    for path in [
+        "/p/_all_docs?include_docs=true&attachments=true&key=%22a%22",
+        "/p/_all_docs?include_docs=true&attachments=true&keys=%5B%22a%22%5D",
+    ] {
+        let v = t.ok("GET", path, None).await;
+        assert_eq!(v["rows"][0]["doc"]["_attachments"]["f.txt"]["data"], "aGk=", "{path}");
+    }
+    // new data with the old digest: the stored data's digest, a new revpos
+    let d = t.ok("GET", "/p/a", None).await;
+    let mut att = d["_attachments"]["f.txt"].clone();
+    att.as_object_mut().unwrap().remove("stub");
+    att["data"] = json!("aGkgYWdhaW4=");
+    let r = t
+        .ok(
+            "PUT",
+            "/p/a",
+            Some(json!({"_rev": d["_rev"], "_attachments": {"f.txt": att}})),
+        )
+        .await;
+    assert!(r["rev"].as_str().unwrap().starts_with("2-"));
+    assert_eq!(t.ok("GET", "/p/a", None).await["_attachments"]["f.txt"]["revpos"], 2);
+    // new_edits=false needs a revision
+    let (s, v) = t
+        .call(
+            "POST",
+            "/p/_bulk_docs",
+            Some(json!({"new_edits": false, "docs": [{"_id": "x"}]})),
+        )
+        .await;
+    assert_eq!(s, 400, "{v}");
+    assert_eq!(t.call("PUT", "/p/x?new_edits=false", Some(json!({}))).await.0, 400);
+    // ?rev=old&latest=true: the leaf it leads to, deleted ones too
+    let r1 = t.ok("PUT", "/p/l", Some(json!({"v": 1}))).await["rev"].clone();
+    t.ok("PUT", "/p/l", Some(json!({"_rev": r1, "v": 2}))).await;
+    let v = t
+        .ok("GET", &format!("/p/l?rev={}&latest=true", r1.as_str().unwrap()), None)
+        .await;
+    assert_eq!(v["v"], 2);
+    assert_eq!(t.call("GET", "/p/l?rev=1-ffff&latest=true", None).await.0, 404);
+    // deleting a _local document that is not there
+    assert_eq!(t.call("DELETE", "/p/_local/none?rev=0-1", None).await.0, 404);
+    // a bad _selector filter is a bad_request
+    for sel in [json!("foo"), json!({"$and": "x"})] {
+        let (s, v) = t
+            .call("POST", "/p/_changes?filter=_selector", Some(json!({"selector": sel})))
+            .await;
+        assert_eq!((s, v["error"].as_str()), (400, Some("bad_request")), "{v}");
+    }
+}

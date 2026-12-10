@@ -220,7 +220,11 @@ impl AttCompression {
 
     fn gzip(&self, data: &[u8]) -> Vec<u8> {
         use std::io::Write;
-        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(self.level));
+        // the header zlib writes (deflateInit2 with windowBits 31, as couch_stream): no name or
+        // time, OS 3 (Unix)
+        let mut e = flate2::GzBuilder::new()
+            .operating_system(3)
+            .write(Vec::new(), flate2::Compression::new(self.level));
         e.write_all(data).expect("writing to memory");
         e.finish().expect("writing to memory")
     }
@@ -270,22 +274,19 @@ pub fn resolve(
                     (bytes.clone(), plain_len, digest, true)
                 } else if comp.compressible(&a.content_type) {
                     let z = comp.gzip(bytes);
+                    // an edit's data gets the digest of what is stored, whatever digest came
+                    // with it (couch_att:inline_from_json does not read one: clients send
+                    // the old digest with new data); a replicated revision keeps its source's
                     let digest = match (new_revpos, a.digest) {
-                        // an edit's digest is of the decoded data (couch_util:check_md5), and
-                        // the stored one the encoded data's
-                        (Some(_), Some(d)) if d != <[u8; 16]>::from(Md5::digest(bytes)) => {
-                            return Err(Error::BadRequest(format!(
-                                "The attachment {} does not match its digest",
-                                a.name
-                            )));
-                        }
-                        // a replicated revision keeps the digest it has on its source
                         (None, Some(d)) => d,
                         _ => Md5::digest(&z).into(),
                     };
                     (z, bytes.len() as u64, digest, true)
                 } else {
-                    let digest = a.digest.unwrap_or_else(|| Md5::digest(bytes).into());
+                    let digest = match (new_revpos, a.digest) {
+                        (None, Some(d)) => d,
+                        _ => Md5::digest(bytes).into(),
+                    };
                     (bytes.clone(), bytes.len() as u64, digest, false)
                 };
                 let blob = lounge_blobstore::put(w, &stored).map_err(Error::from)?;

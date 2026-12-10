@@ -443,7 +443,10 @@ fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
                 o.insert("_rev".into(), s(r.to_string()));
             }
             o.insert("_deleted".into(), JValue::Bool(true));
-            if !local {
+            if local {
+                // as chttpd_db: the document is opened first, a missing one is 404
+                h.db.get_local(id)?;
+            } else {
                 // chttpd_db opens the document first: a missing (or deleted) one is 404, as is
                 // one this user may not read (another user's, in a users database)
                 let mut seen = h.db.open_doc(id, &OpenOptions::default())?;
@@ -680,6 +683,19 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
             })
             .collect();
         return Ok(req.reply(200, &JValue::Array(list)));
+    }
+    // ?rev=..&latest=true: the leaf that revision leads to (chttpd_db: open_revs with
+    // latest for the one revision; deleted leaves too)
+    if req.flag_or("latest", false)? {
+        if let Some(rev) = o.rev.take() {
+            let leaf =
+                h.db.open_revs(id, &OpenRevs::Revs(vec![rev]), true, &OpenOptions::default())?
+                    .into_iter()
+                    .find_map(Result::ok)
+                    .and_then(|d| d.get("_rev").and_then(JValue::as_str).map(parse_rev))
+                    .transpose()?;
+            o.rev = Some(leaf.ok_or_else(|| ApiError::not_found("missing"))?);
+        }
     }
     let wants_data = o.attachments || o.atts_since.is_some();
     if wants_data && req.accepts("multipart/related") {
@@ -1006,6 +1022,7 @@ fn put_doc(
         h.db.put_local(&doc)?
     } else {
         let new_edits = req.flag_or("new_edits", true)?;
+        validate_revs(&doc, new_edits)?;
         let r = crate::access::update(
             couch,
             h,
@@ -1041,6 +1058,16 @@ fn put_doc(
         resp.headers_mut().insert(header::LOCATION, v);
     }
     Ok(resp)
+}
+
+/// `chttpd_db:validate_revs/2`: a replicated document says which revision it is.
+fn validate_revs(d: &Doc, new_edits: bool) -> Result<(), ApiError> {
+    if !new_edits && d.revs.ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "When `new_edits: false`, the document needs `_rev` or `_revisions` specified",
+        ));
+    }
+    Ok(())
 }
 
 /// `chttpd_db:validate_attachment_names/1`: no name starts with `_`.
@@ -1095,6 +1122,9 @@ fn bulk_docs(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
                 return Err(ApiError::bad_request("Document id must not be empty"));
             }
             d.id = couch.doc_uuid();
+        }
+        if !d.id.starts_with("_local/") {
+            validate_revs(&d, new_edits)?;
         }
         if d.id.starts_with("_local/") {
             slots.push(Err(d));
@@ -1365,6 +1395,23 @@ fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, A
         let JValue::Array(mut keys) = keys else {
             return Err(ApiError::bad_request("`keys` body member must be an array."));
         };
+        // couch_mrview_util:validate_args/1: keys go alone (or with key, start and end all
+        // equal to the one key)
+        let key = key_param(req, &body, &["key"])?;
+        let start = key.clone().or(key_param(req, &body, &["startkey", "start_key"])?);
+        let end = key.or(key_param(req, &body, &["endkey", "end_key"])?);
+        let alone = match (keys.as_slice(), &start, &end) {
+            ([], _, _) | (_, None, None) => true,
+            ([k], Some(a), Some(b)) => k.as_str() == Some(a.as_str()) && a == b,
+            _ => false,
+        };
+        if !alone {
+            return Err(ApiError::new(
+                400,
+                "query_parse_error",
+                "`keys` is incompatible with `key`, `start_key` and `end_key`",
+            ));
+        }
         // in the keys' order, reversed when descending, then skip and limit
         if bool_of("descending", false)? {
             keys.reverse();
@@ -1396,7 +1443,14 @@ fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, A
                 rows,
             }
         } else {
-            h.db.all_docs_keys(&ids, include_docs, conflicts, req.wants_bjdata())?
+            let o = lounge_db::OpenOptions {
+                conflicts,
+                binary: req.wants_bjdata(),
+                attachments: bool_of("attachments", false)?,
+                att_encoding_info: bool_of("att_encoding_info", false)?,
+                ..Default::default()
+            };
+            h.db.all_docs_keys_with(&ids, include_docs, &o)?
         };
         if listing != Listing::Local {
             res.offset = 0;
@@ -1421,6 +1475,8 @@ fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, A
         include_docs,
         conflicts,
         binary: req.wants_bjdata(),
+        attachments: bool_of("attachments", false)?,
+        att_encoding_info: bool_of("att_encoding_info", false)?,
     };
     if listing == Listing::Design {
         // _design_docs: the range within _design/...

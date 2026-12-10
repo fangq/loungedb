@@ -1,0 +1,138 @@
+# Clustering (Phase 8): design
+
+Status: design only, nothing built yet. This note picks up where plan.md's Phase 8 leaves
+off and ties each part to what exists in the code now. CouchDB's own modules are named
+where loungedb follows them (`mem3`, `fabric`, `rexi`).
+
+## Goals and limits
+
+- Several loungedb nodes serve one set of databases. Each database is split into `q`
+  shards, and each shard is kept on `n` nodes. A client can talk to any node and sees the
+  same HTTP API as on one node, including `_changes`, views, `_find` and replication.
+- A node that is down, or a partition, does not stop reads and writes while a quorum of
+  copies is reachable. Copies converge afterwards.
+- **Not a goal: joining a CouchDB cluster.** CouchDB nodes talk Erlang distribution to each
+  other. loungedb and CouchDB clusters still replicate with each other over HTTP, as they
+  already do (`compat/run-interop.sh`).
+- Single-node behaviour stays exactly as it is. A database with `q=1` on one node is the
+  database of today.
+
+## Data model
+
+**Shards.** A database has `q` ranges of the 32-bit hash space: `[0, 2^32/q)` and so on, the
+last one ending at `ffffffff`, as `mem3_util:make_key_ranges/1` makes them. A document goes
+to the range holding `crc32(doc id)` (`mem3_hash:crc32/1`). `_local` documents hash the same
+way. A shard is an ordinary `lounge_db::Database` file:
+`<data>/shards/<lo>-<hi>/<db>.<suffix>.redb`. `<suffix>` is the creation time, as CouchDB's
+`shard_suffix`, so a database made again under the same name never meets old files. Each
+shard's indexes sit beside it (`.<file>_design/`, as `lounge_views::files` already does).
+
+**Shard map.** This is the `_dbs` database, replicated to every node. It holds one document
+per database, in CouchDB's form: `by_node` (node → ranges), `by_range` (range → nodes),
+`shard_suffix`, `props` and a `changelog`. Using the same form lets CouchDB's tools and
+`/_dbs` readers make sense of it.
+
+**Membership.** The `_nodes` database: one document per node (`couchdb@host`-style name, and
+the node's URL here). `[cluster] seedlist` names the nodes to contact first. `/_up` answers
+404 until `_nodes`, `_dbs` and `_users` have been synced from a seed, as CouchDB does.
+`/_membership` lists `all_nodes` and `cluster_nodes`.
+
+Defaults come from `[cluster] q` and `n` (CouchDB: 2 and 3). `PUT /db?q=8&n=3` overrides
+them, and `placement` (zones) comes last.
+
+## How nodes talk
+
+**Over the HTTP API itself, not a new RPC protocol.** A shard is a database, and every
+operation a coordinator needs on a shard (open_revs, `_bulk_docs` with `new_edits=false`,
+`_all_docs` ranges, `_changes`, view queries, `_revs_diff`, `_local` docs) is already an
+endpoint with tests and fuzzing behind it. Internal requests go to
+`/_node/_local/_shards/<shard name>/...`, which `handle_as` routes to the shard's
+`Database` as the cluster's system user.
+- **Transport:** persistent HTTP/2 between nodes (reqwest with `http2`, already a dependency
+  of the replicator).
+- **Authentication:** an HMAC header over the request with `[cluster] secret`, shared by the
+  nodes. It is checked before anything else, and those paths are never open to other
+  credentials.
+- **Replicator:** its `Transport` trait already abstracts the endpoint. A `ShardTransport`
+  adds the shard prefix, so the replicator core serves internal replication unchanged.
+
+The cost is serialising to JSON or BJData between nodes, where Erlang sends terms. For
+document bodies we can send `Accept: application/bjdata`, which the API already offers. If
+profiling ever shows the HTTP layer dominates, a framed protocol can replace the transport
+behind the same calls.
+
+## The coordinator (`fabric`)
+
+Every request that names a database goes through a coordinator on the node that received
+it. Per operation:
+
+| Operation | Fan-out | Answer when | Merge |
+|---|---|---|---|
+| doc GET | the `n` copies of its range | `r` (default quorum, `n/2+1`) agree, or all have answered | newest by revision tree; differing copies get a read repair (write the missing revisions with `new_edits=false`) |
+| doc PUT/DELETE, `_bulk_docs` | `n` copies per document's range | `w` have written | 201 at `w`, 202 when fewer answered before the timeout, as `fabric_doc_update` |
+| `_all_docs`, views | one copy per range | every range answered | k-way merge in key order (ids: raw bytes; views: `lounge_collate` sort keys, already memcmp-ordered); `skip`/`limit` applied after the merge |
+| reduce | one copy per range | every range answered | each range reduces its part; the coordinator rereduces (built-ins in Rust, JS via `rereduce`) |
+| `_changes` | one copy per range | streams | rows interleaved as they come; the sequence is a vector (below) |
+| `_find` | one copy per range | every range answered | merge by the sort, or unsorted; the bookmark holds a position per range |
+| db info | one copy per range | every range answered | sums of counts and sizes; `update_seq` is the vector |
+
+**Choosing the copy** for range-wide reads: a local copy if there is one, else the first
+live node in `by_range` order. If a copy fails mid-stream, the coordinator restarts that
+range on another copy from the last key or sequence it passed on, as `fabric_streams` does.
+
+**Sequences.** `lounge_changes::format_seq` already writes a versioned opaque part
+(`"<n>-" + base64url([1, n])`). Version 2 carries `[(node, range, seq)]`, the same
+information as `fabric_view_changes:pack_seqs/1`. The numeric prefix is the sum of the
+`seq`s, so clients that read it as a number still see it grow. Reading a version-2 sequence
+on another node maps each range to any copy. A copy that has not reached that `seq` replays
+a little more, which `_changes` allows (CouchDB's "rewind"). A version-1 sequence, an integer
+or any other value still works: it means 0 for every range.
+
+**Views and indexes** stay per shard. Each shard copy indexes its own documents with
+today's incremental indexer, and the coordinator only merges. `stable=true&update=false`
+reads the copies chosen above. `_view_cleanup` and `_compact/{ddoc}` fan out to every copy.
+
+## Internal replication (`mem3_sync`, `mem3_rep`)
+
+Copies of a range converge in two ways:
+- **After each write.** A node that wrote a document pushes the change to the other copies
+  when they missed the write (they were down, or answered after `w`).
+- **Continuously, anti-entropy.** For each range and pair of copies, the replicator core
+  (changes → revs_diff → bulk_get → bulk_docs) runs over `ShardTransport`. Its checkpoints
+  are `_local/shard-sync-<hash of source, target>`, as `mem3_rep` names them, with purge
+  infos replicated too.
+
+**Security objects** are replicated like `_dbs` documents (`mem3_sync_security`).
+
+## Changing the cluster
+
+- **Adding a node:** it joins through the seedlist and gets no shards until a placement
+  change (below).
+- **Moving a shard:** add a copy in `by_node`/`by_range` (it fills by internal replication),
+  wait until it has caught up, then drop the old copy, as `_reshard`'s move jobs do. Writes
+  continue throughout, because the old copy keeps answering until the map changes.
+- **Splitting a range** (resharding) comes last, after everything above has run in
+  production: two new shard files fill from the old one by the hash of each document's id.
+
+## Order of work
+
+1. Shard routing on one node: `q` local shards per database, a coordinator doing the
+   merges, version-2 sequences. Single-node tests and the Elixir suite must still pass with
+   `q=4`. Merges are where most bugs will be, and they are testable without a network.
+2. `_nodes`/`_dbs` and the internal transport. Three nodes in Docker (`compat/run-cluster.sh`)
+   with `n=3`, and the Elixir suite run against one of them.
+3. Quorums, read repair, internal replication. Fault tests: stop a node during writes,
+   partition one (Docker network disconnect), and check that every copy converges and no
+   acknowledged write is lost.
+4. Shard moves, then resharding.
+
+## Risks
+
+- **Merged `_changes` and sequence vectors** are where CouchDB itself has had subtle bugs
+  (rewinds, duplicate rows). The property to test: following a feed from any sequence it
+  gave, on any node, never misses a change.
+- **Quorum timeouts versus slow nodes:** answering 202 too often confuses clients. Use
+  CouchDB's `[fabric] request_timeout` defaults and expose per-node latency in `_stats`.
+- **Merged views** must use the same collation everywhere. Every node gets the same
+  `lounge_collate` version, and indexes record their collator (they already do), so a mixed
+  cluster refuses to merge views made with different ones.

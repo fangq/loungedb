@@ -369,3 +369,44 @@ fn files_persist() {
     drop(db);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Found by PouchDB's tests (#4204): a replicated revision with a history of 5000 overflowed
+/// the stack (the revision tree is one path that deep until stemmed). It is stemmed to
+/// revs_limit (1000) and read back.
+#[test]
+fn very_long_histories() {
+    let db = Database::in_memory("deep").unwrap();
+    let ids: Vec<String> = (0..5000).map(|i| format!("{i:032x}")).collect();
+    let v: serde_json::Value = serde_json::json!({
+        "_id": "doc",
+        "_rev": format!("5000-{}", ids[0]),
+        "_revisions": {"start": 5000, "ids": ids},
+    });
+    let d = Doc::from_json(v.into()).unwrap();
+    let r = db
+        .update_docs(
+            vec![d],
+            UpdateOptions {
+                new_edits: false,
+                all_or_nothing: false,
+            },
+        )
+        .unwrap()
+        .remove(0);
+    assert!(r.is_ok(), "{r:?}");
+    let doc = db
+        .open_doc(
+            "doc",
+            &OpenOptions {
+                revs: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let revs = doc
+        .get("_revisions")
+        .and_then(|r| r.get("ids"))
+        .and_then(JValue::as_array)
+        .unwrap();
+    assert_eq!(revs.len(), 1000);
+}

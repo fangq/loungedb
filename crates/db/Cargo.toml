@@ -13,7 +13,9 @@ lounge-revtree.workspace = true
 lounge-storage.workspace = true
 lounge-blobstore.workspace = true
 base64 = "0.22"
-flate2 = "1"
+# C zlib, as CouchDB's Erlang uses: gzip-stored attachments get the same bytes, and so the
+# same digests, as CouchDB gives them
+flate2 = { version = "1", features = ["zlib"] }
 zstd = "0.14"
 md-5 = "0.10"
 thiserror.workspace = true
