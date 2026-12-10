@@ -1776,7 +1776,7 @@ impl Listed {
             key(out);
             out.extend_from_slice(b",\"value\":{\"rev\":");
             rev_text.clear();
-            let _ = write!(rev_text, "{rev}");
+            rev.write_text(&mut rev_text);
             write_json_str(&rev_text, out);
             if r.deleted {
                 out.extend_from_slice(b",\"deleted\":true");

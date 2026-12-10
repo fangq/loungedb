@@ -31,12 +31,17 @@ pub const META: Table = Table("view_meta");
 /// Row counts by block of keys, for offsets: key = the first row key a block covers (the
 /// first block of a view starts at the view's prefix), value = its rows (u64 BE).
 pub const BLOCKS: Table = Table("view_blocks");
+/// Sums of runs of blocks (count and blocks, u64 BE each), keyed by the first row key a
+/// group covers; a view's first group starts at its prefix.
+pub const GROUPS: Table = Table("view_groups");
 
-/// A block splits in two above this many rows.
-const BLOCK_MAX: u64 = 512;
+/// A block splits in two above this many rows; a group above this many blocks.
+const BLOCK_MAX: u64 = 128;
+const GROUP_MAX: u64 = 64;
 
-/// Stored with the collator version: indexes made before count blocks are rebuilt.
-const LAYOUT: &str = "+blocks2";
+/// Stored with the collator version: indexes made before count blocks (or their groups)
+/// are rebuilt.
+const LAYOUT: &str = "+blocks3";
 
 /// Documents mapped per write transaction while indexing.
 const BATCH: usize = 500;
@@ -396,6 +401,7 @@ impl ViewIndex {
         Self::delete_prefix(&mut w, ROWS, &self.sig)?;
         Self::delete_prefix(&mut w, IDS, &self.sig)?;
         Self::delete_prefix(&mut w, BLOCKS, &self.sig)?;
+        Self::delete_prefix(&mut w, GROUPS, &self.sig)?;
         w.delete(META, &self.sig)?;
         w.commit()?;
         Ok(())
@@ -683,6 +689,7 @@ fn blocks() -> lounge_storage::CountBlocks<'static> {
         prefix_len: 18,
         max: BLOCK_MAX,
         counted: &every,
+        groups: Some((GROUPS, GROUP_MAX)),
     }
 }
 
@@ -740,7 +747,7 @@ pub fn cleanup_with(db: &Database, live: &HashSet<[u8; 16]>) -> Result<usize, Er
     let legacy = !db.read_txn()?.is_empty(META)?;
     if legacy {
         let mut w = db.write_txn()?;
-        for t in [ROWS, IDS, BLOCKS, META] {
+        for t in [ROWS, IDS, BLOCKS, GROUPS, META] {
             ViewIndex::delete_prefix(&mut w, t, &[])?;
         }
         w.commit()?;

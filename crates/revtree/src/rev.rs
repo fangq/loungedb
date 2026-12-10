@@ -115,6 +115,35 @@ pub fn id_to_str(pos: u64, id: &RevId) -> String {
     }
 }
 
+impl Rev {
+    /// Appends the revision's text (as `Display` writes it), without the formatting machinery.
+    pub fn write_text(&self, out: &mut String) {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        let mut p = self.pos;
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (p % 10) as u8;
+            p /= 10;
+            if p == 0 {
+                break;
+            }
+        }
+        out.push_str(std::str::from_utf8(&digits[at..]).expect("digits are ASCII"));
+        out.push('-');
+        if self.pos != 0 && self.id.0.len() == 16 {
+            let mut buf = [0u8; 32];
+            for (i, &x) in self.id.0.iter().enumerate() {
+                buf[2 * i] = HEX[(x >> 4) as usize];
+                buf[2 * i + 1] = HEX[(x & 15) as usize];
+            }
+            out.push_str(std::str::from_utf8(&buf).expect("hex is ASCII"));
+        } else {
+            out.push_str(&String::from_utf8_lossy(&self.id.0));
+        }
+    }
+}
+
 impl fmt::Display for Rev {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.pos, f)?;
@@ -190,6 +219,26 @@ pub fn winner<V: Clone>(tree: &[Tree<RevId, V>], is_deleted: impl Fn(&V) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_text_is_display() {
+        for t in [
+            "0-0",
+            "1-917fa2381192822767f010b95b45325b",
+            "18446744073709551615-abc",
+            "10-x\"y",
+            "0-917fa2381192822767f010b95b45325b",
+        ] {
+            let r = Rev::parse(t).unwrap();
+            let mut s = String::from("pre");
+            r.write_text(&mut s);
+            assert_eq!(s, format!("pre{r}"));
+        }
+        let opaque = Rev::new(7, RevId::from_bytes(&[0xff, b'a']));
+        let mut s = String::new();
+        opaque.write_text(&mut s);
+        assert_eq!(s, opaque.to_string());
+    }
 
     #[test]
     fn parse_and_format() {

@@ -9,7 +9,7 @@ use axum::http::{header, HeaderValue, Method};
 use axum::response::Response;
 use lounge_changes::{parse_since_vec, SeqVec, SinceVec};
 use lounge_db::{ChangesStyle, OpenOptions};
-use lounge_jvalue::{JValue, Object};
+use lounge_jvalue::{write_json_str, JValue, Object};
 use tokio::sync::mpsc;
 
 use crate::couch::{Couch, DbHandle};
@@ -347,31 +347,43 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
     } else {
         Vec::new().into_iter()
     };
+    let mut rev_text = String::new();
     for (seq, c) in found {
         let seq = seq.format();
-        let mut row = vec![
-            ("seq", s(&seq)),
-            ("id", s(&c.id)),
-            (
-                "changes",
-                JValue::Array(c.revs.iter().map(|r| obj(vec![("rev", s(r.to_string()))])).collect()),
-            ),
-        ];
-        if c.deleted {
-            row.push(("deleted", JValue::Bool(true)));
+        let doc = if a.include_docs {
+            docs.next().and_then(Result::ok)
+        } else {
+            None
+        };
+        let mut text = Vec::with_capacity(96 + seq.len() + c.id.len() + doc.as_ref().map_or(0, Vec::len));
+        text.extend_from_slice(b"{\"seq\":");
+        write_json_str(&seq, &mut text);
+        text.extend_from_slice(b",\"id\":");
+        write_json_str(&c.id, &mut text);
+        text.extend_from_slice(b",\"changes\":[");
+        for (i, r) in c.revs.iter().enumerate() {
+            if i > 0 {
+                text.push(b',');
+            }
+            text.extend_from_slice(b"{\"rev\":");
+            rev_text.clear();
+            r.write_text(&mut rev_text);
+            write_json_str(&rev_text, &mut text);
+            text.push(b'}');
         }
-        let mut text = Vec::with_capacity(128);
-        obj(row).write_json(&mut text);
+        text.push(b']');
+        if c.deleted {
+            text.extend_from_slice(b",\"deleted\":true");
+        }
         if a.include_docs {
             // the document's text goes in as it was read
-            text.pop();
             text.extend_from_slice(b",\"doc\":");
-            match docs.next().and_then(Result::ok) {
+            match doc {
                 Some(d) => text.extend_from_slice(&d),
                 None => text.extend_from_slice(b"null"),
             }
-            text.push(b'}');
         }
+        text.push(b'}');
         rows.push((seq, String::from_utf8(text).expect("JSON text is UTF-8")));
     }
     let pending = if a.descending {

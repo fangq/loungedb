@@ -7,6 +7,11 @@
 //! (u64 BE). Adding an entry counts it in its block (which splits in two above `max`);
 //! removing one uncounts it (an emptied block goes, but a sequence's first). Only the entries
 //! `counted` accepts by value are counted (all of them, or the live documents of `by_id`).
+//!
+//! With `groups`, a second level sums runs of blocks the same way (key = the first key a
+//! group covers, value = its count and its number of blocks, u64 BE each; a group splits in
+//! two above its maximum of blocks), so a rank reads O(n/(B·G) + G + B) entries rather than
+//! O(n/B + B). A block belongs to the group its start falls in.
 
 use std::ops::Bound;
 
@@ -19,6 +24,19 @@ pub struct CountBlocks<'a> {
     pub prefix_len: usize,
     pub max: u64,
     pub counted: &'a dyn Fn(&[u8]) -> bool,
+    /// The second level: its table, and the most blocks a group holds.
+    pub groups: Option<(Table, u64)>,
+}
+
+fn group_value(sum: u64, blocks: u64) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&sum.to_be_bytes());
+    b[8..].copy_from_slice(&blocks.to_be_bytes());
+    b
+}
+
+fn group_of_value(v: &[u8]) -> (u64, u64) {
+    (u64_of(v.get(..8).unwrap_or(&[])), u64_of(v.get(8..16).unwrap_or(&[])))
 }
 
 fn u64_of(v: &[u8]) -> u64 {
@@ -46,6 +64,92 @@ impl CountBlocks<'_> {
         Ok(found)
     }
 
+    /// The group a block start falls in: its start, count and number of blocks.
+    fn group_of(&self, r: &(impl Reader + ?Sized), key: &[u8]) -> Result<Option<(Vec<u8>, u64, u64)>> {
+        let Some((groups, _)) = self.groups else {
+            return Ok(None);
+        };
+        let mut found = None;
+        r.scan(
+            groups,
+            Bound::Included(self.prefix(key)),
+            Bound::Included(key),
+            true,
+            &mut |k, v| {
+                let (sum, blocks) = group_of_value(v);
+                found = Some((k.to_vec(), sum, blocks));
+                false
+            },
+        )?;
+        Ok(found)
+    }
+
+    /// Writes a block's count (`new`; None removes it) over its `old` one, keeping its
+    /// group's sums in step; a group of too many blocks is cut, from the blocks as they now
+    /// stand, into groups of half as many.
+    fn set_block(&self, w: &mut dyn Write, key: &[u8], old: Option<u64>, new: Option<u64>) -> Result<()> {
+        match new {
+            Some(n) => w.put(self.blocks, key, &n.to_be_bytes())?,
+            None if old.is_some() => {
+                w.delete(self.blocks, key)?;
+            }
+            None => {}
+        }
+        let Some((groups, gmax)) = self.groups else {
+            return Ok(());
+        };
+        let d_sum = i128::from(new.unwrap_or(0)) - i128::from(old.unwrap_or(0));
+        let d_blocks = i64::from(new.is_some()) - i64::from(old.is_some());
+        if d_sum == 0 && d_blocks == 0 {
+            return Ok(());
+        }
+        let (g, sum, blocks) = self
+            .group_of(w, key)?
+            .unwrap_or_else(|| (self.prefix(key).to_vec(), 0, 0));
+        let sum = (i128::from(sum) + d_sum).max(0) as u64;
+        let blocks = (blocks as i64 + d_blocks).max(0) as u64;
+        if blocks == 0 && g.len() > self.prefix_len {
+            w.delete(groups, &g)?;
+            return Ok(());
+        }
+        if blocks <= gmax {
+            return w.put(groups, &g, &group_value(sum, blocks));
+        }
+        // the group's blocks, up to the next group (or the sequence's end), in runs
+        let mut next = None;
+        let seq_end = self.sequence_end(&g);
+        w.scan(
+            groups,
+            Bound::Excluded(&g),
+            seq_end.as_ref().map(Vec::as_slice),
+            false,
+            &mut |k, _| {
+                next = Some(k.to_vec());
+                false
+            },
+        )?;
+        let hi = match &next {
+            Some(n) => Bound::Excluded(n.as_slice()),
+            None => seq_end.as_ref().map(Vec::as_slice),
+        };
+        let fill = (gmax / 2).max(1);
+        let mut cuts: Vec<(Vec<u8>, u64, u64)> = vec![(g.clone(), 0, 0)];
+        w.scan(self.blocks, Bound::Included(&g), hi, false, &mut |k, v| {
+            let last = cuts.last_mut().expect("one at least");
+            if last.2 < fill {
+                last.1 += u64_of(v);
+                last.2 += 1;
+            } else {
+                cuts.push((k.to_vec(), u64_of(v), 1));
+            }
+            true
+        })?;
+        for (k, sum, blocks) in cuts {
+            w.put(groups, &k, &group_value(sum, blocks))?;
+        }
+        Ok(())
+    }
+
     /// The end of a key's sequence in the items table.
     fn sequence_end(&self, key: &[u8]) -> Bound<Vec<u8>> {
         if self.prefix_len == 0 {
@@ -58,10 +162,12 @@ impl CountBlocks<'_> {
 
     /// Counts an entry just put in the items table.
     pub fn add(&self, w: &mut dyn Write, key: &[u8]) -> Result<()> {
-        let (start, n) = self.block_of(w, key)?.unwrap_or_else(|| (self.prefix(key).to_vec(), 0));
+        let found = self.block_of(w, key)?;
+        let old = found.as_ref().map(|(_, n)| *n);
+        let (start, n) = found.unwrap_or_else(|| (self.prefix(key).to_vec(), 0));
         let n = n + 1;
         if n <= self.max {
-            return w.put(self.blocks, &start, &n.to_be_bytes());
+            return self.set_block(w, &start, old, Some(n));
         }
         // the second half starts at the counted entry after the first half
         let half = n / 2;
@@ -86,10 +192,10 @@ impl CountBlocks<'_> {
         )?;
         match mid {
             Some(m) => {
-                w.put(self.blocks, &start, &half.to_be_bytes())?;
-                w.put(self.blocks, &m, &(n - half).to_be_bytes())
+                self.set_block(w, &start, old, Some(half))?;
+                self.set_block(w, &m, None, Some(n - half))
             }
-            None => w.put(self.blocks, &start, &n.to_be_bytes()),
+            None => self.set_block(w, &start, old, Some(n)),
         }
     }
 
@@ -128,20 +234,17 @@ impl CountBlocks<'_> {
                     next.as_deref().is_none_or(|nx| k.as_slice() < nx) && self.prefix(k) == self.prefix(&start)
                 })
                 .count();
-            let n = n.saturating_sub((j - i) as u64);
-            if n == 0 && start.len() > self.prefix_len {
-                w.delete(self.blocks, &start)?;
-            } else {
-                w.put(self.blocks, &start, &n.to_be_bytes())?;
-            }
+            let left = n.saturating_sub((j - i) as u64);
+            let new = (left > 0 || start.len() <= self.prefix_len).then_some(left);
+            self.set_block(w, &start, Some(n), new)?;
             i = j.max(i + 1);
         }
         added.sort_unstable();
         let mut i = 0;
         while i < added.len() {
-            let (start, n) = self
-                .block_of(w, &added[i])?
-                .unwrap_or_else(|| (self.prefix(&added[i]).to_vec(), 0));
+            let found = self.block_of(w, &added[i])?;
+            let old = found.as_ref().map(|(_, n)| *n);
+            let (start, n) = found.unwrap_or_else(|| (self.prefix(&added[i]).to_vec(), 0));
             let next = self.next_block(w, &start)?;
             let j = i + added[i..]
                 .iter()
@@ -150,7 +253,7 @@ impl CountBlocks<'_> {
                 })
                 .count();
             let j = j.max(i + 1);
-            self.put_split(w, start, n + (j - i) as u64, next.as_deref())?;
+            self.put_split(w, start, old, n + (j - i) as u64, next.as_deref())?;
             i = j;
         }
         Ok(())
@@ -158,9 +261,9 @@ impl CountBlocks<'_> {
 
     /// Writes a block of `n` entries; one of more than `max` is cut, in one pass over its
     /// entries, into blocks of `max / 2` (the first still at `start`).
-    fn put_split(&self, w: &mut dyn Write, start: Vec<u8>, n: u64, end: Option<&[u8]>) -> Result<()> {
+    fn put_split(&self, w: &mut dyn Write, start: Vec<u8>, old: Option<u64>, n: u64, end: Option<&[u8]>) -> Result<()> {
         if n <= self.max {
-            return w.put(self.blocks, &start, &n.to_be_bytes());
+            return self.set_block(w, &start, old, Some(n));
         }
         let fill = (self.max / 2).max(1);
         let seq_end = self.sequence_end(&start);
@@ -181,8 +284,8 @@ impl CountBlocks<'_> {
             }
             true
         })?;
-        for (k, c) in cuts {
-            w.put(self.blocks, &k, &c.to_be_bytes())?;
+        for (i, (k, c)) in cuts.into_iter().enumerate() {
+            self.set_block(w, &k, if i == 0 { old } else { None }, Some(c))?;
         }
         Ok(())
     }
@@ -192,13 +295,9 @@ impl CountBlocks<'_> {
         let Some((start, n)) = self.block_of(w, key)? else {
             return Ok(());
         };
-        let n = n.saturating_sub(1);
-        if n == 0 && start.len() > self.prefix_len {
-            w.delete(self.blocks, &start)?;
-            Ok(())
-        } else {
-            w.put(self.blocks, &start, &n.to_be_bytes())
-        }
+        let left = n.saturating_sub(1);
+        let new = (left > 0 || start.len() <= self.prefix_len).then_some(left);
+        self.set_block(w, &start, Some(n), new)
     }
 
     /// How many counted entries of the key's sequence sort before `key` (or up to it, when
@@ -208,9 +307,27 @@ impl CountBlocks<'_> {
             return Ok(None);
         };
         let mut n = 0u64;
+        // the groups before the block's, then the blocks of its group before it
+        let from = match self.group_of(r, &start)? {
+            Some((g, _, _)) => {
+                let groups = self.groups.expect("a group found").0;
+                r.scan(
+                    groups,
+                    Bound::Included(self.prefix(key)),
+                    Bound::Excluded(&g),
+                    false,
+                    &mut |_, v| {
+                        n += group_of_value(v).0;
+                        true
+                    },
+                )?;
+                g
+            }
+            None => self.prefix(key).to_vec(),
+        };
         r.scan(
             self.blocks,
-            Bound::Included(self.prefix(key)),
+            Bound::Included(&from),
             Bound::Excluded(&start),
             false,
             &mut |_, v| {
@@ -256,6 +373,19 @@ impl CountBlocks<'_> {
         for k in old {
             w.delete(self.blocks, &k)?;
         }
+        if let Some((groups, _)) = self.groups {
+            let mut old = Vec::new();
+            w.scan(groups, Bound::Included(within), Bound::Unbounded, false, &mut |k, _| {
+                if !k.starts_with(within) {
+                    return false;
+                }
+                old.push(k.to_vec());
+                true
+            })?;
+            for k in old {
+                w.delete(groups, &k)?;
+            }
+        }
         // blocks of max/2, each sequence's first at its prefix
         let fill = (self.max / 2).max(1);
         let mut out: Vec<(Vec<u8>, u64)> = Vec::new();
@@ -280,8 +410,25 @@ impl CountBlocks<'_> {
                 true
             },
         )?;
-        for (k, n) in out {
-            w.put(self.blocks, &k, &n.to_be_bytes())?;
+        for (k, n) in &out {
+            w.put(self.blocks, k, &n.to_be_bytes())?;
+        }
+        // groups of half the most blocks, each sequence's first at its first block (its prefix)
+        if let Some((groups, gmax)) = self.groups {
+            let fill = (gmax / 2).max(1);
+            let mut runs: Vec<(Vec<u8>, u64, u64)> = Vec::new();
+            for (k, n) in out {
+                match runs.last_mut() {
+                    Some((g, sum, blocks)) if self.prefix(g) == self.prefix(&k) && *blocks < fill => {
+                        *sum += n;
+                        *blocks += 1;
+                    }
+                    _ => runs.push((k, n, 1)),
+                }
+            }
+            for (k, sum, blocks) in runs {
+                w.put(groups, &k, &group_value(sum, blocks))?;
+            }
         }
         Ok(())
     }
@@ -294,6 +441,34 @@ mod tests {
 
     const ITEMS: Table = Table("items");
     const BLOCKS: Table = Table("blocks");
+    const GROUPS: Table = Table("groups");
+
+    /// Each group sums the blocks that start in it.
+    fn check_groups(r: &(impl Reader + ?Sized), cb: &CountBlocks<'_>) {
+        let Some((groups, gmax)) = cb.groups else { return };
+        let mut gs: Vec<(Vec<u8>, u64, u64)> = Vec::new();
+        r.scan(groups, Bound::Unbounded, Bound::Unbounded, false, &mut |k, v| {
+            let (sum, blocks) = group_of_value(v);
+            gs.push((k.to_vec(), sum, blocks));
+            true
+        })
+        .unwrap();
+        let mut want: Vec<(u64, u64)> = vec![(0, 0); gs.len()];
+        r.scan(cb.blocks, Bound::Unbounded, Bound::Unbounded, false, &mut |k, v| {
+            let i = gs
+                .iter()
+                .rposition(|(g, _, _)| g.as_slice() <= k && cb.prefix(g) == cb.prefix(k))
+                .expect("every block in a group");
+            want[i].0 += u64_of(v);
+            want[i].1 += 1;
+            true
+        })
+        .unwrap();
+        for ((g, sum, blocks), (ws, wb)) in gs.iter().zip(want) {
+            assert_eq!((*sum, *blocks), (ws, wb), "group {g:?}");
+            assert!(*blocks <= gmax, "group {g:?} holds {blocks} blocks");
+        }
+    }
 
     fn brute(s: &Store, key: &[u8], inclusive: bool, prefix_len: usize) -> u64 {
         let r = s.read().unwrap();
@@ -312,7 +487,10 @@ mod tests {
     #[test]
     fn ranks_match_counting() {
         let counted = |v: &[u8]| v == b"y";
-        for prefix_len in [0usize, 1] {
+        for (prefix_len, groups) in [0usize, 1]
+            .into_iter()
+            .flat_map(|p| [(p, None), (p, Some((GROUPS, 3)))])
+        {
             let s = Store::in_memory().unwrap();
             let cb = CountBlocks {
                 blocks: BLOCKS,
@@ -320,6 +498,7 @@ mod tests {
                 prefix_len,
                 max: 8,
                 counted: &counted,
+                groups,
             };
             let key = |i: u32| {
                 let mut k = vec![(i % 2) as u8];
@@ -338,6 +517,7 @@ mod tests {
             w.commit().unwrap();
             let check = |s: &Store| {
                 let r = s.read().unwrap();
+                check_groups(&r, &cb);
                 for i in (0..1000u32).step_by(37) {
                     for p in [0u8, 1] {
                         let mut k = vec![p];
@@ -373,6 +553,7 @@ mod tests {
             let mut w = s.write().unwrap();
             let empty = CountBlocks {
                 blocks: Table("none"),
+                groups: groups.map(|_| (Table("none2"), 3)),
                 ..cb
             };
             empty.remove(&mut w, b"\x00abc").unwrap();
@@ -383,7 +564,10 @@ mod tests {
     #[test]
     fn batches_match_counting() {
         let counted = |v: &[u8]| v == b"y";
-        for prefix_len in [0usize, 1] {
+        for (prefix_len, groups) in [0usize, 1]
+            .into_iter()
+            .flat_map(|p| [(p, None), (p, Some((GROUPS, 3)))])
+        {
             let s = Store::in_memory().unwrap();
             let cb = CountBlocks {
                 blocks: BLOCKS,
@@ -391,6 +575,7 @@ mod tests {
                 prefix_len,
                 max: 8,
                 counted: &counted,
+                groups,
             };
             let key = |i: u32| {
                 let mut k = vec![(i % 2) as u8];
@@ -428,6 +613,7 @@ mod tests {
                 cb.apply(&mut w, removed, added).unwrap();
                 w.commit().unwrap();
                 let r = s.read().unwrap();
+                check_groups(&r, &cb);
                 for i in (0..5000u32).step_by(97) {
                     for p in [0u8, 1] {
                         let mut k = vec![p];

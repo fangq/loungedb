@@ -150,6 +150,12 @@ impl FullDocInfo {
     /// without building the tree: its last revision. None when the tree branches (or there
     /// is more than one), for [`FullDocInfo::decode`] to answer.
     pub fn peek_winner(b: &[u8]) -> Result<Option<(Rev, bool)>, Error> {
+        Ok(Self::peek_last(b)?.map(|(rev, deleted)| (rev, deleted == Some(true))))
+    }
+
+    /// [`FullDocInfo::peek_winner`], with whether its body is stored: `Some(deleted)` for
+    /// a leaf, None for a revision known only by its id.
+    pub fn peek_last(b: &[u8]) -> Result<Option<(Rev, Option<bool>)>, Error> {
         let mut r = ByteReader { b, at: 0 };
         if r.byte()? != 1 {
             return Err(Error::Corrupt("unknown doc info version".into()));
@@ -166,11 +172,11 @@ impl FullDocInfo {
             r.bytes(len)?;
             let key = start..start + len;
             let deleted = match r.byte()? {
-                0 => false,
+                0 => None,
                 t @ (1 | 2) => {
                     r.varint()?;
                     r.varint()?;
-                    t == 2
+                    Some(t == 2)
                 }
                 _ => return Err(Error::Corrupt("bad revision value tag".into())),
             };

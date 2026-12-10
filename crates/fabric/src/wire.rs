@@ -514,7 +514,6 @@ pub fn change(c: &Change) -> JValue {
         ("id", s(&c.id)),
         ("revs", revs_list(&c.revs)),
         ("deleted", b(c.deleted)),
-        ("info", info(&c.info)),
     ])
 }
 
@@ -524,7 +523,6 @@ pub fn change_of(v: &JValue) -> R<Change> {
         id: get_str(v, "id")?,
         revs: revs_list_of(get(v, "revs")?)?,
         deleted: get_bool(v, "deleted")?,
-        info: info_of(get(v, "info")?)?,
     })
 }
 

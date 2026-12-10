@@ -90,7 +90,24 @@ pub struct Change {
     pub revs: Vec<Rev>,
     /// The winner is deleted.
     pub deleted: bool,
-    pub info: FullDocInfo,
+}
+
+/// A change's revisions (the winner first) and whether the winner is deleted; read from
+/// the encoding when the tree is one unbranched path.
+fn change_revs(r: &(impl Reader + ?Sized), id: &str, style: ChangesStyle) -> Result<Option<(Vec<Rev>, bool)>, Error> {
+    let Some(b) = r.get(BY_ID, id.as_bytes())? else {
+        return Ok(None);
+    };
+    if let Some((rev, Some(deleted))) = FullDocInfo::peek_last(&b)? {
+        return Ok(Some((vec![rev], deleted)));
+    }
+    let leaves = FullDocInfo::decode(id, &b)?.leaves();
+    let deleted = leaves.first().is_some_and(|l| l.deleted);
+    let revs = match style {
+        ChangesStyle::MainOnly => leaves.into_iter().take(1).map(|l| l.rev).collect(),
+        ChangesStyle::AllDocs => leaves.into_iter().map(|l| l.rev).collect(),
+    };
+    Ok(Some((revs, deleted)))
 }
 
 /// Which revisions `open_revs` reads.
@@ -151,7 +168,7 @@ impl Database {
                 Bound::Excluded(k) => rank(k, true)?,
             }
         };
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(q.limit.map_or(64, |l| l.min(1000) as usize));
         let mut infos = Vec::new();
         let mut skip = q.skip;
         let limit = q.limit.unwrap_or(u64::MAX);
@@ -366,8 +383,8 @@ impl Database {
             &mut |k, v| {
                 let seq = u64::from_be_bytes(k.try_into().unwrap_or([0; 8]));
                 let id = String::from_utf8_lossy(v).into_owned();
-                let info = match load_info(&r, &id) {
-                    Ok(Some(i)) => i,
+                let (revs, deleted) = match change_revs(&r, &id, style) {
+                    Ok(Some(found)) => found,
                     Ok(None) => {
                         err = Some(Error::Corrupt(format!("by_seq lists {id}, by_id does not")));
                         return false;
@@ -377,19 +394,7 @@ impl Database {
                         return false;
                     }
                 };
-                let leaves = info.leaves();
-                let deleted = leaves.first().is_some_and(|l| l.deleted);
-                let revs = match style {
-                    ChangesStyle::MainOnly => leaves.into_iter().take(1).map(|l| l.rev).collect(),
-                    ChangesStyle::AllDocs => leaves.into_iter().map(|l| l.rev).collect(),
-                };
-                f(Change {
-                    seq,
-                    id,
-                    revs,
-                    deleted,
-                    info,
-                })
+                f(Change { seq, id, revs, deleted })
             },
         )?;
         if let Some(e) = err {

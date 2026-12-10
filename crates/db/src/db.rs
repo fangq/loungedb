@@ -46,10 +46,19 @@ const REVS_LIMIT: &[u8] = b"revs_limit";
 pub(crate) const ID_BLOCKS: Table = Table("id_blocks");
 /// Count blocks over `by_seq` (every entry): how many changes come after a sequence.
 pub(crate) const SEQ_BLOCKS: Table = Table("seq_blocks");
-/// Set once the seq blocks are kept (databases made before them get them on open).
+/// The groups of the id blocks, and of the seq blocks.
+pub(crate) const ID_GROUPS: Table = Table("id_groups");
+pub(crate) const SEQ_GROUPS: Table = Table("seq_groups");
+/// Set (to [`BLOCKS_LAYOUT`]) once the seq blocks are kept as they are now: databases made
+/// before them, or before their groups, get them on open.
 const SEQ_BLOCKS_KEPT: &[u8] = b"seq_blocks";
-/// Set once the id blocks are kept (files made before them get theirs when opened).
+/// The same for the id blocks.
 const ID_BLOCKS_KEPT: &[u8] = b"id_blocks";
+/// 1: blocks; 2: blocks in groups.
+const BLOCKS_LAYOUT: &[u8] = &[2];
+/// Most counted entries of a block, and most blocks of a group.
+const BLOCK_MAX: u64 = 128;
+const GROUP_MAX: u64 = 64;
 
 fn live(v: &[u8]) -> bool {
     matches!(FullDocInfo::peek_deleted(v), Ok(false))
@@ -61,8 +70,9 @@ pub(crate) fn id_blocks() -> lounge_storage::CountBlocks<'static> {
         blocks: ID_BLOCKS,
         items: BY_ID,
         prefix_len: 0,
-        max: 512,
+        max: BLOCK_MAX,
         counted: &live,
+        groups: Some((ID_GROUPS, GROUP_MAX)),
     }
 }
 
@@ -76,8 +86,9 @@ pub(crate) fn seq_blocks() -> lounge_storage::CountBlocks<'static> {
         blocks: SEQ_BLOCKS,
         items: BY_SEQ,
         prefix_len: 0,
-        max: 512,
+        max: BLOCK_MAX,
         counted: &any,
+        groups: Some((SEQ_GROUPS, GROUP_MAX)),
     }
 }
 
@@ -313,16 +324,16 @@ impl Database {
 
     fn with_store(name: &str, store: Store, path: Option<std::path::PathBuf>) -> Result<Database, Error> {
         static INSTANCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        if store.read()?.get(META, ID_BLOCKS_KEPT)?.is_none() {
+        if store.read()?.get(META, ID_BLOCKS_KEPT)?.as_deref() != Some(BLOCKS_LAYOUT) {
             let mut w = store.write()?;
             id_blocks().rebuild(&mut w)?;
-            w.put(META, ID_BLOCKS_KEPT, &[1])?;
+            w.put(META, ID_BLOCKS_KEPT, BLOCKS_LAYOUT)?;
             w.commit()?;
         }
-        if store.read()?.get(META, SEQ_BLOCKS_KEPT)?.is_none() {
+        if store.read()?.get(META, SEQ_BLOCKS_KEPT)?.as_deref() != Some(BLOCKS_LAYOUT) {
             let mut w = store.write()?;
             seq_blocks().rebuild(&mut w)?;
-            w.put(META, SEQ_BLOCKS_KEPT, &[1])?;
+            w.put(META, SEQ_BLOCKS_KEPT, BLOCKS_LAYOUT)?;
             w.commit()?;
         }
         Ok(Database {
@@ -707,7 +718,22 @@ pub struct DocText {
 /// N-D arrays, array data stored apart), opened with none of the members that need its
 /// history, is written straight from its stored bytes.
 pub(crate) fn open_doc_text_in(r: &(impl Reader + ?Sized), id: &str, o: &OpenOptions) -> Result<DocText, Error> {
-    let info = load_info(r, id)?.ok_or(Error::NotFound("missing"))?;
+    let b = r.get(BY_ID, id.as_bytes())?.ok_or(Error::NotFound("missing"))?;
+    // one unbranched path, its last revision asked for (or the winner), with nothing that
+    // needs the path: the tree is not built
+    if !o.revs && !o.revs_info && !o.local_seq && !o.binary {
+        if let Some((last, Some(deleted))) = FullDocInfo::peek_last(&b)? {
+            if o.rev.as_ref().is_none_or(|r| *r == last) {
+                if o.rev.is_none() && deleted {
+                    return Err(Error::NotFound("deleted"));
+                }
+                if let Some(json) = body_text(r, id, &last, deleted, None)? {
+                    return Ok(DocText { json, rev: last });
+                }
+            }
+        }
+    }
+    let info = FullDocInfo::decode(id, &b)?;
     let rev = chosen_rev(&info, o)?;
     let json = rev_text(r, &info, &rev, o)?.ok_or(Error::NotFound("missing"))?;
     Ok(DocText { json, rev })
@@ -750,7 +776,18 @@ fn doc_text(r: &(impl Reader + ?Sized), info: &FullDocInfo, rev: &Rev, revs: boo
     let RevValue::Leaf(leaf) = &path[0].1 else {
         return Ok(None);
     };
-    let Some(bytes) = r.get(BODIES, &body_key(&info.id, rev))? else {
+    body_text(r, &info.id, rev, leaf.deleted, revs.then_some(&path[..]))
+}
+
+/// [`doc_text`] of a leaf: its revisions listed (as `_revisions`) when `path` is given.
+fn body_text(
+    r: &(impl Reader + ?Sized),
+    id: &str,
+    rev: &Rev,
+    deleted: bool,
+    path: Option<&[(RevId, RevValue)]>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some(bytes) = r.get(BODIES, &body_key(id, rev))? else {
         return Ok(None);
     };
     let Some(fields) = StoredBody::fields_without_atts(&bytes)? else {
@@ -759,7 +796,7 @@ fn doc_text(r: &(impl Reader + ?Sized), info: &FullDocInfo, rev: &Rev, revs: boo
     use std::fmt::Write as _;
     let mut out = Vec::with_capacity(fields.len() * 2 + 64);
     out.extend_from_slice(b"{\"_id\":");
-    lounge_jvalue::write_json_str(&info.id, &mut out);
+    lounge_jvalue::write_json_str(id, &mut out);
     out.extend_from_slice(b",\"_rev\":");
     let mut text = String::new();
     let _ = write!(text, "{rev}");
@@ -771,10 +808,10 @@ fn doc_text(r: &(impl Reader + ?Sized), info: &FullDocInfo, rev: &Rev, revs: boo
         Some(0) => out.truncate(at),
         Some(_) => {}
     }
-    if leaf.deleted {
+    if deleted {
         out.extend_from_slice(b",\"_deleted\":true");
     }
-    if revs {
+    if let Some(path) = path {
         // as doc_json lists them: no more than revs_limit
         let limit = r.get(META, REVS_LIMIT)?.map_or(DEFAULT_REVS_LIMIT, |v| u64_be(Some(v))) as usize;
         let _ = write!(Utf8Out(&mut out), ",\"_revisions\":{{\"start\":{},\"ids\":[", rev.pos);

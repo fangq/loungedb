@@ -85,7 +85,23 @@ pub fn f16_to_f32(h: u16) -> f32 {
 /// A single-precision number as the `f64` of its shortest decimal text (0.1f32 -> 0.1).
 pub fn f32_to_f64_shortest(f: f32) -> f64 {
     if f.is_finite() {
-        f.to_string().parse().unwrap_or(f as f64)
+        let wide = f as f64;
+        // a whole number below 2^24 is its own shortest text
+        if wide.fract() == 0.0 && wide.abs() < 16_777_216.0 {
+            return wide;
+        }
+        // the shortest text, written without allocating
+        use std::io::Write as _;
+        let mut buf = [0u8; 64];
+        let mut at = &mut buf[..];
+        if write!(at, "{f}").is_err() {
+            return wide;
+        }
+        let n = 64 - at.len();
+        std::str::from_utf8(&buf[..n])
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(wide)
     } else {
         f as f64
     }
@@ -439,6 +455,19 @@ fn fmt_int(b: &mut [u8; 40], v: i128) -> &[u8] {
     &b[i..]
 }
 
+/// The bytes a JSON string escapes: controls, '"' and '\\'.
+const ESCAPED: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut c = 0;
+    while c < 0x20 {
+        t[c] = true;
+        c += 1;
+    }
+    t[b'"' as usize] = true;
+    t[b'\\' as usize] = true;
+    t
+};
+
 /// A JSON string as serde_json escapes it: `"`, `\\` and control characters (`\b \f \n \r \t`,
 /// others as `\u00XX`); everything else as is.
 pub fn write_json_str(s: &str, out: &mut Vec<u8>) {
@@ -446,8 +475,17 @@ pub fn write_json_str(s: &str, out: &mut Vec<u8>) {
     out.reserve(s.len() + 2);
     out.push(b'"');
     let bytes = s.as_bytes();
+    // most strings need no escapes: copied whole
+    let Some(first) = bytes.iter().position(|&c| ESCAPED[c as usize]) else {
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        return;
+    };
     let mut start = 0;
-    for (i, &c) in bytes.iter().enumerate() {
+    for (i, &c) in bytes.iter().enumerate().skip(first) {
+        if !ESCAPED[c as usize] {
+            continue;
+        }
         let esc: &[u8] = match c {
             b'"' => b"\\\"",
             b'\\' => b"\\\\",

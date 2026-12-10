@@ -111,6 +111,34 @@ fn offsets_follow_updates_deletions_and_purges() {
     drop(db);
     let db = Database::open("o", &path).unwrap();
     check(&db, &live);
+    // and a file with blocks but not their groups gets the groups
+    let groups = |db: &Database| {
+        let r = db.read_txn().unwrap();
+        let mut keys = Vec::new();
+        r.scan(
+            Table("id_groups"),
+            Bound::Unbounded,
+            Bound::Unbounded,
+            false,
+            &mut |k, _| {
+                keys.push(k.to_vec());
+                true
+            },
+        )
+        .unwrap();
+        keys
+    };
+    let mut w = db.write_txn().unwrap();
+    for k in groups(&db) {
+        w.delete(Table("id_groups"), &k).unwrap();
+    }
+    w.put(Table("meta"), b"id_blocks", &[1]).unwrap();
+    w.commit().unwrap();
+    assert!(groups(&db).is_empty());
+    drop(db);
+    let db = Database::open("o", &path).unwrap();
+    assert!(!groups(&db).is_empty(), "groups made on open");
+    check(&db, &live);
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }

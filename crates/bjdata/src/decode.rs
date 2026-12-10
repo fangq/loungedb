@@ -892,22 +892,23 @@ impl<'a> Reader<'a> {
 #[derive(Default)]
 struct Keys<'a> {
     len: usize,
-    few: Vec<&'a str>,
+    few: [&'a str; FEW_KEYS],
     many: std::collections::HashSet<&'a str>,
 }
+
+const FEW_KEYS: usize = 16;
 
 impl<'a> Keys<'a> {
     /// False when the key was seen before.
     fn insert(&mut self, k: &'a str) -> bool {
-        const FEW: usize = 32;
-        let new = if self.len < FEW {
-            !self.few.contains(&k) && {
-                self.few.push(k);
+        let new = if self.len < FEW_KEYS {
+            !self.few[..self.len].contains(&k) && {
+                self.few[self.len] = k;
                 true
             }
         } else {
             if self.many.is_empty() {
-                self.many.extend(self.few.drain(..));
+                self.many.extend(self.few.iter().copied());
             }
             self.many.insert(k)
         };
