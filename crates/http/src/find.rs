@@ -23,7 +23,6 @@ use md5::{Digest, Md5};
 
 use crate::couch::{Couch, DbHandle};
 use crate::util::{json, obj, s, ApiError, ApiResult, Req};
-use crate::views::view_error;
 
 fn mango_error(status: u16, error: &str, reason: impl Into<String>) -> ApiError {
     ApiError::new(status, error, reason)
@@ -923,7 +922,7 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                     ..Default::default()
                 };
                 update = Update::False;
-                let ViewResult::Map { rows, .. } = vi.query(h.one()?, &ix.name, &q).map_err(view_error)? else {
+                let ViewResult::Map { rows, .. } = crate::views::query(h, &vi, &ix.name, &q)? else {
                     break;
                 };
                 let n = rows.len() as u64;

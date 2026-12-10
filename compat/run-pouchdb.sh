@@ -6,6 +6,7 @@
 #   compat/run-pouchdb.sh integration       # one of them
 #   GREP='replication' compat/run-pouchdb.sh integration   # only matching tests
 #   POUCHDB_REF=master KEEP=1 compat/run-pouchdb.sh
+#   Q=4 compat/run-pouchdb.sh               # databases of 4 shards
 #
 # Needs Docker and network access the first time (the node image, a PouchDB clone and its
 # npm packages, cached in target/pouchdb). loungedb runs in a container on a private network,
@@ -37,7 +38,7 @@ mkdir -p "$W"
 # a fresh server per run, with CouchDB's docker defaults (an admin, admin-only new databases)
 docker rm -f "$LOUNGE" "$RUNNER" >/dev/null 2>&1 || true
 docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
-docker run -d --name "$LOUNGE" --network "$NET" --network-alias lounge \
+docker run -d --name "$LOUNGE" --network "$NET" --network-alias lounge -e LOUNGEDB_Q="${Q:-}" \
     -v "$ROOT/target/release/loungedb:/usr/local/bin/loungedb:ro" \
     --entrypoint /usr/local/bin/loungedb "$HOST_IMAGE" \
     --data /tmp/lounge-data --bind 0.0.0.0:5984 --admin admin:password ${LOUNGE_LOG:+--log} >/dev/null

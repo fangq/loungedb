@@ -27,9 +27,11 @@ async fn call(app: &axum::Router, method: &str, path: &str, body: Option<Value>)
     (s, serde_json::from_str(&t).unwrap_or(Value::Null))
 }
 
+/// One shard: these tests read the feed's order and pass integer sequences (a database of
+/// several shards has its own tests).
 async fn setup() -> axum::Router {
     let app = router(Couch::in_memory());
-    call(&app, "PUT", "/db", None).await;
+    call(&app, "PUT", "/db?q=1", None).await;
     let docs: Vec<Value> = (0..3).map(|i| json!({"_id": format!("d{i}"), "n": i})).collect();
     call(&app, "POST", "/db/_bulk_docs", Some(json!({ "docs": docs }))).await;
     app

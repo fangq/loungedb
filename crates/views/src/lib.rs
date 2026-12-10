@@ -7,10 +7,14 @@ pub mod files;
 pub mod index;
 pub mod query;
 pub mod reduce;
+pub mod shards;
 
 mod ddoc;
 pub use ddoc::validate_ddoc;
-pub use index::{cleanup, field_path, field_value, info, live_signatures, push_doc_id, Map, Meta, ViewDef, ViewIndex};
+pub use index::{
+    cleanup, cleanup_with, field_path, field_value, info, info_shards, live_signatures, push_doc_id, Map, Meta,
+    ViewDef, ViewIndex,
+};
 pub use query::{result_json, Row, Update, ViewQuery, ViewResult};
 pub use reduce::Reduce;
 

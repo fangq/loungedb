@@ -304,7 +304,10 @@ async fn changes_filters() {
         Some(json!({"selector": {"city": "austin"}})),
     )
     .await;
-    assert_eq!(ids(&v), ["bob", "erin"]);
+    // (a feed of several shards lists them shard by shard)
+    let mut got = ids(&v);
+    got.sort();
+    assert_eq!(got, ["bob", "erin"]);
     call(
         &app,
         "PUT",

@@ -90,6 +90,9 @@ side's replicator: passing (`compat/run-interop.sh`).
 loungedb as PouchDB's CI runs them against CouchDB (`SERVER=couchdb-master`, Node): all pass,
 integration 1933 tests, find 340, mapreduce 209 (the pending ones are pending upstream).
 
+Both suites also run on databases of 4 shards (`Q=4`, docs/clustering.md step 1): the same
+results.
+
 Left out on purpose (`compat/skip-loungedb.elixir`): clustering, resharding and partitions;
 CoffeeScript and Erlang views and filters; show, list and rewrite functions;
 `_index_info`; tests that read CouchDB internals (Erlang-encoded sequences,

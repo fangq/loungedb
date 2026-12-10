@@ -69,22 +69,13 @@ pub struct DbHandle {
     /// The database, of one shard or several.
     pub db: lounge_fabric::Db,
     pub notifier: Notifier,
+    /// A `_compact` runs (`compact_running` in the database's info).
+    pub(crate) compacting: std::sync::atomic::AtomicBool,
     name: String,
     couch: std::sync::Weak<Couch>,
 }
 
 impl DbHandle {
-    /// The database's one shard, for what does not span shards yet (views, `_find`).
-    pub(crate) fn one(&self) -> Result<&Database, ApiError> {
-        self.db.single_shard().ok_or_else(|| {
-            ApiError::new(
-                501,
-                "not_implemented",
-                "views and _find on a database of several shards are not supported yet",
-            )
-        })
-    }
-
     /// The server this database belongs to, while it runs.
     pub(crate) fn server(&self) -> Option<Arc<Couch>> {
         self.couch.upgrade()
@@ -126,6 +117,8 @@ pub struct Couch {
     pub(crate) db_events: Arc<crate::db_updates::Events>,
     /// `_stats` and `_prometheus`.
     pub(crate) stats: crate::stats::Stats,
+    /// The shard map (`_dbs`), opened on first use.
+    pub(crate) shard_dbs: std::sync::OnceLock<Database>,
     started: std::time::Instant,
 }
 
@@ -152,7 +145,7 @@ pub fn validate_db_name(name: &str) -> Result<(), ApiError> {
 }
 
 /// A database name as a file name: characters other than a-z 0-9 _ - as %XX.
-fn file_name(db: &str) -> String {
+pub(crate) fn file_name(db: &str) -> String {
     let mut out = String::with_capacity(db.len() + 5);
     for c in db.bytes() {
         if c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-' {
@@ -191,6 +184,7 @@ impl Couch {
             node_config: crate::node::NodeConfig::new(),
             db_events: Default::default(),
             stats: Default::default(),
+            shard_dbs: Default::default(),
             started: std::time::Instant::now(),
         };
         // kept in the data directory, so they survive restarts
@@ -291,11 +285,12 @@ impl Couch {
         self.dbs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn handle(&self, name: &str, db: Database) -> Result<Arc<DbHandle>, ApiError> {
+    fn handle(&self, name: &str, db: lounge_fabric::Db) -> Result<Arc<DbHandle>, ApiError> {
         let seq = db.info()?.update_seq;
         Ok(Arc::new(DbHandle {
-            db: lounge_fabric::Db::single(db),
+            db,
             notifier: Notifier::new(seq),
+            compacting: Default::default(),
             name: name.into(),
             couch: self.me.clone(),
         }))
@@ -314,19 +309,42 @@ impl Couch {
         }
         match self.path_of(name) {
             Some(p) if p.is_file() => {
-                let h = self.handle(name, Database::open(name, &p)?)?;
+                let h = self.handle(name, lounge_fabric::Db::single(Database::open(name, &p)?))?;
                 dbs.insert(name.into(), h.clone());
                 Ok(h)
             }
-            _ => Err(ApiError::new(404, "not_found", "Database does not exist.")),
+            _ => match self.shard_map(name)? {
+                Some(map) => {
+                    let h = self.handle(name, self.open_shards(name, &map)?)?;
+                    dbs.insert(name.into(), h.clone());
+                    Ok(h)
+                }
+                None => Err(ApiError::new(404, "not_found", "Database does not exist.")),
+            },
         }
     }
 
-    /// Creates a database; `file_exists` when it already does.
+    /// Creates a database (of `[cluster] q` shards, else `LOUNGEDB_Q`, else 1);
+    /// `file_exists` when it already does.
     pub fn create_db(&self, name: &str) -> Result<Arc<DbHandle>, ApiError> {
+        self.create_db_q(name, None)
+    }
+
+    /// Creates a database of `q` shards (`PUT /db?q=..`), or the default.
+    pub fn create_db_q(&self, name: &str, q: Option<usize>) -> Result<Arc<DbHandle>, ApiError> {
         validate_db_name(name)?;
+        let q = q
+            .or_else(|| crate::node::setting(self, "cluster", "q").and_then(|v| v.trim().parse().ok()))
+            // the default for a whole server (and for running the tests on sharded databases)
+            .or_else(|| std::env::var("LOUNGEDB_Q").ok().and_then(|v| v.trim().parse().ok()))
+            .unwrap_or(1)
+            .max(1);
+        // system databases keep one shard (they are small, and their names are no document
+        // ids for the shard map)
+        let q = if name.starts_with('_') { 1 } else { q };
         let mut dbs = self.lock();
-        let exists = dbs.contains_key(name) || self.path_of(name).is_some_and(|p| p.exists());
+        let exists =
+            dbs.contains_key(name) || self.path_of(name).is_some_and(|p| p.exists()) || self.shard_map(name)?.is_some();
         if exists {
             return Err(ApiError::new(
                 412,
@@ -334,13 +352,26 @@ impl Couch {
                 "The database could not be created, the file already exists.",
             ));
         }
-        let db = match self.path_of(name) {
-            Some(p) => {
-                // indexes left by a database of this name that is gone
-                lounge_views::files::forget(0, Some(&p), true);
-                Database::open(name, &p)?
-            }
-            None => Database::in_memory(name)?,
+        let db = if q > 1 {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let map = crate::shardmap::ShardMap {
+                q,
+                suffix: format!(".{secs}"),
+            };
+            let db = self.open_shards(name, &map)?;
+            self.put_shard_map(name, &map)?;
+            db
+        } else {
+            lounge_fabric::Db::single(match self.path_of(name) {
+                Some(p) => {
+                    // indexes left by a database of this name that is gone
+                    lounge_views::files::forget(0, Some(&p), true);
+                    Database::open(name, &p)?
+                }
+                None => Database::in_memory(name)?,
+            })
         };
         let h = self.handle(name, db)?;
         dbs.insert(name.into(), h.clone());
@@ -390,6 +421,14 @@ impl Couch {
         if let Some(p) = self.path_of(name) {
             lounge_views::files::forget(0, Some(&p), true);
         }
+        if let Some(map) = self.shard_map(name)? {
+            drop(open);
+            self.remove_shards(name, &map)?;
+            self.remove_shard_map(name)?;
+            drop(dbs);
+            self.db_event("deleted", name);
+            return Ok(());
+        }
         match self.path_of(name) {
             Some(p) if p.exists() => {
                 std::fs::remove_file(&p).map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?;
@@ -413,10 +452,12 @@ impl Couch {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 names.extend(
                     rd.flatten()
-                        .filter_map(|e| db_name_of(&e.file_name().to_string_lossy())),
+                        .filter_map(|e| db_name_of(&e.file_name().to_string_lossy()))
+                        .filter(|n| n != crate::shardmap::DBS),
                 );
             }
         }
+        names.extend(self.sharded_names().unwrap_or_default());
         names.sort();
         names.dedup();
         names
@@ -434,9 +475,19 @@ impl Couch {
 
     /// The size of a database's file (0 in memory).
     pub fn file_size(&self, name: &str) -> u64 {
-        self.path_of(name)
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map_or(0, |m| m.len())
+        let size = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        if let Some(p) = self.path_of(name).filter(|p| p.is_file()) {
+            return size(&p);
+        }
+        match self.shard_map(name) {
+            Ok(Some(map)) => self
+                .shard_paths(name, &map)
+                .unwrap_or_default()
+                .iter()
+                .map(|p| size(p))
+                .sum(),
+            _ => 0,
+        }
     }
 }
 

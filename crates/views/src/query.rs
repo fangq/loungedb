@@ -49,6 +49,10 @@ pub struct ViewQuery {
     /// Bounds on the row keys after the view's prefix (collation sort key, doc id, counter),
     /// instead of the key bounds; for Mango's composite-key ranges.
     pub raw_bounds: Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)>,
+    /// Reductions as they are before `finalize` (a shard's part, to be rereduced with the
+    /// other shards').
+    #[doc(hidden)]
+    pub unfinalized: bool,
 }
 
 impl Default for ViewQuery {
@@ -72,6 +76,7 @@ impl Default for ViewQuery {
             group_level: None,
             update: Update::True,
             raw_bounds: None,
+            unfinalized: false,
         }
     }
 }
@@ -325,7 +330,7 @@ impl ViewIndex {
                 // the same query on an unchanged index has the same answer
                 let meta = self.read_meta(&r)?;
                 let fingerprint = format!(
-                    "{vi}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{:?}|{:?}",
+                    "{vi}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{:?}|{:?}|{}",
                     q.keys,
                     q.start_key,
                     q.start_docid,
@@ -337,9 +342,10 @@ impl ViewIndex {
                     q.limit,
                     q.group,
                     q.group_level,
-                    q.raw_bounds
+                    q.raw_bounds,
+                    q.unfinalized
                 );
-                let cache_key = (db.name().to_string(), self.sig);
+                let cache_key = (db.instance(), self.sig);
                 if let Some(rows) = reduce_cache_get(&cache_key, &meta, &fingerprint) {
                     drop(r);
                     if q.update == Update::Lazy {
@@ -383,7 +389,7 @@ impl ViewIndex {
                     .skip(q.skip as usize)
                     .take(q.limit.unwrap_or(u64::MAX) as usize)
                 {
-                    rows.push((k, reduce_with(&red, &mut js, self, &ks, &vs)?));
+                    rows.push((k, reduce_with(&red, &mut js, self, &ks, &vs, !q.unfinalized)?));
                 }
                 reduce_cache_put(cache_key, &meta, fingerprint, &rows);
                 ViewResult::Reduce { rows, update_seq: seq }
@@ -532,14 +538,14 @@ struct CachedReduces {
     by_query: HashMap<String, Vec<(JValue, JValue)>>,
 }
 
-type ReduceCache = Mutex<HashMap<(String, [u8; 16]), CachedReduces>>;
+type ReduceCache = Mutex<HashMap<(u64, [u8; 16]), CachedReduces>>;
 
 fn reduce_cache() -> &'static ReduceCache {
     static C: OnceLock<ReduceCache> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn reduce_cache_get(key: &(String, [u8; 16]), meta: &Meta, q: &str) -> Option<Vec<(JValue, JValue)>> {
+fn reduce_cache_get(key: &(u64, [u8; 16]), meta: &Meta, q: &str) -> Option<Vec<(JValue, JValue)>> {
     let c = reduce_cache().lock().unwrap_or_else(|e| e.into_inner());
     let e = c.get(key)?;
     if e.seq != meta.seq || e.purge_seq != meta.purge_seq {
@@ -548,7 +554,7 @@ fn reduce_cache_get(key: &(String, [u8; 16]), meta: &Meta, q: &str) -> Option<Ve
     e.by_query.get(q).cloned()
 }
 
-fn reduce_cache_put(key: (String, [u8; 16]), meta: &Meta, q: String, rows: &[(JValue, JValue)]) {
+fn reduce_cache_put(key: (u64, [u8; 16]), meta: &Meta, q: String, rows: &[(JValue, JValue)]) {
     // only small answers are worth keeping
     if rows.len() > 10_000 {
         return;

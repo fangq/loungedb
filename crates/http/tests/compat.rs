@@ -1348,7 +1348,8 @@ async fn index_files() {
     })
     .unwrap();
     let t = T { app: router(couch) };
-    t.ok("PUT", "/ix", None).await;
+    // one shard: these tests look at its index files
+    t.ok("PUT", "/ix?q=1", None).await;
     let ddoc = json!({"_id": "_design/foo", "views": {"v": {"map": "function(doc) { emit(doc._id, doc.n); }"}}});
     t.ok("PUT", "/ix/_design/foo", Some(ddoc.clone())).await;
     let docs: Vec<Value> = (0..300).map(|i| json!({"_id": format!("d{i:03}"), "n": i})).collect();
@@ -1405,7 +1406,8 @@ async fn index_files() {
     // gone with the database; a new one of the same name starts empty
     t.ok("DELETE", "/ix", None).await;
     assert!(!dir.join(".ix_design").exists());
-    t.ok("PUT", "/ix", None).await;
+    // one shard: these tests look at its index files
+    t.ok("PUT", "/ix?q=1", None).await;
     t.ok("PUT", "/ix/_design/foo", Some(ddoc)).await;
     assert_eq!(t.ok("GET", "/ix/_design/foo/_view/v", None).await["total_rows"], 0);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1550,7 +1552,7 @@ async fn index_files_after_a_restart() {
         T { app: router(couch) }
     };
     let t = server();
-    t.ok("PUT", "/r", None).await;
+    t.ok("PUT", "/r?q=1", None).await;
     t.ok(
         "PUT",
         "/r/_design/a",
@@ -1701,7 +1703,7 @@ async fn pouchdb_find_and_mapreduce_behaviours() {
         "/m/_design/v",
         Some(json!({"views": {
             "multi": {"map": "function(d){ emit(d.bar); emit(d.bar, 'multiple values!'); emit(d.bar, 'crayon!'); }"},
-            "pairs": {"map": "function(d){ emit(d.foo); }", "reduce": "function(keys, values, re) { return re ? null : keys.map(function (k) { return k[1]; }); }"},
+            "pairs": {"map": "function(d){ emit(d.foo); }", "reduce": "function(keys, values, re) { return (re ? [].concat.apply([], values) : keys.map(function (k) { return k[1]; })).sort(); }"},
             "throws": {"map": "function(d){ emit(d.foo); }", "reduce": "function(keys) { return keys[0].x.y; }"}
         }})),
     )
@@ -1728,4 +1730,139 @@ async fn pouchdb_find_and_mapreduce_behaviours() {
     assert_eq!(v["rows"][0]["value"], json!(["a", "b"]));
     let v = t.ok("GET", "/m/_design/v/_view/throws?group=true", None).await;
     assert_eq!(v["rows"][0]["value"], Value::Null);
+}
+
+/// A database of several shards on disk (docs/clustering.md, step 1).
+#[tokio::test]
+async fn sharded_databases() {
+    let dir = std::env::temp_dir().join(format!("lounge-shards-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let server = || {
+        let couch = Couch::new(Config {
+            admins: vec![(ADM.into(), "pass".into())],
+            iterations: 5,
+            data_dir: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        T { app: router(couch) }
+    };
+    let t = server();
+    assert_eq!(t.call("PUT", "/s?q=0", None).await.0, 400);
+    t.ok("PUT", "/s?q=4", None).await;
+    assert_eq!(t.call("PUT", "/s?q=2", None).await.0, 412);
+    // four files, one per range, as CouchDB lays them out
+    let mut ranges: Vec<String> = std::fs::read_dir(dir.join("shards"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    ranges.sort();
+    assert_eq!(
+        ranges,
+        [
+            "00000000-3fffffff",
+            "40000000-7fffffff",
+            "80000000-bfffffff",
+            "c0000000-ffffffff"
+        ]
+    );
+    let docs: Vec<Value> = (0..40).map(|i| json!({"_id": format!("d{i:02}"), "n": i})).collect();
+    t.ok("POST", "/s/_bulk_docs", Some(json!({"docs": docs}))).await;
+    t.ok(
+        "PUT",
+        "/s/_design/v",
+        Some(json!({"views": {"n": {"map": "function(d){ if (d.n !== undefined) emit(d.n % 4, d.n); }", "reduce": "_sum"}}})),
+    )
+    .await;
+    // the feed in pages, resumed from each page's last_seq: every document once
+    let mut since = "0".to_string();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..50 {
+        let v = t.ok("GET", &format!("/s/_changes?limit=7&since={since}"), None).await;
+        let rows = v["results"].as_array().unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        for r in rows {
+            assert!(seen.insert(r["id"].as_str().unwrap().to_string()), "twice: {r}");
+            assert!(r["seq"].as_str().unwrap().contains('-'));
+        }
+        since = v["last_seq"].as_str().unwrap().to_string();
+    }
+    assert_eq!(seen.len(), 41);
+    let info = t.ok("GET", "/s", None).await;
+    assert_eq!(info["doc_count"], 41);
+    assert!(info["update_seq"].as_str().unwrap().starts_with("41-"));
+    // views merged from every shard
+    let v = t.ok("GET", "/s/_design/v/_view/n?group=true", None).await;
+    assert_eq!(
+        v["rows"],
+        json!([{"key": 0, "value": 180}, {"key": 1, "value": 190}, {"key": 2, "value": 200}, {"key": 3, "value": 210}])
+    );
+    let v = t
+        .ok("GET", "/s/_design/v/_view/n?reduce=false&skip=5&limit=3", None)
+        .await;
+    assert_eq!((v["total_rows"].clone(), v["offset"].clone()), (json!(40), json!(5)));
+    let keys: Vec<Value> = v["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["value"].clone())
+        .collect();
+    assert_eq!(keys, [json!(20), json!(24), json!(28)]);
+    let info = t.ok("GET", "/s/_design/v/_info", None).await;
+    assert!(info["view_index"]["sizes"]["file"].as_u64().unwrap() > 0);
+    // a copy to another shard takes the attachment's bytes along
+    t.ok(
+        "PUT",
+        "/s/src",
+        Some(json!({"_attachments": {"a.txt": {"content_type": "text/plain", "data": "aGVsbG8="}}})),
+    )
+    .await;
+    let mut copied = 0;
+    for i in 0..20 {
+        let target = format!("copy{i}");
+        let (s, _, _) = t.req("COPY", "/s/src", &[("destination", &target)], Vec::new()).await;
+        assert_eq!(s, 201);
+        let (_, _, b) = t.req("GET", &format!("/s/{target}/a.txt"), &[], Vec::new()).await;
+        assert_eq!(b, b"hello");
+        copied += 1;
+    }
+    assert_eq!(copied, 20);
+    // listed, and still there after a restart
+    assert!(t
+        .ok("GET", "/_all_dbs", None)
+        .await
+        .as_array()
+        .unwrap()
+        .contains(&json!("s")));
+    drop(t);
+    let t = server();
+    assert_eq!(t.ok("GET", "/s", None).await["doc_count"], 62);
+    assert_eq!(t.ok("GET", "/s/d07", None).await["n"], 7);
+    let v = t.ok("GET", &format!("/s/_changes?since={since}"), None).await;
+    assert_eq!(
+        v["results"].as_array().unwrap().len(),
+        21,
+        "the copies after the last page"
+    );
+    // gone with its files; made again, empty
+    t.ok("DELETE", "/s", None).await;
+    assert_eq!(t.call("GET", "/s", None).await.0, 404);
+    assert!(!t
+        .ok("GET", "/_all_dbs", None)
+        .await
+        .as_array()
+        .unwrap()
+        .contains(&json!("s")));
+    let left: usize = std::fs::read_dir(dir.join("shards"))
+        .unwrap()
+        .flatten()
+        .map(|r| std::fs::read_dir(r.path()).unwrap().count())
+        .sum();
+    assert_eq!(left, 0);
+    t.ok("PUT", "/s?q=2", None).await;
+    assert_eq!(t.ok("GET", "/s", None).await["doc_count"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -268,13 +268,15 @@ impl Meta {
 }
 
 /// Serializes updates of one index (per database and signature).
-fn lock_for(db: &str, sig: &[u8; 16]) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<(String, [u8; 16]), Arc<Mutex<()>>>>> = OnceLock::new();
+/// The lock of one index of one open database (shards of a database share its name, so the
+/// instance keeps them apart).
+fn lock_for(db: u64, sig: &[u8; 16]) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<(u64, [u8; 16]), Arc<Mutex<()>>>>> = OnceLock::new();
     let mut m = LOCKS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    m.entry((db.to_string(), *sig)).or_default().clone()
+    m.entry((db, *sig)).or_default().clone()
 }
 
 fn push_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -493,7 +495,7 @@ impl ViewIndex {
 
     /// Brings the index up to the database's current state; returns the sequence indexed.
     pub fn update(&self, db: &Database) -> Result<u64, Error> {
-        let lock = lock_for(db.name(), &self.sig);
+        let lock = lock_for(db.instance(), &self.sig);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut meta = self.meta(db)?;
         // raw views are marked one by one ("raw" alone when the first is the only one, as
@@ -663,6 +665,12 @@ pub fn live_signatures(db: &Database) -> Result<HashSet<[u8; 16]>, Error> {
 /// they had files of their own left in the database's file.
 pub fn cleanup(db: &Database) -> Result<usize, Error> {
     let live = live_signatures(db)?;
+    cleanup_with(db, &live)
+}
+
+/// [`cleanup`] keeping the indexes of `live` (for a shard: the signatures of the whole
+/// database's design documents, which may be stored on other shards).
+pub fn cleanup_with(db: &Database, live: &HashSet<[u8; 16]>) -> Result<usize, Error> {
     let dead: Vec<[u8; 16]> = crate::files::signatures(db)
         .into_iter()
         .filter(|s| !live.contains(s))
@@ -693,6 +701,37 @@ pub(crate) fn decode_row(b: &[u8]) -> Result<(JValue, String, JValue), Error> {
         }
         _ => Err(Error::Corrupt("a bad view row".into())),
     }
+}
+
+/// `_info` for an index over shards: sizes and sequences summed, compacting if any is.
+pub fn info_shards(ix: &ViewIndex, shards: &[Database]) -> Result<JValue, Error> {
+    let mut out = info(ix, &shards[0])?;
+    for d in &shards[1..] {
+        let more = info(ix, d)?;
+        let (JValue::Object(o), JValue::Object(m)) = (&mut out, more) else {
+            continue;
+        };
+        let n = |v: Option<&JValue>| match v {
+            Some(JValue::Int(i)) => (*i).max(0) as u64,
+            Some(JValue::UInt(u)) => *u,
+            _ => 0,
+        };
+        let add = |a: Option<&JValue>, b: Option<&JValue>| JValue::UInt(n(a) + n(b));
+        for k in ["update_seq", "purge_seq"] {
+            let v = add(o.get(k), m.get(k));
+            o.insert(k.into(), v);
+        }
+        if let (Some(JValue::Object(so)), Some(JValue::Object(sm))) = (o.get_mut("sizes"), m.get("sizes")) {
+            for k in ["file", "active", "external"] {
+                let v = add(so.get(k), sm.get(k));
+                so.insert(k.into(), v);
+            }
+        }
+        if m.get("compact_running") == Some(&JValue::Bool(true)) {
+            o.insert("compact_running".into(), JValue::Bool(true));
+        }
+    }
+    Ok(out)
 }
 
 /// `_info`'s numbers for an index.
@@ -753,6 +792,7 @@ pub(crate) fn reduce_with(
     ix: &ViewIndex,
     keys: &[JValue],
     values: &[JValue],
+    finalize: bool,
 ) -> Result<JValue, Error> {
     const CHUNK: usize = 1000;
     match r {
@@ -784,14 +824,18 @@ pub(crate) fn reduce_with(
             }
         }
         b => {
-            // the built-ins see the keys alone
-            let keys: Vec<JValue> = keys
-                .iter()
-                .map(|k| match k {
-                    JValue::Array(p) if p.len() == 2 => p[0].clone(),
-                    k => k.clone(),
-                })
-                .collect();
+            // the built-ins see the keys alone, but _first and _last, which break ties by
+            // doc id (couch_query_servers:builtin_first_last/3)
+            let keys: Vec<JValue> = if matches!(b, Reduce::First | Reduce::Last) {
+                keys.to_vec()
+            } else {
+                keys.iter()
+                    .map(|k| match k {
+                        JValue::Array(p) if p.len() == 2 => p[0].clone(),
+                        k => k.clone(),
+                    })
+                    .collect()
+            };
             let mut partial = Vec::new();
             for (kc, vc) in keys.chunks(CHUNK).zip(values.chunks(CHUNK)) {
                 partial.push(reduce::builtin(b, kc, vc, false)?);
@@ -801,7 +845,7 @@ pub(crate) fn reduce_with(
             } else {
                 reduce::builtin(b, &[], &partial, true)?
             };
-            Ok(reduce::finalize(b, v))
+            Ok(if finalize { reduce::finalize(b, v) } else { v })
         }
     }
 }

@@ -1127,6 +1127,7 @@ dependencies = [
  "lounge-bjdata",
  "lounge-collate",
  "lounge-db",
+ "lounge-fabric",
  "lounge-js",
  "lounge-jvalue",
  "lounge-mango",

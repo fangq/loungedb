@@ -1,6 +1,7 @@
 # Clustering (Phase 8): design
 
-Status: design only, nothing built yet. This note picks up where plan.md's Phase 8 leaves
+Status: step 1 (below) is built: databases of several shards on one node
+(`lounge-fabric`, `PUT /db?q=N`, `[cluster] q`). Steps 2-4 are design only. This note picks up where plan.md's Phase 8 leaves
 off and ties each part to what exists in the code now. CouchDB's own modules are named
 where loungedb follows them (`mem3`, `fabric`, `rexi`).
 
@@ -116,9 +117,20 @@ Copies of a range converge in two ways:
 
 ## Order of work
 
-1. Shard routing on one node: `q` local shards per database, a coordinator doing the
-   merges, version-2 sequences. Single-node tests and the Elixir suite must still pass with
-   `q=4`. Merges are where most bugs will be, and they are testable without a network.
+1. **Done.** Shard routing on one node: `q` local shards per database, a coordinator doing
+   the merges, version-2 sequences. Single-node tests and the Elixir suite must still pass
+   with `q=4`; merges are where most bugs will be, and they are testable without a network.
+   - `lounge-fabric::Db`: routing by `crc32(id)`, batches split and answered in order,
+     `_all_docs`/`_local_docs` merged, `_changes` shard by shard with `SeqVec` resume points.
+   - `lounge-views::shards`: map rows merged in index order, reductions rereduced across
+     shards (`_first`/`_last` break ties by doc id, as `couch_query_servers` does).
+   - The shard map is `_dbs` (CouchDB's document form); files are
+     `shards/<lo>-<hi>/<db>.<suffix>.redb`; system databases keep one shard.
+   - Differential property tests compare databases of 1, 3 and 4 shards (documents,
+     `_all_docs`, feeds read in pages, every view query and reduce).
+   - With `q=4` (`LOUNGEDB_Q=4`, `Q=4 compat/run-*.sh`): every Rust test, the Elixir suite
+     (517 of 524, the same as one shard) and all of PouchDB's suites pass.
+   - Left for later: a view's `update_seq` is the shards' sum, not a vector.
 2. `_nodes`/`_dbs` and the internal transport. Three nodes in Docker (`compat/run-cluster.sh`)
    with `n=3`, and the Elixir suite run against one of them.
 3. Quorums, read repair, internal replication. Fault tests: stop a node during writes,

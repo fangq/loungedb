@@ -14,6 +14,12 @@ pub fn view_error(e: lounge_views::Error) -> ApiError {
     ApiError::new(status, error, reason)
 }
 
+/// A query over the database's shards (merged when there are several).
+pub fn query(h: &DbHandle, ix: &ViewIndex, view: &str, q: &ViewQuery) -> Result<lounge_views::ViewResult, ApiError> {
+    let open = |id: &str, o: &OpenOptions| h.db.open_doc(id, o);
+    ix.query_shards(h.db.shards(), &open, view, q).map_err(view_error)
+}
+
 /// The views of a design document.
 pub fn index_of(h: &DbHandle, ddoc: &str) -> Result<ViewIndex, ApiError> {
     let d = h.db.open_doc(ddoc, &OpenOptions::default())?;
@@ -170,7 +176,7 @@ pub fn view(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
     };
     let ix = index_of(h, ddoc)?;
     let (q, with_seq) = parse_query(req, &body)?;
-    let r = ix.query(h.one()?, view, &q).map_err(view_error)?;
+    let r = query(h, &ix, view, &q)?;
     let mut out = result_json(&r, with_seq);
     if with_seq {
         if let JValue::Object(o) = &mut out {
@@ -203,10 +209,7 @@ pub fn queries(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
             ..req.clone()
         };
         let (q, with_seq) = parse_query(&bare, qo)?;
-        results.push(result_json(
-            &ix.query(h.one()?, view, &q).map_err(view_error)?,
-            with_seq,
-        ));
+        results.push(result_json(&query(h, &ix, view, &q)?, with_seq));
     }
     Ok(req.reply(200, &obj(vec![("results", JValue::Array(results))])))
 }
@@ -217,7 +220,7 @@ pub fn info(h: &DbHandle, ddoc: &str, req: &Req) -> ApiResult {
         return Err(ApiError::method_not_allowed("GET"));
     }
     let ix = index_of(h, ddoc)?;
-    let vi = lounge_views::info(&ix, h.one()?).map_err(view_error)?;
+    let vi = lounge_views::info_shards(&ix, h.db.shards()).map_err(view_error)?;
     let name = ddoc.strip_prefix("_design/").unwrap_or(ddoc);
     Ok(json(200, &obj(vec![("name", s(name)), ("view_index", vi)])))
 }
@@ -227,6 +230,24 @@ pub fn cleanup(h: &DbHandle, req: &Req) -> ApiResult {
     if req.method != Method::POST {
         return Err(ApiError::method_not_allowed("POST"));
     }
-    lounge_views::cleanup(h.one()?).map_err(view_error)?;
+    // the indexes the design documents use, wherever those are stored
+    let q = lounge_db::AllDocsQuery {
+        start: Some("_design/".into()),
+        end: Some("_design0".into()),
+        inclusive_end: false,
+        include_docs: true,
+        ..Default::default()
+    };
+    let mut live = std::collections::HashSet::new();
+    for row in h.db.all_docs(&q)?.rows {
+        if let Some(doc) = row.doc {
+            if let Ok(Some(ix)) = ViewIndex::from_ddoc(&row.id, &doc) {
+                live.insert(ix.sig);
+            }
+        }
+    }
+    for d in h.db.shards() {
+        lounge_views::cleanup_with(d, &live).map_err(view_error)?;
+    }
     Ok(json(202, &ok_with(vec![])))
 }

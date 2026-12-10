@@ -4,6 +4,7 @@
 #   compat/run-elixir.sh                      # every test in suite.elixir minus our skip list
 #   compat/run-elixir.sh test/elixir/test/basics_test.exs   # extra args go to `mix test`
 #   COUCHDB_SRC=/path/to/couchdb KEEP=1 compat/run-elixir.sh
+#   Q=4 compat/run-elixir.sh                  # databases of 4 shards
 #
 # Needs Docker and network access the first time (elixir image, hex packages, the gun and jiffy
 # sources). The suite is copied from a CouchDB checkout into target/elixir, so the checkout is
@@ -64,6 +65,8 @@ authentication_handlers = jwt, proxy, cookie, default
 [chttpd_auth]
 iterations = 9
 EOF
+# Q=4: new databases get 4 shards (as CouchDB's cluster gives them q=2 by default)
+if [ -n "${Q:-}" ]; then printf '\n[cluster]\nq = %s\n' "$Q" >>"$W/lounge.ini"; fi
 
 docker rm -f "$LOUNGE" "$RUNNER" >/dev/null 2>&1 || true
 docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null

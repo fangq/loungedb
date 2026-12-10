@@ -21,6 +21,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+lounge-fabric.workspace = true
 
 [lints]
 workspace = true

@@ -115,15 +115,28 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                     Ok(json(201, &ok_with(vec![("instance_start_time", s("0"))])))
                 }),
                 ["_compact"] => only(&req, &[Method::POST], || {
+                    use std::sync::atomic::Ordering;
                     let h2 = h.clone();
-                    std::thread::spawn(move || h2.db.compact());
+                    // running from now on: a client polling compact_running waits for the end
+                    h.compacting.store(true, Ordering::Release);
+                    std::thread::spawn(move || {
+                        let r = h2.db.compact();
+                        h2.compacting.store(false, Ordering::Release);
+                        r
+                    });
                     Ok(json(202, &ok_with(vec![])))
                 }),
                 // a design document's index, in its own file
                 ["_compact", ddoc] => only(&req, &[Method::POST], || {
                     let ix = crate::views::index_of(&h, &format!("_design/{ddoc}"))?;
-                    let f = ix.file(h.one()?).map_err(crate::views::view_error)?;
-                    std::thread::spawn(move || f.compact());
+                    let files = h
+                        .db
+                        .shards()
+                        .iter()
+                        .map(|d| ix.file(d))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(crate::views::view_error)?;
+                    std::thread::spawn(move || files.iter().try_for_each(|f| f.compact()));
                     Ok(json(202, &ok_with(vec![])))
                 }),
                 ["_view_cleanup"] => crate::views::cleanup(&h, &req),
@@ -261,7 +274,8 @@ pub(crate) fn db_info(couch: &Couch, h: &DbHandle) -> Result<JValue, ApiError> {
         ("instance_start_time", s("0")),
         ("db_name", s(h.db.name())),
         ("purge_seq", s(format_seq(purge_seq))),
-        ("update_seq", s(format_seq(info.update_seq))),
+        // a sequence per shard: what a feed resumes from
+        ("update_seq", s(h.db.seq()?.format())),
         (
             "sizes",
             obj(vec![
@@ -277,7 +291,10 @@ pub(crate) fn db_info(couch: &Couch, h: &DbHandle) -> Result<JValue, ApiError> {
         ("doc_del_count", JValue::Int(info.doc_del_count as i64)),
         ("doc_count", JValue::Int(info.doc_count as i64)),
         ("disk_format_version", JValue::Int(8)),
-        ("compact_running", JValue::Bool(false)),
+        (
+            "compact_running",
+            JValue::Bool(h.compacting.load(std::sync::atomic::Ordering::Acquire)),
+        ),
         (
             "cluster",
             obj(vec![
@@ -299,7 +316,15 @@ fn db_req(couch: &Couch, db: &str, req: &Req) -> ApiResult {
     match req.method {
         Method::GET | Method::HEAD => Ok(json(200, &db_info(couch, &*couch.get_db(db)?)?)),
         Method::PUT => {
-            couch.create_db(db)?;
+            // ?q=: the number of shards (n, the copies of each, is 1 on one node)
+            let q = match req.param("q") {
+                None => None,
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if (1..=256).contains(&n) => Some(n),
+                    _ => return Err(ApiError::bad_request("q must be a positive integer")),
+                },
+            };
+            couch.create_db_q(db, q)?;
             let mut r = json(201, &ok_with(vec![]));
             if let Some(v) = absolute_uri(couch, req, &format!("/{}", url_encode(db))) {
                 r.headers_mut().insert(header::LOCATION, v);
@@ -560,7 +585,24 @@ fn copy_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         .decode_utf8_lossy()
         .to_string();
     let src_rev = req.param("rev").map(parse_rev).transpose()?;
-    let src = h.db.get_doc(id, src_rev.as_ref())?;
+    let mut src = h.db.get_doc(id, src_rev.as_ref())?;
+    // attachments are blobs of the source's shard: to another shard their bytes go along
+    // (as stored, gzip-encoded ones encoded, with their digests)
+    if h.db.shard_index(&target) != h.db.shard_index(id) {
+        let rev = src.rev();
+        for a in &mut src.atts {
+            if let AttData::Stored(_) = a.data {
+                let stored = h.db.attachment(id, rev.as_ref(), &a.name)?;
+                a.data = AttData::Inline(h.db.attachment_raw(id, &stored)?);
+            }
+        }
+        // and so do N-D array payloads: as JData, stored again by the target's shard
+        let mut body = JValue::Object(std::mem::take(&mut src.body));
+        h.db.render_value(id, &mut body, false)?;
+        if let JValue::Object(o) = body {
+            src.body = o;
+        }
+    }
     let doc = Doc {
         id: target.clone(),
         revs: match target_rev {
@@ -1545,7 +1587,7 @@ fn all_docs_json(
     };
     let mut out = vec![("total_rows", total), ("offset", offset), ("rows", JValue::Array(rows))];
     if with_seq {
-        out.push(("update_seq", s(format_seq(h.db.info()?.update_seq))));
+        out.push(("update_seq", s(h.db.seq()?.format())));
     }
     Ok(obj(out))
 }

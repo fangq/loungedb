@@ -87,13 +87,26 @@ fn ranked(values: impl Iterator<Item = JValue>, n: usize, top: bool) -> JValue {
 
 /// `_first`/`_last`: the `[key, value]` pair with the lowest (highest) key; the earliest
 /// (latest) of equal keys.
+/// `couch_ejson_compare:less_json_ids/2`: `[key, doc id]` by the key's collation, then the
+/// id's bytes (a bare key by its collation).
+fn key_id_order(a: &JValue, b: &JValue) -> std::cmp::Ordering {
+    match (a, b) {
+        (JValue::Array(x), JValue::Array(y)) if x.len() == 2 && y.len() == 2 => lounge_collate::compare(&x[0], &y[0])
+            .then_with(|| match (&x[1], &y[1]) {
+                (JValue::Str(i), JValue::Str(j)) => i.as_bytes().cmp(j.as_bytes()),
+                (i, j) => lounge_collate::compare(i, j),
+            }),
+        _ => lounge_collate::compare(a, b),
+    }
+}
+
 fn first_last(pairs: impl Iterator<Item = (JValue, JValue)>, last: bool) -> JValue {
     let mut best: Option<(JValue, JValue)> = None;
     for (k, v) in pairs {
         let better = match &best {
             None => true,
             Some((bk, _)) => {
-                let o = lounge_collate::compare(&k, bk);
+                let o = key_id_order(&k, bk);
                 if last {
                     o.is_ge()
                 } else {
