@@ -642,9 +642,15 @@ impl Database {
                 if size < 1 << 16 {
                     if let Some(b) = w.get(BODIES, &body_key(id, &rev))? {
                         if let Ok(b) = StoredBody::decode(&b) {
+                            // as stored (compressed at rest, or not), as the store counts it, and
+                            // only the chunks the new leaves' attachments do not share (an
+                            // attachment changed in part keeps its other chunks)
+                            let mut kept_chunks = HashSet::new();
+                            for blob in &kept_blobs {
+                                kept_chunks.extend(lounge_blobstore::chunk_ids(&w, blob)?);
+                            }
                             for a in b.atts.iter().filter(|a| !kept_blobs.contains(&a.blob)) {
-                                // as stored (compressed at rest, or not), as the store counts it
-                                stale += lounge_blobstore::stored_size(&w, &a.blob)?.unwrap_or(0);
+                                stale += lounge_blobstore::stored_size(&w, &a.blob, &kept_chunks)?;
                             }
                         }
                     }

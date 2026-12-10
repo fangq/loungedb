@@ -478,3 +478,31 @@ fn compaction_runs_while_documents_change() {
     drop(db);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn active_counts_the_leaves_when_attachments_change_in_part() {
+    // a 3 MiB attachment (three chunks) changed in its first MiB ten times: the other chunks
+    // are shared, and what is active stays about one copy, as CouchDB counts its leaves
+    let db = Database::in_memory("t").unwrap();
+    let mut x = 7u64;
+    let mut data: Vec<u8> = (0..3 << 20)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 56) as u8
+        })
+        .collect();
+    let mut rev: Option<String> = None;
+    for i in 0..10u8 {
+        data[1000] = i;
+        let mut d = json!({"_id": "d", "_attachments": {"a": {"content_type": "application/octet-stream", "data": STANDARD.encode(&data)}}});
+        if let Some(r) = &rev {
+            d["_rev"] = json!(r);
+        }
+        rev = Some(put(&db, d).unwrap().to_string());
+    }
+    let (_, active) = db.sizes().unwrap();
+    assert!((3 << 20..4 << 20).contains(&active), "active {active}");
+    db.compact().unwrap();
+    let (_, after) = db.sizes().unwrap();
+    assert!((3 << 20..4 << 20).contains(&after), "after compaction {after}");
+}

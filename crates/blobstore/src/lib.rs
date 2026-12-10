@@ -146,17 +146,19 @@ pub fn get_range(r: &(impl Reader + ?Sized), id: &BlobId, start: u64, end: u64) 
     Ok(out)
 }
 
-/// Bytes a blob takes in the store (its chunks as stored, compressed or not), without reading
-/// them; `None` when it is not stored.
-pub fn stored_size(r: &(impl Reader + ?Sized), id: &BlobId) -> Result<Option<u64>> {
-    let Some((_, chunks)) = manifest(r, id)? else {
-        return Ok(None);
-    };
+/// The chunks of a blob, by id (none when it is not stored).
+pub fn chunk_ids(r: &(impl Reader + ?Sized), id: &BlobId) -> Result<Vec<[u8; 32]>> {
+    Ok(manifest(r, id)?.map(|(_, c)| c).unwrap_or_default())
+}
+
+/// Bytes the chunks of a blob take in the store (as stored, compressed or not), without
+/// reading them, leaving out those in `except` (chunks shared with other blobs).
+pub fn stored_size(r: &(impl Reader + ?Sized), id: &BlobId, except: &HashSet<[u8; 32]>) -> Result<u64> {
     let mut n = 0;
-    for c in &chunks {
+    for c in chunk_ids(r, id)?.iter().filter(|c| !except.contains(*c)) {
         n += r.stored_len(CHUNKS, c)?.unwrap_or(0);
     }
-    Ok(Some(n))
+    Ok(n)
 }
 
 /// The ids of the blobs stored.
