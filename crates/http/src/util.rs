@@ -261,7 +261,11 @@ pub fn split_path(raw: &str, plus_to_space: bool) -> Vec<String> {
 
 /// Adds an ETag header (a quoted revision).
 pub fn with_etag(mut r: Response, rev: &str) -> Response {
-    if let Ok(v) = HeaderValue::from_str(&format!("\"{rev}\"")) {
+    let mut tag = String::with_capacity(rev.len() + 2);
+    tag.push('"');
+    tag.push_str(rev);
+    tag.push('"');
+    if let Ok(v) = HeaderValue::from_str(&tag) {
         r.headers_mut().insert(header::ETAG, v);
     }
     r

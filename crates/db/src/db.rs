@@ -799,8 +799,8 @@ pub(crate) fn body_text(
     out.extend_from_slice(b"{\"_id\":");
     lounge_jvalue::write_json_str(id, &mut out);
     out.extend_from_slice(b",\"_rev\":");
-    let mut text = String::new();
-    let _ = write!(text, "{rev}");
+    let mut text = String::with_capacity(48);
+    rev.write_text(&mut text);
     lounge_jvalue::write_json_str(&text, &mut out);
     let at = out.len();
     out.push(b',');

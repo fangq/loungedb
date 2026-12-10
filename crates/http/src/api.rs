@@ -770,7 +770,9 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
     // a JSON answer that reading leaves as stored: its text written straight from the store
     let (d, rev) = if !req.wants_bjdata() && !couch.is_users_db(h.db.name()) {
         let t = h.db.open_doc_text(id, &o)?;
-        (Err(t.json), t.rev.to_string())
+        let mut rev = String::with_capacity(48);
+        t.rev.write_text(&mut rev);
+        (Err(t.json), rev)
     } else {
         let mut d = h.db.open_doc(id, &o)?;
         access::after_read(couch, h, req, &mut d)?;
@@ -780,8 +782,8 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
     // the plain document's ETag is its revision (chttpd_db:db_doc_req/3, etag_respond)
     let plain = req.query.iter().all(|(k, _)| k == "rev");
     // a weak ETag (W/"...") matches too, as in couch_httpd:etag_match/2
-    let tag = format!("\"{rev}\"");
     let matches = req.header("if-none-match").is_some_and(|v| {
+        let tag = format!("\"{rev}\"");
         v.split(',')
             .map(|t| t.trim())
             .any(|t| t == tag || t.strip_prefix("W/") == Some(tag.as_str()) || t == "*")

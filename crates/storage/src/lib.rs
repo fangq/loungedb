@@ -60,6 +60,27 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// One database file.
 pub struct Store {
     db: redb::Database,
+    idle: std::sync::Arc<std::sync::Mutex<Idle>>,
+}
+
+/// Tables a read transaction has opened (opening one is a lookup in redb's table tree).
+type Opened = Vec<(&'static str, Option<std::sync::Arc<RoTable>>)>;
+
+/// Read transactions of the latest commit, with the tables they opened, kept for the next
+/// readers: a reader takes one rather than beginning its own and opening its tables again.
+/// A commit ends them (its `generation` moves on): an idle transaction never sees less than
+/// every commit made so far.
+#[derive(Default)]
+struct Idle {
+    generation: u64,
+    txns: Vec<(redb::ReadTransaction, Opened)>,
+}
+
+/// Idle read transactions kept at most.
+const IDLE_MAX: usize = 16;
+
+fn lock(idle: &std::sync::Mutex<Idle>) -> std::sync::MutexGuard<'_, Idle> {
+    idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Store {
@@ -67,20 +88,34 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
         Ok(Store {
             db: redb::Database::create(path)?,
+            idle: Default::default(),
         })
     }
 
     /// A database held in memory, gone when dropped.
     pub fn in_memory() -> Result<Store> {
         let db = redb::Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
-        Ok(Store { db })
+        Ok(Store {
+            db,
+            idle: Default::default(),
+        })
     }
 
     /// A snapshot of everything committed so far.
     pub fn read(&self) -> Result<ReadTxn> {
+        let (generation, kept) = {
+            let mut idle = lock(&self.idle);
+            (idle.generation, idle.txns.pop())
+        };
+        let (txn, tables) = match kept {
+            Some(k) => k,
+            // begun after the generation was read: no older than its commit
+            None => (self.db.begin_read()?, Vec::new()),
+        };
         Ok(ReadTxn {
-            txn: self.db.begin_read()?,
-            tables: Default::default(),
+            txn: Some(txn),
+            tables: std::cell::RefCell::new(tables),
+            home: Some((self.idle.clone(), generation)),
         })
     }
 
@@ -88,6 +123,7 @@ impl Store {
     pub fn write(&self) -> Result<WriteTxn> {
         Ok(WriteTxn {
             txn: self.db.begin_write()?,
+            idle: self.idle.clone(),
         })
     }
 
@@ -104,6 +140,7 @@ impl Store {
     /// Gives free space back to the file system. False when there was nothing to do.
     /// Needs exclusive access: no transaction may be open.
     pub fn compact(&mut self) -> Result<bool> {
+        lock(&self.idle).txns.clear();
         Ok(self.db.compact(redb::CompactionMode::Balanced)?)
     }
 }
@@ -206,10 +243,26 @@ fn scan_table<T: ReadableTable<&'static [u8], &'static [u8]>>(
 type RoTable = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
 
 pub struct ReadTxn {
-    txn: redb::ReadTransaction,
+    /// Always there; taken only when dropped.
+    txn: Option<redb::ReadTransaction>,
     /// The tables opened so far (opening one is a lookup in redb's table tree: a reader that
     /// reads many entries opens each once).
-    tables: std::cell::RefCell<Vec<(&'static str, Option<std::sync::Arc<RoTable>>)>>,
+    tables: std::cell::RefCell<Opened>,
+    /// Where it goes back to when dropped, and the generation it was taken at.
+    home: Option<(std::sync::Arc<std::sync::Mutex<Idle>>, u64)>,
+}
+
+impl Drop for ReadTxn {
+    /// Kept for the next reader while no commit came after it was taken.
+    fn drop(&mut self) {
+        let (Some((idle, generation)), Some(txn)) = (self.home.take(), self.txn.take()) else {
+            return;
+        };
+        let mut idle = lock(&idle);
+        if idle.generation == generation && idle.txns.len() < IDLE_MAX {
+            idle.txns.push((txn, std::mem::take(self.tables.get_mut())));
+        }
+    }
 }
 
 impl ReadTxn {
@@ -217,7 +270,8 @@ impl ReadTxn {
         if let Some((_, tab)) = self.tables.borrow().iter().find(|(n, _)| *n == t.0) {
             return Ok(tab.clone());
         }
-        let tab = match self.txn.open_table(t.def()) {
+        let txn = self.txn.as_ref().expect("a read transaction until dropped");
+        let tab = match txn.open_table(t.def()) {
             Ok(table) => Some(std::sync::Arc::new(table)),
             Err(TableError::TableDoesNotExist(_)) => None,
             Err(e) => return Err(e.into()),
@@ -259,6 +313,7 @@ impl Reader for ReadTxn {
 /// The write transaction.
 pub struct WriteTxn {
     txn: redb::WriteTransaction,
+    idle: std::sync::Arc<std::sync::Mutex<Idle>>,
 }
 
 impl WriteTxn {
@@ -296,6 +351,10 @@ impl WriteTxn {
     /// Makes the changes durable and visible.
     pub fn commit(self) -> Result<()> {
         self.txn.commit()?;
+        // the idle readers saw less than this commit
+        let mut idle = lock(&self.idle);
+        idle.generation += 1;
+        idle.txns.clear();
         Ok(())
     }
 

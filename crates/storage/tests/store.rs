@@ -152,3 +152,44 @@ fn readers_run_beside_the_writer() {
     w.commit().unwrap();
     assert!(s.read().unwrap().get(T, b"z").unwrap().is_some());
 }
+
+#[test]
+fn readers_reused_see_every_commit() {
+    let dir = std::env::temp_dir().join(format!("lounge-idle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Store::open(dir.join("s.redb")).unwrap();
+    let put = |s: &Store, v: &str| {
+        let mut w = s.write().unwrap();
+        w.put(T, b"k", v.as_bytes()).unwrap();
+        w.commit().unwrap();
+    };
+    let get = |s: &Store| String::from_utf8(s.read().unwrap().get(T, b"k").unwrap().unwrap()).unwrap();
+    put(&s, "1");
+    // readers come and go (and are kept idle between commits)
+    for _ in 0..3 {
+        assert_eq!(get(&s), "1");
+    }
+    let (r1, r2) = (s.read().unwrap(), s.read().unwrap());
+    assert_eq!(r1.get(T, b"k").unwrap().as_deref(), Some(&b"1"[..]));
+    put(&s, "2");
+    // a reader from before the commit still sees its snapshot...
+    assert_eq!(r2.get(T, b"k").unwrap().as_deref(), Some(&b"1"[..]));
+    drop((r1, r2));
+    // ...but is not handed to a later reader
+    for _ in 0..3 {
+        assert_eq!(get(&s), "2");
+    }
+    // an aborted write leaves the idle readers as they are
+    let mut w = s.write().unwrap();
+    w.put(T, b"k", b"3").unwrap();
+    w.abort().unwrap();
+    assert_eq!(get(&s), "2");
+    // compaction needs no reader open: the idle ones go
+    s.compact().unwrap();
+    assert_eq!(get(&s), "2");
+    put(&s, "4");
+    assert_eq!(get(&s), "4");
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
