@@ -206,7 +206,7 @@ impl Db {
         list: &[(String, Option<Rev>)],
         o: &OpenOptions,
     ) -> Result<Vec<Result<Object, Error>>, Error> {
-        self.by_shard(list, |r, items| r.open_docs(items, o))
+        self.by_shard(list, |i| &i.0, |r, items| r.open_docs(items, o))
     }
 
     /// [`Db::open_docs`] as JSON text.
@@ -215,22 +215,22 @@ impl Db {
         list: &[(String, Option<Rev>)],
         o: &OpenOptions,
     ) -> Result<Vec<Result<Vec<u8>, Error>>, Error> {
-        self.by_shard(list, |r, items| r.open_docs_text(items, o))
+        self.by_shard(list, |i| &i.0, |r, items| r.open_docs_text(items, o))
     }
 
     /// One call per shard for the documents of a list, the answers in the list's order.
-    fn by_shard<T>(
+    fn by_shard<I: Clone, T>(
         &self,
-        list: &[(String, Option<Rev>)],
-        f: impl Fn(&Range, &[(String, Option<Rev>)]) -> Result<Vec<T>, Error>,
+        list: &[I],
+        id: impl Fn(&I) -> &str,
+        f: impl Fn(&Range, &[I]) -> Result<Vec<T>, Error>,
     ) -> Result<Vec<T>, Error> {
         if let Some(d) = self.single_shard() {
             return f(d, list);
         }
-        let mut groups: Vec<(Vec<usize>, Vec<(String, Option<Rev>)>)> =
-            (0..self.q()).map(|_| (Vec::new(), Vec::new())).collect();
+        let mut groups: Vec<(Vec<usize>, Vec<I>)> = (0..self.q()).map(|_| (Vec::new(), Vec::new())).collect();
         for (i, item) in list.iter().enumerate() {
-            let g = &mut groups[self.shard_index(&item.0)];
+            let g = &mut groups[self.shard_index(id(item))];
             g.0.push(i);
             g.1.push(item.clone());
         }
@@ -269,6 +269,11 @@ impl Db {
 
     pub fn revs_diff(&self, id: &str, revs: &[Rev]) -> Result<RevsDiff, Error> {
         self.shard(id).revs_diff(id, revs)
+    }
+
+    /// [`Db::revs_diff`] for many documents: one call per shard.
+    pub fn revs_diffs(&self, list: &[(String, Vec<Rev>)]) -> Result<Vec<RevsDiff>, Error> {
+        self.by_shard(list, |i| &i.0, |r, items| r.revs_diffs(items))
     }
 
     pub fn doc_info(&self, id: &str) -> Result<Option<lounge_db::FullDocInfo>, Error> {

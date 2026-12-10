@@ -1270,8 +1270,9 @@ fn id_revs(req: &Req) -> Result<Vec<(String, Vec<Rev>)>, ApiError> {
 /// missing none are left out.
 fn revs_diff(h: &DbHandle, req: &Req, missing_revs_form: bool) -> ApiResult {
     let mut out = Object::new();
-    for (id, revs) in id_revs(req)? {
-        let d = h.db.revs_diff(&id, &revs)?;
+    let list = id_revs(req)?;
+    let diffs = h.db.revs_diffs(&list)?;
+    for ((id, _), d) in list.iter().zip(diffs) {
         if d.missing.is_empty() {
             continue;
         }

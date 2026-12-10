@@ -599,30 +599,43 @@ impl Database {
     /// `_revs_diff` for one document: which of `revs` are not in its tree, and its leaves
     /// that sort before the deepest missing one (`possible_ancestors/2`).
     pub fn revs_diff(&self, id: &str, revs: &[Rev]) -> Result<RevsDiff, Error> {
-        let Some(info) = self.doc_info(id)? else {
-            return Ok(RevsDiff {
-                missing: revs.to_vec(),
-                possible_ancestors: Vec::new(),
-            });
+        Ok(revs_diff_of(self.doc_info(id)?, revs))
+    }
+
+    /// [`Database::revs_diff`] for many documents, in one snapshot.
+    pub fn revs_diffs(&self, list: &[(String, Vec<Rev>)]) -> Result<Vec<RevsDiff>, Error> {
+        let r = self.store().read()?;
+        list.iter()
+            .map(|(id, revs)| Ok(revs_diff_of(load_info(&r, id)?, revs)))
+            .collect()
+    }
+}
+
+/// `_revs_diff` for one document, given its revision tree (none when it is missing).
+fn revs_diff_of(info: Option<FullDocInfo>, revs: &[Rev]) -> RevsDiff {
+    let Some(info) = info else {
+        return RevsDiff {
+            missing: revs.to_vec(),
+            possible_ancestors: Vec::new(),
         };
-        let keys: Vec<_> = revs.iter().map(|r| (r.pos, r.id.clone())).collect();
-        let missing: Vec<Rev> = keytree::find_missing(&info.tree, &keys)
+    };
+    let keys: Vec<_> = revs.iter().map(|r| (r.pos, r.id.clone())).collect();
+    let missing: Vec<Rev> = keytree::find_missing(&info.tree, &keys)
+        .into_iter()
+        .map(|(pos, id)| Rev::new(pos, id))
+        .collect();
+    let possible_ancestors = match missing.iter().map(|r| r.pos).max() {
+        None => Vec::new(),
+        Some(max) => info
+            .leaves()
             .into_iter()
-            .map(|(pos, id)| Rev::new(pos, id))
-            .collect();
-        let possible_ancestors = match missing.iter().map(|r| r.pos).max() {
-            None => Vec::new(),
-            Some(max) => info
-                .leaves()
-                .into_iter()
-                .map(|l| l.rev)
-                .filter(|r| r.pos < max)
-                .collect(),
-        };
-        Ok(RevsDiff {
-            missing,
-            possible_ancestors,
-        })
+            .map(|l| l.rev)
+            .filter(|r| r.pos < max)
+            .collect(),
+    };
+    RevsDiff {
+        missing,
+        possible_ancestors,
     }
 }
 

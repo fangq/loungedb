@@ -209,6 +209,13 @@ impl Shard {
         }
     }
 
+    pub fn revs_diffs(&self, list: &[(String, Vec<Rev>)]) -> R<Vec<RevsDiff>> {
+        match self {
+            Shard::Local(d) => d.revs_diffs(list),
+            Shard::Remote(_) => list.iter().map(|(id, revs)| self.revs_diff(id, revs)).collect(),
+        }
+    }
+
     pub fn revs_diff(&self, id: &str, revs: &[Rev]) -> R<RevsDiff> {
         match self {
             Shard::Local(d) => d.revs_diff(id, revs),

@@ -143,6 +143,10 @@ impl Range {
         self.read(|c| c.revs_diff(id, revs))
     }
 
+    pub fn revs_diffs(&self, list: &[(String, Vec<Rev>)]) -> R<Vec<RevsDiff>> {
+        self.read(|c| c.revs_diffs(list))
+    }
+
     pub fn doc_info(&self, id: &str) -> R<Option<FullDocInfo>> {
         self.read(|c| c.doc_info(id))
     }
