@@ -28,6 +28,25 @@ Rechecked again after indexes moved to files of their own (same day, a slower ru
 machine): view queries 4.0-4.1k/s and grouped reduces 4.0-4.2k/s both before and after the
 move, JS view build 55-62k docs/s; the move costs nothing measurable.
 
+### Databases of several shards (`LOUNGEDB_Q=4`, all on one node)
+
+Measured on 2026-12-10, same benchmark and machine (one shard: within noise of the above):
+
+| path | q=1 | q=4 | why |
+|---|---|---|---|
+| `_bulk_docs`, 1000 per request | 66k docs/s | 61k | split by shard, one commit each |
+| PUT / GET one document | 2.8k / 95k | 2.7k / 76k | routed to its shard |
+| `_all_docs` ranges of 100 | 4.9k | 3.1k | each shard gives 100, merged |
+| view query `key=&limit=20` | 3.9k | 1.1k | every shard asked |
+| view `skip=10000` | 1.4k | 158 | each shard gives skip+limit rows (as in a CouchDB cluster) |
+| view reduce `group=true` | 3.9k | 1.1k | every shard reduces, the coordinator rereduces |
+| `_find` with an index | 9.7k | 7.1k | |
+| view build, `_changes` | 60k, 103k | 61k, 108k | per shard, the same work |
+
+Sharding on one node buys nothing by itself; it is the layout the cluster (steps 2-4 of
+docs/clustering.md) spreads over nodes. A query that must ask every shard costs about q
+times one shard's query; `skip` costs more, as it does in CouchDB clusters.
+
 ## Designs
 
 - **JSON output** (`JValue::write_json`): the same bytes serde_json would produce, without
