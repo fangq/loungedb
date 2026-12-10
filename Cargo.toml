@@ -24,6 +24,7 @@ lounge-replicator = { path = "crates/replicator" }
 lounge-views = { path = "crates/views" }
 lounge-mango = { path = "crates/mango" }
 lounge-changes = { path = "crates/changes" }
+lounge-fabric = { path = "crates/fabric" }
 lounge-http = { path = "crates/http" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
 axum = "0.8"

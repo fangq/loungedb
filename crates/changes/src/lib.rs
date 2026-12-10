@@ -14,8 +14,80 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use tokio::sync::watch;
 
-/// The version byte of the opaque part.
+/// The version byte of the opaque part: one sequence.
 const SEQ_V1: u8 = 1;
+/// The version byte of a vector: one sequence per shard, for databases of several shards
+/// (what `fabric_view_changes:pack_seqs/1` packs: here by shard number, on one node).
+const SEQ_V2: u8 = 2;
+
+/// A database's sequence: one number per shard, in shard order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SeqVec(pub Vec<u64>);
+
+impl SeqVec {
+    /// The start of every shard.
+    pub fn zero(q: usize) -> SeqVec {
+        SeqVec(vec![0; q])
+    }
+
+    /// The numeric prefix clients see: the sum, which grows with every change.
+    pub fn sum(&self) -> u64 {
+        self.0.iter().fold(0u64, |a, b| a.saturating_add(*b))
+    }
+
+    /// As clients see it. One shard: exactly [`format_seq`], so a database of one shard
+    /// answers as before; more: `"<sum>-" + base64url([2, q (2 bytes), seq (8 bytes)...])`.
+    pub fn format(&self) -> String {
+        if let [n] = self.0.as_slice() {
+            return format_seq(*n);
+        }
+        let mut payload = vec![SEQ_V2];
+        payload.extend_from_slice(&(self.0.len() as u16).to_be_bytes());
+        for n in &self.0 {
+            payload.extend_from_slice(&n.to_be_bytes());
+        }
+        format!("{}-{}", self.sum(), URL_SAFE_NO_PAD.encode(payload))
+    }
+}
+
+/// Where a feed of a database of `q` shards starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SinceVec {
+    Seq(SeqVec),
+    Now,
+}
+
+/// [`parse_since`] for a database of `q` shards. With one shard it is the same. With more,
+/// a vector of `q` is read back; anything else (an integer, a vector of another database,
+/// junk) starts from 0 everywhere, as CouchDB rewinds a sequence it cannot use.
+pub fn parse_since_vec(text: &str, q: usize) -> SinceVec {
+    if q == 1 {
+        return match parse_since(text) {
+            Since::Now => SinceVec::Now,
+            Since::Seq(n) => SinceVec::Seq(SeqVec(vec![n])),
+        };
+    }
+    let t = text.trim();
+    let t = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(t);
+    if t == "now" {
+        return SinceVec::Now;
+    }
+    if let Some((_, opaque)) = t.split_once('-') {
+        if let Ok(p) = URL_SAFE_NO_PAD.decode(opaque) {
+            if p.len() >= 3 && p[0] == SEQ_V2 {
+                let n = u16::from_be_bytes([p[1], p[2]]) as usize;
+                if n == q && p.len() == 3 + 8 * n {
+                    let v = p[3..]
+                        .chunks_exact(8)
+                        .map(|c| u64::from_be_bytes(c.try_into().expect("8 bytes")))
+                        .collect();
+                    return SinceVec::Seq(SeqVec(v));
+                }
+            }
+        }
+    }
+    SinceVec::Seq(SeqVec::zero(q))
+}
 
 /// A sequence as loungedb writes it: `"<n>-<opaque>"`.
 pub fn format_seq(n: u64) -> String {
@@ -136,6 +208,25 @@ mod tests {
         for junk in ["", "abc", "-5", "x-y", "[1]"] {
             assert_eq!(parse_since(junk), Since::Seq(0), "{junk}");
         }
+    }
+
+    #[test]
+    fn vectors_round_trip() {
+        // one shard: the old form, both ways
+        assert_eq!(SeqVec(vec![7]).format(), format_seq(7));
+        assert_eq!(parse_since_vec(&format_seq(7), 1), SinceVec::Seq(SeqVec(vec![7])));
+        assert_eq!(parse_since_vec("5", 1), SinceVec::Seq(SeqVec(vec![5])));
+        let v = SeqVec(vec![3, 0, 9, u64::MAX]);
+        let s = v.format();
+        assert!(s.starts_with(&format!("{}-", u64::MAX)), "{s}");
+        assert_eq!(parse_since_vec(&s, 4), SinceVec::Seq(v.clone()));
+        assert_eq!(parse_since_vec(&format!("\"{s}\""), 4), SinceVec::Seq(v));
+        assert_eq!(SeqVec(vec![1, 2]).format().split('-').next(), Some("3"));
+        // what cannot be read back starts over
+        for other in ["5", "0", "", "x-y", &SeqVec(vec![1, 2]).format(), &format_seq(3)] {
+            assert_eq!(parse_since_vec(other, 4), SinceVec::Seq(SeqVec::zero(4)), "{other}");
+        }
+        assert_eq!(parse_since_vec("now", 4), SinceVec::Now);
     }
 
     #[tokio::test]

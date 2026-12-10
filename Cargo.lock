@@ -999,6 +999,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lounge-fabric"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "lounge-bjdata",
+ "lounge-changes",
+ "lounge-db",
+ "lounge-jvalue",
+ "lounge-revtree",
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
 name = "lounge-http"
 version = "0.1.0"
 dependencies = [

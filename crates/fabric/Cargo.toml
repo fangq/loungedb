@@ -1,0 +1,24 @@
+[package]
+name = "lounge-fabric"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "A database of several shards, as CouchDB's mem3 and fabric split and merge them"
+
+[dependencies]
+lounge-db.workspace = true
+lounge-jvalue.workspace = true
+lounge-revtree.workspace = true
+lounge-changes.workspace = true
+lounge-bjdata.workspace = true
+crc32fast = "1"
+
+[dev-dependencies]
+serde_json.workspace = true
+proptest.workspace = true
+crc32fast = "1"
+
+[lints]
+workspace = true
