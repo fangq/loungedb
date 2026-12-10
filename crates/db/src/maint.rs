@@ -19,7 +19,7 @@ use crate::{AllDocs, AllDocsQuery, Database, Doc, DocRow, Error};
 pub(crate) const LOCAL: Table = Table("local");
 pub(crate) const PURGES: Table = Table("purges");
 const SECURITY: &[u8] = b"security";
-const PURGE_SEQ: &[u8] = b"purge_seq";
+pub(crate) const PURGE_SEQ: &[u8] = b"purge_seq";
 
 /// One purge request as recorded (`_purged_infos`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,6 +299,7 @@ impl Database {
         w.put(META, DOC_COUNT, &live.to_be_bytes())?;
         w.put(META, DOC_DEL_COUNT, &deleted.to_be_bytes())?;
         w.commit()?;
+        self.design_changed();
         Ok(out)
     }
 

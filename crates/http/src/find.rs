@@ -18,6 +18,7 @@ use lounge_collate::{write_sort_key, Collation};
 use lounge_db::{AllDocsQuery, OpenOptions, UpdateOptions};
 use lounge_jvalue::{JValue, Object};
 use lounge_mango::{Cond, Selector};
+use lounge_revtree::Rev;
 use lounge_views::{push_doc_id, Update, ViewQuery, ViewResult};
 use md5::{Digest, Md5};
 
@@ -98,7 +99,11 @@ fn parse_fields(v: &JValue, what: &str) -> Result<Vec<(String, bool)>, ApiError>
 }
 
 /// Every json index of a database.
-fn indexes(h: &DbHandle) -> Result<Vec<Index>, ApiError> {
+fn indexes(h: &DbHandle) -> Result<std::sync::Arc<Vec<Index>>, ApiError> {
+    h.design_read("mango indexes", || read_indexes(h))
+}
+
+fn read_indexes(h: &DbHandle) -> Result<Vec<Index>, ApiError> {
     let q = AllDocsQuery {
         start: Some("_design/".into()),
         end: Some("_design0".into()),
@@ -912,11 +917,13 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                 }
             }
             let mut update = if f.update { Update::True } else { Update::False };
+            // a first page of what is wanted (and the row after), larger ones after it
+            let mut lim = want.saturating_add(1).min(PAGE);
             'pages: loop {
                 let q = ViewQuery {
                     raw_bounds: Some((lo.clone(), hi.clone())),
                     descending: *descending,
-                    limit: Some(PAGE),
+                    limit: Some(lim),
                     reduce: Some(false),
                     update,
                     ..Default::default()
@@ -926,15 +933,27 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                     break;
                 };
                 let n = rows.len() as u64;
+                // documents are read a run of rows at a time, in one snapshot each
+                let mut fetched: std::collections::VecDeque<Result<Object, lounge_db::Error>> = Default::default();
                 for (i, row) in rows.iter().enumerate() {
                     keys_examined += 1;
+                    if !covering && fetched.is_empty() {
+                        let need = (want.saturating_sub(matched.len() as u64)).clamp(16, 256);
+                        let ids: Vec<(String, Option<Rev>)> = rows[i..]
+                            .iter()
+                            .take(need as usize)
+                            .map(|r| (r.id.clone(), None))
+                            .collect();
+                        fetched = h.db.open_docs(&ids, &o)?.into();
+                    }
+                    let opened = if covering { None } else { fetched.pop_front() };
                     if row.id.starts_with("_design/") {
                         continue;
                     }
                     let d = if covering {
                         doc_of_row(ix, &row.key, &row.id)
                     } else {
-                        let Ok(doc) = h.db.open_doc(&row.id, &o) else { continue };
+                        let Some(Ok(doc)) = opened else { continue };
                         docs_examined += 1;
                         JValue::Object(doc)
                     };
@@ -942,7 +961,7 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                         matched.push((JValue::Array(vec![row.key.clone(), s(&row.id)]), d));
                         if matched.len() as u64 >= want {
                             // the view fold has read the next row before it stops
-                            if i + 1 < rows.len() || n == PAGE {
+                            if i + 1 < rows.len() || n == lim {
                                 keys_examined += 1;
                                 if !covering {
                                     docs_examined += 1;
@@ -952,9 +971,10 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                         }
                     }
                 }
-                if n < PAGE {
+                if n < lim {
                     break;
                 }
+                lim = lim.saturating_mul(2).min(PAGE);
                 let last = rows.last().expect("a full page");
                 let mut after = Vec::new();
                 write_sort_key(&last.key, Collation::Unicode, &mut after);
@@ -982,7 +1002,7 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                 }
             }
             // the stored fields are matched as they are; only matches are rendered
-            let mut failed = None;
+            let mut hits: Vec<(String, Option<Rev>)> = Vec::new();
             let ro = lounge_bjdata::ReadOptions::default();
             h.db.scan_docs_raw(
                 first.as_deref(),
@@ -1013,19 +1033,17 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                     if !f.selector.matches_with(&mut lookup) {
                         return true;
                     }
-                    match h.db.open_doc(&id, &o) {
-                        Ok(doc) => matched.push((JValue::Array(vec![s(&id)]), JValue::Object(doc))),
-                        Err(lounge_db::Error::NotFound(_)) => {}
-                        Err(e) => {
-                            failed = Some(e);
-                            return false;
-                        }
-                    }
-                    (matched.len() as u64) < want
+                    hits.push((id.to_string(), None));
+                    (hits.len() as u64) < want
                 },
             )?;
-            if let Some(e) = failed {
-                return Err(e.into());
+            // the matches are rendered together, in one snapshot
+            for ((id, _), doc) in hits.iter().zip(h.db.open_docs(&hits, &o)?) {
+                match doc {
+                    Ok(doc) => matched.push((JValue::Array(vec![s(id)]), JValue::Object(doc))),
+                    Err(lounge_db::Error::NotFound(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
     }

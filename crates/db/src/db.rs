@@ -203,6 +203,7 @@ pub struct Database {
     store: RwLock<Store>,
     /// Which attachments are stored gzip-encoded.
     att_compression: RwLock<crate::atts::AttCompression>,
+    design_gen: std::sync::atomic::AtomicU64,
 }
 
 pub(crate) fn u64_be(b: Option<Vec<u8>>) -> u64 {
@@ -304,7 +305,18 @@ impl Database {
             instance: INSTANCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             store: RwLock::new(store),
             att_compression: RwLock::new(Default::default()),
+            design_gen: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// A count that grows after every committed change to a design document: what a cache
+    /// of design documents (with [`Database::instance`]) is kept by.
+    pub fn design_gen(&self) -> u64 {
+        self.design_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn design_changed(&self) {
+        self.design_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub fn name(&self) -> &str {
@@ -354,6 +366,15 @@ impl Database {
             doc_count: u64_be(r.get(META, DOC_COUNT)?),
             doc_del_count: u64_be(r.get(META, DOC_DEL_COUNT)?),
         })
+    }
+
+    /// The update and purge sequences, read together: what an index compares with its own.
+    pub fn seqs(&self) -> Result<(u64, u64), Error> {
+        let r = self.store().read()?;
+        Ok((
+            u64_be(r.get(META, UPDATE_SEQ)?),
+            u64_be(r.get(META, crate::maint::PURGE_SEQ)?),
+        ))
     }
 
     /// The bytes in use, and the free ones within the file (what redb reports).
@@ -464,6 +485,7 @@ impl Database {
 
         // merge, in order, each id once
         let mut seq = u64_be(w.get(META, UPDATE_SEQ)?);
+        let mut design = false;
         let (mut docs_live, mut docs_deleted) = (u64_be(w.get(META, DOC_COUNT)?), u64_be(w.get(META, DOC_DEL_COUNT)?));
         let replicated = !opts.new_edits || opts.all_or_nothing;
         for id in &order {
@@ -543,6 +565,7 @@ impl Database {
                 delete_seq(&mut w, old.seq)?;
             }
             put_seq(&mut w, seq, id)?;
+            design |= id.starts_with("_design/");
             w.put(BY_ID, id.as_bytes(), &info.encode())?;
             count_live(&mut w, id, !old.tree.is_empty() && !old.deleted, !info.deleted)?;
             // counts
@@ -564,6 +587,9 @@ impl Database {
         w.put(META, DOC_DEL_COUNT, &docs_deleted.to_be_bytes())?;
         drop(w);
         txn.commit()?;
+        if design {
+            self.design_changed();
+        }
         Ok(results
             .into_iter()
             .map(|r| r.expect("every document has a result"))

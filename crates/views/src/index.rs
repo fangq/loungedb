@@ -287,6 +287,18 @@ fn lock_for(db: u64, sig: &[u8; 16]) -> Arc<Mutex<()>> {
     m.entry((db, *sig)).or_default().clone()
 }
 
+/// What each index was last found current with: its file, the database's update and purge
+/// sequences then. A query that finds them unchanged reads nothing more.
+type Fresh = HashMap<(u64, [u8; 16]), (std::sync::Weak<crate::files::IndexFile>, u64, u64)>;
+
+fn fresh() -> std::sync::MutexGuard<'static, Fresh> {
+    static FRESH: OnceLock<Mutex<Fresh>> = OnceLock::new();
+    FRESH
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn push_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
@@ -379,6 +391,7 @@ impl ViewIndex {
 
     /// Removes everything this index stored.
     pub fn clear(&self, db: &Database) -> Result<(), Error> {
+        fresh().remove(&(db.instance(), self.sig));
         let mut w = self.file(db)?.write()?;
         Self::delete_prefix(&mut w, ROWS, &self.sig)?;
         Self::delete_prefix(&mut w, IDS, &self.sig)?;
@@ -503,8 +516,27 @@ impl ViewIndex {
 
     /// Brings the index up to the database's current state; returns the sequence indexed.
     pub fn update(&self, db: &Database) -> Result<u64, Error> {
+        let key = (db.instance(), self.sig);
+        let (update_seq, purge_seq) = db.seqs()?;
+        let file = self.file(db)?;
+        let current = |f: &Fresh| match f.get(&key) {
+            Some((w, seq, p)) if *p == purge_seq && *seq >= update_seq && w.ptr_eq(&Arc::downgrade(&file)) => {
+                Some(*seq)
+            }
+            _ => None,
+        };
+        if let Some(seq) = current(&fresh()) {
+            return Ok(seq);
+        }
         let lock = lock_for(db.instance(), &self.sig);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = self.update_held(db)?;
+        // what this build saw at least: a later write or purge makes the next query look again
+        fresh().insert(key, (Arc::downgrade(&file), seq, purge_seq));
+        Ok(seq)
+    }
+
+    fn update_held(&self, db: &Database) -> Result<u64, Error> {
         let mut meta = self.meta(db)?;
         // raw views are marked one by one ("raw" alone when the first is the only one, as
         // indexes written before per-view collation have it)

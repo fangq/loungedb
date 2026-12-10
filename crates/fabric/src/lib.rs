@@ -143,6 +143,16 @@ impl Db {
             .any(|r| r.copies().iter().any(|s| s.remote().is_some()))
     }
 
+    /// What a cache of this database's design documents is kept by: each shard's instance
+    /// and design-change count. None when a copy is on another node, whose changes this
+    /// node does not see.
+    pub fn design_key(&self) -> Option<Vec<(u64, u64)>> {
+        if self.has_remote() {
+            return None;
+        }
+        Some(self.local_shards().map(|d| (d.instance(), d.design_gen())).collect())
+    }
+
     /// The hash ranges of the shards.
     pub fn shard_ranges(&self) -> &[(u32, u32)] {
         &self.ranges

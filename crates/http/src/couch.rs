@@ -71,11 +71,40 @@ pub struct DbHandle {
     pub notifier: Notifier,
     /// A `_compact` runs (`compact_running` in the database's info).
     pub(crate) compacting: std::sync::atomic::AtomicBool,
+    /// What was read from the design documents (parsed indexes), by purpose, with the
+    /// design key it was read at.
+    design_cache: std::sync::Mutex<DesignCache>,
     name: String,
     couch: std::sync::Weak<Couch>,
 }
 
+type DesignCache = std::collections::HashMap<String, (Vec<(u64, u64)>, Arc<dyn std::any::Any + Send + Sync>)>;
+
 impl DbHandle {
+    /// What `make` reads from the design documents, kept until one of them changes (made
+    /// anew each time while a shard copy is on another node).
+    pub(crate) fn design_read<T: std::any::Any + Send + Sync>(
+        &self,
+        what: &str,
+        make: impl FnOnce() -> Result<T, crate::util::ApiError>,
+    ) -> Result<Arc<T>, crate::util::ApiError> {
+        let Some(key) = self.db.design_key() else {
+            return make().map(Arc::new);
+        };
+        let lock = || self.design_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, v)) = lock().get(what) {
+            if *k == key {
+                if let Ok(v) = v.clone().downcast::<T>() {
+                    return Ok(v);
+                }
+            }
+        }
+        // read after the key: a change in between is seen by the next call
+        let v = Arc::new(make()?);
+        lock().insert(what.to_string(), (key, v.clone()));
+        Ok(v)
+    }
+
     /// The server this database belongs to, while it runs.
     pub(crate) fn server(&self) -> Option<Arc<Couch>> {
         self.couch.upgrade()
@@ -299,6 +328,7 @@ impl Couch {
             db,
             notifier: Notifier::new(seq),
             compacting: Default::default(),
+            design_cache: Default::default(),
             name: name.into(),
             couch: self.me.clone(),
         }))

@@ -21,11 +21,13 @@ pub fn query(h: &DbHandle, ix: &ViewIndex, view: &str, q: &ViewQuery) -> Result<
 }
 
 /// The views of a design document.
-pub fn index_of(h: &DbHandle, ddoc: &str) -> Result<ViewIndex, ApiError> {
-    let d = h.db.open_doc(ddoc, &OpenOptions::default())?;
-    ViewIndex::from_ddoc(ddoc, &d)
-        .map_err(view_error)?
-        .ok_or_else(|| ApiError::not_found("missing_named_view"))
+pub fn index_of(h: &DbHandle, ddoc: &str) -> Result<std::sync::Arc<ViewIndex>, ApiError> {
+    h.design_read(&format!("view {ddoc}"), || {
+        let d = h.db.open_doc(ddoc, &OpenOptions::default())?;
+        ViewIndex::from_ddoc(ddoc, &d)
+            .map_err(view_error)?
+            .ok_or_else(|| ApiError::not_found("missing_named_view"))
+    })
 }
 
 /// A query from query parameters, then a JSON body (parameters win).
