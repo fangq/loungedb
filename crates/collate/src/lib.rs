@@ -72,6 +72,20 @@ pub fn compare_strings(a: &str, b: &str) -> Ordering {
     COLLATOR.compare(a, b)
 }
 
+/// Whether two strings collate equal: [`compare_strings`] is `Equal`. Distinct strings of
+/// printable ASCII never do (none of those characters is ignorable, and each weighs apart
+/// at the tertiary level), so only the others go to the collator.
+pub fn strings_equal(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let printable = |s: &str| s.bytes().all(|c| (0x20..0x7f).contains(&c));
+    if printable(a) && printable(b) {
+        return false;
+    }
+    COLLATOR.compare(a, b) == Ordering::Equal
+}
+
 /// Compares two strings given as bytes; ill-formed UTF-8 counts as U+FFFD, which sorts after
 /// every other character (so CouchDB's `<<255,255,255,255>>` "max string" works here too).
 pub fn compare_strings_utf8(a: &[u8], b: &[u8]) -> Ordering {

@@ -284,6 +284,23 @@ fn json() -> impl Strategy<Value = JValue> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
+    /// The shortcut for printable ASCII agrees with the collator, near-equal strings
+    /// (case, spacing, punctuation) included.
+    #[test]
+    fn strings_equal_agrees_with_the_collator(a in "[ -~]{0,6}", b in "[ -~]{0,6}", pick in 0usize..4) {
+        let b = match pick {
+            0 => b,
+            1 => a.to_uppercase(),
+            2 => format!("{a} "),
+            _ => a.replace(' ', ""),
+        };
+        prop_assert_eq!(
+            lounge_collate::strings_equal(&a, &b),
+            lounge_collate::compare_strings(&a, &b) == Ordering::Equal,
+            "{:?} {:?}", a, b
+        );
+    }
+
     /// prop_sort_key_matches_less, for both collations
     #[test]
     fn sort_keys_order_like_compare(a in json(), b in json()) {
@@ -328,5 +345,22 @@ proptest! {
     fn row_keys_match_compare_rows(a in json(), b in json(), ia in "[a-c]{0,3}", ib in "[a-c]{0,3}") {
         let (ra, rb) = (view_row_key(&a, &ia, Collation::Unicode), view_row_key(&b, &ib, Collation::Unicode));
         prop_assert_eq!(ra.cmp(&rb), compare_rows(&a, &ia, &b, &ib, Collation::Unicode));
+    }
+}
+
+/// Every pair of printable ASCII characters, alone and after a common prefix.
+#[test]
+fn printable_ascii_characters_all_weigh_apart() {
+    for a in 0x20u8..0x7f {
+        for b in 0x20u8..0x7f {
+            for p in ["", "x", " "] {
+                let (x, y) = (format!("{p}{}", a as char), format!("{p}{}", b as char));
+                assert_eq!(
+                    lounge_collate::strings_equal(&x, &y),
+                    lounge_collate::compare_strings(&x, &y) == Ordering::Equal,
+                    "{x:?} {y:?}"
+                );
+            }
+        }
     }
 }

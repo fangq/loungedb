@@ -263,8 +263,11 @@ impl Database {
             }
             let id = String::from_utf8_lossy(k).into_owned();
             let step = || -> Result<Option<(Rev, Vec<u8>)>, Error> {
-                let info = FullDocInfo::decode(&id, v)?;
-                let Some((rev, _)) = info.winner() else { return Ok(None) };
+                let winner = match FullDocInfo::peek_winner(v)? {
+                    Some(w) => Some(w),
+                    None => FullDocInfo::decode(&id, v)?.winner(),
+                };
+                let Some((rev, _)) = winner else { return Ok(None) };
                 Ok(r.get(BODIES, &body_key(&id, &rev))?.map(|b| (rev, b)))
             };
             match step() {

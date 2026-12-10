@@ -360,7 +360,10 @@ fn parse_cond(op: &str, v: &JValue) -> Result<Cond, Error> {
 }
 
 fn eq(a: &JValue, b: &JValue) -> bool {
-    compare(a, b) == Ordering::Equal
+    match (a, b) {
+        (JValue::Str(x), JValue::Str(y)) => lounge_collate::strings_equal(x, y),
+        _ => compare(a, b) == Ordering::Equal,
+    }
 }
 
 fn type_name(v: &JValue) -> &'static str {
