@@ -157,20 +157,27 @@ fn compaction_copies_live_values_into_a_new_log() {
 fn large_values_from_before_the_log_move_to_it_when_compacted() {
     let d = dir("migrate");
     let p = d.join("a.redb");
-    let mut s = Store::open(&p).unwrap();
-    let mut w = s.write().unwrap();
-    for i in 0..20u8 {
-        // a file of the earlier layout: large values in the B-tree
-        w.put(S_PLAIN, &[i], &big((1 << 20) + 1, i)).unwrap();
+    {
+        let s = Store::open(&p).unwrap();
+        let mut w = s.write().unwrap();
+        for i in 0..20u8 {
+            // a file of the earlier layout: large values in the B-tree, and no record of the
+            // value log
+            w.put(S_PLAIN, &[i], &big((1 << 20) + 1, i)).unwrap();
+        }
+        w.put(S_PLAIN, b"small", b"x").unwrap();
+        w.clear(Table::new("lounge_log")).unwrap();
+        w.commit().unwrap();
     }
-    w.put(S_PLAIN, b"small", b"x").unwrap();
-    w.commit().unwrap();
-    while s.compact(&[]).unwrap() {}
+    let mut s = Store::open(&p).unwrap();
+    assert!(s.needs_upgrade());
+    s.shrink().unwrap();
     let redb_before = std::fs::metadata(&p).unwrap().len();
     assert!(log_files(&p).is_empty());
     // read as a spilled table, the old values read as they are
     assert_eq!(s.read().unwrap().get(S, &[3]).unwrap().unwrap(), big((1 << 20) + 1, 3));
     while s.compact(&[S]).unwrap() {}
+    assert!(!s.needs_upgrade());
     let redb_after = std::fs::metadata(&p).unwrap().len();
     let log = std::fs::metadata(&log_files(&p)[0].1).unwrap().len();
     assert_eq!(log, 20 * ((1 << 20) + 1));
@@ -216,4 +223,72 @@ fn a_damaged_log_is_an_error_not_wrong_data() {
     // and a log shorter than committed is refused when opened
     std::fs::write(&log, &bytes[..10]).unwrap();
     assert!(Store::open(&p).is_err());
+}
+
+#[test]
+fn compaction_runs_while_writers_change_entries() {
+    let d = dir("online");
+    let p = d.join("a.redb");
+    let key = |i: u32| i.to_be_bytes().to_vec();
+    let mut want: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = Default::default();
+    let s = Store::open(&p).unwrap();
+    // 3000 entries (three runs of copies), half of them replaced: half the log is garbage
+    let mut w = s.write().unwrap();
+    for i in 0..3000u32 {
+        w.put(S, &key(i), &big(5000, i as u8)).unwrap();
+        want.insert(key(i), big(5000, i as u8));
+    }
+    w.commit().unwrap();
+    let mut w = s.write().unwrap();
+    for i in (0..3000u32).step_by(2) {
+        w.put(S, &key(i), &big(5001, 7)).unwrap();
+        want.insert(key(i), big(5001, 7));
+    }
+    w.commit().unwrap();
+    // between runs of copies: entries replaced (some already copied, some not yet), removed,
+    // added, and made small
+    let mut calls = 0;
+    let mut changes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    let moved = s
+        .compact_log(&[S], &mut |_, _| {
+            calls += 1;
+            let mut w = s.write().unwrap();
+            for j in 0..20u32 {
+                let i = (calls * 997 + j * 131) % 3000;
+                let (k, v) = match j % 4 {
+                    0 => (key(i), Some(big(6000, calls as u8))),
+                    1 => (key(i), None),
+                    2 => (key(10_000 + calls * 100 + j), Some(big(4500, j as u8))),
+                    _ => (key(i), Some(b"tiny".to_vec())),
+                };
+                match &v {
+                    Some(v) => w.put(S, &k, v).unwrap(),
+                    None => {
+                        w.delete(S, &k).unwrap();
+                    }
+                }
+                changes.push((k, v));
+            }
+            w.commit().unwrap();
+        })
+        .unwrap();
+    assert!(moved);
+    assert!(calls >= 4, "progress between runs: {calls}");
+    for (k, v) in changes {
+        match v {
+            Some(v) => want.insert(k, v),
+            None => want.remove(&k),
+        };
+    }
+    let got: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = values(&s).into_iter().collect();
+    assert_eq!(got.len(), want.len());
+    assert!(got == want, "every entry holds its last value");
+    // two generations remain (the writers' and the copies'), and the space is given back
+    let (used, free) = s.space().unwrap();
+    assert!(free * 4 < used, "{used} in use, {free} free");
+    assert!(log_files(&p).len() <= 2);
+    drop(s);
+    let s = Store::open(&p).unwrap();
+    let got: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = values(&s).into_iter().collect();
+    assert!(got == want, "and after opening again");
 }

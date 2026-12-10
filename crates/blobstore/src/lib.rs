@@ -146,6 +146,26 @@ pub fn get_range(r: &(impl Reader + ?Sized), id: &BlobId, start: u64, end: u64) 
     Ok(out)
 }
 
+/// The ids of the blobs stored.
+pub fn ids(r: &(impl Reader + ?Sized)) -> Result<HashSet<BlobId>> {
+    let mut out = HashSet::new();
+    r.scan_keys(BLOBS, Bound::Unbounded, Bound::Unbounded, false, &mut |k| {
+        if let Ok(id) = <[u8; 32]>::try_from(k) {
+            out.insert(BlobId(id));
+        }
+        true
+    })?;
+    Ok(out)
+}
+
+/// Deletes the blobs in `dead`, and the chunks no remaining blob uses. Returns how many blobs
+/// were deleted.
+pub fn remove(w: &mut dyn Write, dead: &HashSet<BlobId>) -> Result<u64> {
+    let all = ids(w)?;
+    let live: HashSet<BlobId> = all.difference(dead).copied().collect();
+    sweep(w, &live)
+}
+
 /// Deletes the blobs not in `live`, and the chunks no remaining blob uses. Returns how many
 /// blobs were deleted.
 pub fn sweep(w: &mut dyn Write, live: &HashSet<BlobId>) -> Result<u64> {
@@ -176,7 +196,8 @@ pub fn sweep(w: &mut dyn Write, live: &HashSet<BlobId>) -> Result<u64> {
         w.delete(BLOBS, id)?;
     }
     let mut dead_chunks = Vec::new();
-    w.scan(CHUNKS, Bound::Unbounded, Bound::Unbounded, false, &mut |k, _| {
+    // the keys alone: a chunk's bytes (in the value log) are not read
+    w.scan_keys(CHUNKS, Bound::Unbounded, Bound::Unbounded, false, &mut |k| {
         if let Ok(c) = <[u8; 32]>::try_from(k) {
             if !kept_chunks.contains(&c) {
                 dead_chunks.push(c);

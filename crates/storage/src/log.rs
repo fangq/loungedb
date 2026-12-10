@@ -7,12 +7,14 @@
 //! a power of two takes twice its size, and compressed values (of any size) a quarter to a
 //! third more on average; compaction cannot give that back. The log has no such rounding.
 //!
-//! - **Files**: `<database file>.log.<generation>`; the generation changes when compaction
-//!   copies the live values into a new file. A store that never spilled a value has none.
-//! - **What is committed**: the generation, the end of the log and the bytes in use are kept
-//!   in the store's own table, written by the commit that adds the markers. On open, a log
-//!   longer than its committed end (appends of a commit that did not happen) is cut back, and
-//!   files of other generations (a compaction cut short) are removed.
+//! - **Files**: `<database file>.log.<generation>`, one per generation in use. Writers append
+//!   to the current generation; compaction moves them to a new one and copies the values
+//!   still in use from the older ones into another, then removes the older files. A store
+//!   that never spilled a value has none.
+//! - **What is committed**: the generations in use with the end of each, the one writers
+//!   append to, and the bytes in use are kept in the store's own table, written by the commit
+//!   that adds the markers. On open, a file longer than its committed end (appends of a
+//!   commit that did not happen) is cut back, and files of other generations are removed.
 //! - **Durability**: a durable commit syncs the log before the B-tree, so a marker never
 //!   points at bytes that did not reach the disk (see `Group`).
 //! - **Snapshots**: a reader keeps the files of the generations it may meet; a compaction
@@ -39,7 +41,12 @@ pub const SPILL_MIN: usize = 4000;
 pub(crate) const STATE: Table = Table::new("lounge_log");
 const GEN: &[u8] = b"gen";
 const END: &[u8] = b"end";
+/// The generations in use and their ends: (u32, u64) each.
+const ENDS: &[u8] = b"ends";
 const LIVE: &[u8] = b"live";
+/// Present once the store's large values are all in the log (a store made with the log, or
+/// compacted since): a file of an earlier layout "needs an upgrade" until then.
+const LAYOUT: &[u8] = b"layout";
 const TABLE_PREFIX: &[u8] = b"t:";
 
 /// Where a spilled value is.
@@ -126,7 +133,7 @@ impl LogFile {
         }
     }
 
-    fn write_at(&self, off: u64, data: &[u8]) -> Result<()> {
+    pub(crate) fn write_at(&self, off: u64, data: &[u8]) -> Result<()> {
         self.dirty.store(true, Ordering::Release);
         match &self.backing {
             Backing::File(f) => write_all_at(f, data, off).map_err(io),
@@ -252,11 +259,43 @@ fn sync_dir(path: &Path) {
 pub(crate) type Files = Arc<HashMap<u32, Arc<LogFile>>>;
 
 /// The committed state of the log.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct State {
+    /// The generation writers append to.
     pub gen: u32,
-    pub end: u64,
+    /// The generations in use, and where each ends.
+    pub ends: std::collections::BTreeMap<u32, u64>,
+    /// Bytes of spilled values in use, in all generations.
     pub live: u64,
+    /// Whether the store is of the current layout (see [`LAYOUT`]).
+    pub layout: bool,
+}
+
+impl State {
+    /// Bytes of all generations.
+    pub fn total(&self) -> u64 {
+        self.ends.values().sum()
+    }
+
+    fn encode_ends(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.ends.len() * 12);
+        for (g, e) in &self.ends {
+            out.extend_from_slice(&g.to_be_bytes());
+            out.extend_from_slice(&e.to_be_bytes());
+        }
+        out
+    }
+
+    fn decode_ends(b: &[u8]) -> std::collections::BTreeMap<u32, u64> {
+        b.chunks_exact(12)
+            .map(|c| {
+                (
+                    u32::from_be_bytes(c[..4].try_into().expect("4 bytes")),
+                    u64::from_be_bytes(c[4..].try_into().expect("8 bytes")),
+                )
+            })
+            .collect()
+    }
 }
 
 /// A store's log, shared by its transactions.
@@ -271,6 +310,10 @@ pub(crate) struct Logs {
     pub state: Mutex<State>,
     /// The spilled tables (their names are kept in [`STATE`] for compaction).
     pub tables: Mutex<Vec<&'static str>>,
+    /// Held while a compaction runs (one at a time).
+    pub compacting: Mutex<()>,
+    /// A new store, whose layout is to be recorded.
+    pub fresh: bool,
 }
 
 /// The path of a generation's file.
@@ -314,13 +357,19 @@ impl Logs {
     pub fn open(base: Option<&Path>, txn: &redb::ReadTransaction) -> Result<Logs> {
         let mut state = State::default();
         let mut tables = Vec::new();
+        let mut fresh = false;
         match txn.open_table(STATE.def()) {
             Ok(t) => {
                 use redb::ReadableTable;
                 let get = |k: &[u8]| -> Result<Option<Vec<u8>>> { Ok(t.get(k)?.map(|v| v.value().to_vec())) };
                 state.gen = u64_of(get(GEN)?) as u32;
-                state.end = u64_of(get(END)?);
+                state.ends = match get(ENDS)? {
+                    Some(b) => State::decode_ends(&b),
+                    // the first layout: one generation
+                    None => [(state.gen, u64_of(get(END)?))].into_iter().collect(),
+                };
                 state.live = u64_of(get(LIVE)?);
+                state.layout = get(LAYOUT)?.is_some();
                 for e in t.range(TABLE_PREFIX..)? {
                     let (k, _) = e?;
                     let Some(name) = k.value().strip_prefix(TABLE_PREFIX) else {
@@ -331,32 +380,37 @@ impl Logs {
                     tables.push(name);
                 }
             }
-            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(redb::TableError::TableDoesNotExist(_)) => {
+                // a store made with the log is of the current layout from the start
+                state.layout = txn.list_tables()?.next().is_none();
+                fresh = state.layout;
+            }
             Err(e) => return Err(e.into()),
         }
+        state.ends.retain(|_, e| *e > 0);
         let mut files = HashMap::new();
         match base {
             Some(base) => {
                 for (g, p) in log_files(base) {
-                    if g != state.gen || state.end == 0 {
-                        // a compaction cut short, or a log nothing refers to
+                    if !state.ends.contains_key(&g) {
+                        // a generation no longer in use, or that nothing refers to
                         let _ = std::fs::remove_file(&p);
                     }
                 }
-                if state.end > 0 {
-                    let p = log_path(base, state.gen);
+                for (g, end) in &state.ends {
+                    let p = log_path(base, *g);
                     if !p.exists() {
                         return Err(corrupt(format!("the value log {} is missing", p.display())));
                     }
                     let f = LogFile::open(&p)?;
-                    if f.size() < state.end {
+                    if f.size() < *end {
                         return Err(corrupt(format!(
                             "the value log {} is shorter than committed",
                             p.display()
                         )));
                     }
-                    f.truncate(state.end)?;
-                    files.insert(state.gen, Arc::new(f));
+                    f.truncate(*end)?;
+                    files.insert(*g, Arc::new(f));
                 }
             }
             None => {
@@ -368,6 +422,8 @@ impl Logs {
             files: RwLock::new(Arc::new(files)),
             state: Mutex::new(state),
             tables: Mutex::new(tables),
+            compacting: Mutex::new(()),
+            fresh,
         })
     }
 
@@ -414,7 +470,22 @@ impl Logs {
     }
 
     pub fn state(&self) -> State {
-        *self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keeps the files of the generations `keep` only (a compaction's end); the others are
+    /// returned, for removal once the set without them is in place.
+    pub fn retain(&self, keep: &[u32]) -> Vec<Arc<LogFile>> {
+        let mut files = self.files.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (kept, old): (HashMap<u32, Arc<LogFile>>, HashMap<u32, Arc<LogFile>>) = files
+            .iter()
+            .map(|(g, f)| (*g, f.clone()))
+            .partition(|(g, _)| keep.contains(g));
+        *files = Arc::new(kept);
+        old.into_values().collect()
     }
 }
 
@@ -441,8 +512,6 @@ pub(crate) struct TxnLog {
     pub changed: bool,
     /// Tables spilled to for the first time by this transaction.
     pub new_tables: Vec<&'static str>,
-    /// A compaction's transaction: appends go to a new generation.
-    pub rewrite: Option<u32>,
 }
 
 impl TxnLog {
@@ -453,28 +522,19 @@ impl TxnLog {
             state,
             changed: false,
             new_tables: Vec::new(),
-            rewrite: None,
         }
     }
 
     /// Appends a value; its marker.
     pub fn append(&mut self, t: Table, value: &[u8]) -> Result<[u8; MARKER_LEN]> {
         let len = u32::try_from(value.len()).map_err(|_| corrupt("a value of 4 GiB or more"))?;
-        if !self
-            .logs
-            .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&t.name)
-            && !self.new_tables.contains(&t.name)
-        {
-            self.new_tables.push(t.name);
-        }
-        let gen = self.rewrite.unwrap_or(self.state.gen);
+        self.note_table(t);
+        let gen = self.state.gen;
         let f = self.logs.file_for_append(gen)?;
-        let off = self.state.end;
+        let end = self.state.ends.entry(gen).or_insert(0);
+        let off = *end;
         f.write_at(off, value)?;
-        self.state.end += value.len() as u64;
+        *end += value.len() as u64;
         self.state.live += value.len() as u64;
         self.changed = true;
         Ok(Marker {
@@ -486,9 +546,24 @@ impl TxnLog {
         .encode())
     }
 
+    /// Records that `t` spills (once per table), for compaction to find it.
+    pub fn note_table(&mut self, t: Table) {
+        if !self.new_tables.contains(&t.name)
+            && !self
+                .logs
+                .tables
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&t.name)
+        {
+            self.new_tables.push(t.name);
+            self.changed = true;
+        }
+    }
+
     /// A spilled value removed or replaced: its bytes are no longer in use.
     pub fn release(&mut self, old: &[u8]) {
-        if let Some(m) = Marker::decode(old).filter(|m| m.gen == self.rewrite.unwrap_or(self.state.gen)) {
+        if let Some(m) = Marker::decode(old) {
             self.state.live = self.state.live.saturating_sub(m.len as u64);
             self.changed = true;
         }
@@ -500,9 +575,12 @@ impl TxnLog {
             return Ok(());
         }
         let mut t = txn.open_table(STATE.def())?;
-        t.insert(GEN, &(self.rewrite.unwrap_or(self.state.gen) as u64).to_be_bytes()[..])?;
-        t.insert(END, &self.state.end.to_be_bytes()[..])?;
+        t.insert(GEN, &(self.state.gen as u64).to_be_bytes()[..])?;
+        t.insert(ENDS, &self.state.encode_ends()[..])?;
         t.insert(LIVE, &self.state.live.to_be_bytes()[..])?;
+        if self.state.layout {
+            t.insert(LAYOUT, &[1u8][..])?;
+        }
         for name in &self.new_tables {
             let mut k = TABLE_PREFIX.to_vec();
             k.extend_from_slice(name.as_bytes());
@@ -516,15 +594,11 @@ impl TxnLog {
         if !self.changed {
             return;
         }
-        let mut st = self
+        *self
             .logs
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *st = self.state;
-        if let Some(g) = self.rewrite {
-            st.gen = g;
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.state.clone();
         self.logs
             .tables
             .lock()

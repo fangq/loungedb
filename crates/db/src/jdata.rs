@@ -328,6 +328,10 @@ impl crate::Database {
         w.set_durable(false)?;
         let id = lounge_blobstore::put(&mut w, data)?;
         w.commit()?;
+        self.fresh_blobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, std::time::Instant::now());
         Ok(blob_ref(&id, data.len() as u64))
     }
 

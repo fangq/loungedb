@@ -396,3 +396,85 @@ fn gzip_digests_are_couchdbs() {
     assert_eq!(digest("small.txt"), "md5-qUUYqS41RhwF0TrCsTAxFg==");
     assert_eq!(digest("big.txt"), "md5-DddDzdw5rhA45JzrF9QE3g==");
 }
+
+#[test]
+fn compaction_runs_while_documents_change() {
+    // writers replace documents and their attachments while compactions run; afterwards every
+    // document reads with its last attachment, also after the file is opened again
+    let dir = std::env::temp_dir().join(format!("lounge-atts-online-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.redb");
+    let db = std::sync::Arc::new(Database::open("a", &path).unwrap());
+    let data = |d: usize, v: usize| -> String {
+        let mut x = (d * 7919 + v * 104729) as u64 | 1;
+        let bytes: Vec<u8> = (0..20_000)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect();
+        STANDARD.encode(bytes)
+    };
+    for d in 0..40 {
+        put(
+            &db,
+            json!({"_id": format!("d{d}"), "_attachments": {"a": {"data": data(d, 0)}}}),
+        )
+        .unwrap();
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..2)
+        .map(|t| {
+            let (db, stop) = (db.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut last = std::collections::HashMap::new();
+                let mut v = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || v < 30 {
+                    v += 1;
+                    let d = t * 20 + v % 20;
+                    let id = format!("d{d}");
+                    let rev = db.get_doc(&id, None).unwrap().rev().unwrap().to_string();
+                    put(
+                        &db,
+                        json!({"_id": id, "_rev": rev, "v": v, "_attachments": {"a": {"data": data(d, v)}}}),
+                    )
+                    .unwrap();
+                    last.insert(d, v);
+                }
+                last
+            })
+        })
+        .collect();
+    for _ in 0..5 {
+        db.compact().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut last: std::collections::HashMap<usize, usize> = (0..40).map(|d| (d, 0)).collect();
+    for w in writers {
+        last.extend(w.join().unwrap());
+    }
+    db.compact().unwrap();
+    let check = |db: &Database| {
+        for (d, v) in &last {
+            let doc = get(
+                db,
+                &format!("d{d}"),
+                OpenOptions {
+                    attachments: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(doc["_attachments"]["a"]["data"], json!(data(*d, *v)), "d{d}");
+        }
+    };
+    check(&db);
+    // what compaction left: the data in use, not much more
+    let (file, active) = db.sizes().unwrap();
+    assert!(file < active * 2, "{file} on disk for {active} in use");
+    drop(db);
+    let db = Database::open("a", &path).unwrap();
+    check(&db);
+    drop(db);
+    std::fs::remove_dir_all(&dir).ok();
+}

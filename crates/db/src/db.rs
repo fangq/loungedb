@@ -241,6 +241,9 @@ pub struct Database {
     /// Which attachments are stored gzip-encoded.
     att_compression: RwLock<crate::atts::AttCompression>,
     design_gen: std::sync::atomic::AtomicU64,
+    /// Blobs stored ahead of the document that will refer to them (a region write stores its
+    /// tiles, then the new revision), and when: compaction leaves them alone for a while.
+    pub(crate) fresh_blobs: std::sync::Mutex<HashMap<lounge_blobstore::BlobId, std::time::Instant>>,
 }
 
 pub(crate) fn u64_be(b: Option<Vec<u8>>) -> u64 {
@@ -343,6 +346,7 @@ impl Database {
             store: RwLock::new(store),
             att_compression: RwLock::new(Default::default()),
             design_gen: std::sync::atomic::AtomicU64::new(0),
+            fresh_blobs: Default::default(),
         })
     }
 
@@ -417,6 +421,22 @@ impl Database {
     /// The bytes in use, and the free ones within the file (what redb reports).
     pub fn space(&self) -> Result<(u64, u64), Error> {
         Ok(self.store().space()?)
+    }
+
+    /// `(file, active)`: bytes on disk (the database file and its value log; in memory, what
+    /// the store holds, free space included) and bytes in use, as `sizes` reports them.
+    pub fn sizes(&self) -> Result<(u64, u64), Error> {
+        let (active, free) = self.space()?;
+        let file = match &self.path {
+            Some(p) => lounge_storage::disk_size(p),
+            None => active + free,
+        };
+        Ok((file, active))
+    }
+
+    /// Whether the file is of a layout from before the value log (compaction upgrades it).
+    pub fn needs_upgrade(&self) -> bool {
+        self.store().needs_upgrade()
     }
 
     pub fn revs_limit(&self) -> Result<u64, Error> {

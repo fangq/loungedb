@@ -153,23 +153,31 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
         let db = redb::Database::create(path.as_ref())?;
         let logs = Logs::open(Some(path.as_ref()), &db.begin_read()?)?;
-        Ok(Store::with(db, logs))
+        Store::with(db, logs)
     }
 
     /// A database held in memory, gone when dropped.
     pub fn in_memory() -> Result<Store> {
         let db = redb::Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
         let logs = Logs::open(None, &db.begin_read()?)?;
-        Ok(Store::with(db, logs))
+        Store::with(db, logs)
     }
 
-    fn with(db: redb::Database, logs: Logs) -> Store {
-        Store {
+    fn with(db: redb::Database, logs: Logs) -> Result<Store> {
+        let fresh = logs.fresh;
+        let s = Store {
             db: std::sync::Arc::new(db),
             idle: Default::default(),
             group: Default::default(),
             logs: std::sync::Arc::new(logs),
+        };
+        if fresh {
+            // a new store: of the current layout, recorded as such
+            let mut w = s.write()?;
+            w.log.get_mut().changed = true;
+            w.commit()?;
         }
+        Ok(s)
     }
 
     /// A snapshot of everything committed so far.
@@ -210,6 +218,7 @@ impl Store {
             db: self.db.clone(),
             group: self.group.clone(),
             log: std::cell::RefCell::new(TxnLog::new(self.logs.clone())),
+            finish: None,
         })
     }
 
@@ -221,36 +230,200 @@ impl Store {
         let log = self.logs.state();
         let out = (
             st.stored_bytes() + st.metadata_bytes() + log.live,
-            st.fragmented_bytes() + log.end.saturating_sub(log.live),
+            st.fragmented_bytes() + log.total().saturating_sub(log.live),
         );
         w.abort()?;
         Ok(out)
     }
 
-    /// Gives free space back to the file system: the value log rewritten without the values
-    /// no longer in use (when they are a quarter of it or more, or when `spilled`, the tables
-    /// that spill, still hold large values in the B-tree, as files from before the value log
-    /// do), then the B-tree's free pages. False when there was nothing to do. Needs exclusive
-    /// access: no transaction may be open.
+    /// Gives free space back to the file system: [`Store::compact_log`], then
+    /// [`Store::shrink`]. False when there was nothing to do.
     pub fn compact(&mut self, spilled: &[Table]) -> Result<bool> {
-        let rewrote = self.compact_log(spilled)?;
+        let moved = self.compact_log(spilled, &mut |_, _| {})?;
+        Ok(self.shrink()? || moved)
+    }
+
+    /// Gives the B-tree's free pages back to the file system, when they are a quarter of the
+    /// file or more. Needs exclusive access; a reader still open (one that began before) holds
+    /// pages, and leaves this for later. False when there was nothing to do.
+    pub fn shrink(&mut self) -> Result<bool> {
+        let (used, free) = {
+            let w = self.db.begin_write()?;
+            let st = w.stats()?;
+            let out = (st.stored_bytes() + st.metadata_bytes(), st.fragmented_bytes());
+            w.abort()?;
+            out
+        };
+        if free < 1 << 20 && free.saturating_mul(4) < used + free {
+            return Ok(false);
+        }
         lock(&self.idle).txns.clear();
         // a write transaction holds the database too (for its group sync): with one open,
         // there is nothing this may do
-        let shrank = match std::sync::Arc::get_mut(&mut self.db) {
-            // a reader still open (one that began before) holds pages: their turn comes later
+        Ok(match std::sync::Arc::get_mut(&mut self.db) {
             Some(db) => match db.compact(redb::CompactionMode::Balanced) {
                 Err(redb::CompactionError::TransactionInProgress) => false,
                 r => r?,
             },
             None => false,
-        };
-        Ok(rewrote || shrank)
+        })
     }
 
-    /// Copies the values in use into a new generation of the log, in one transaction.
-    fn compact_log(&mut self, spilled: &[Table]) -> Result<bool> {
+    /// Whether the store is of a layout from before the value log (large values in the
+    /// B-tree): [`Store::compact_log`] moves them.
+    pub fn needs_upgrade(&self) -> bool {
+        !self.logs.state().layout
+    }
+
+    /// Compacts the value log while readers and writers go on, when a quarter of it or more
+    /// is no longer in use, or when the store needs an upgrade ([`Store::needs_upgrade`]):
+    ///
+    /// 1. Writers move to a new generation, and another one is made for the copies; the older
+    ///    generations are written no more.
+    /// 2. From a snapshot taken then, the values of the older generations (and, for `spilled`,
+    ///    the tables that spill, large values still in the B-tree) are copied into the new
+    ///    one, without a lock. Each run of copies is then committed in a short transaction:
+    ///    an entry gets its copy if it has not changed since the snapshot (one that did holds
+    ///    a value written after the switch, in the writers' generation).
+    /// 3. Nothing refers to the older generations any more: a last commit drops them, and
+    ///    their files go once no reader begins with them.
+    ///
+    /// `progress(done, total)` follows the bytes of the older generations. A crash at any point
+    /// leaves generations the next compaction takes up. One compaction at a time: false when
+    /// another runs, or when there is nothing to do.
+    pub fn compact_log(&self, spilled: &[Table], progress: &mut dyn FnMut(u64, u64)) -> Result<bool> {
+        let Ok(_one) = self.logs.compacting.try_lock() else {
+            return Ok(false);
+        };
+        let tables = self.spilled_tables(spilled);
         let st = self.logs.state();
+        let garbage = st.total().saturating_sub(st.live);
+        if st.layout && (st.total() == 0 || garbage.saturating_mul(4) < st.total()) {
+            return Ok(false);
+        }
+        // 1. the writers' generation, and the copies'
+        let (old, w, t) = {
+            let mut tx = self.write()?;
+            let l = tx.log.get_mut();
+            let mut old: Vec<u32> = l.state.ends.keys().copied().collect();
+            if !old.contains(&l.state.gen) {
+                old.push(l.state.gen);
+            }
+            let w = old.iter().max().copied().unwrap_or(0) + 1;
+            let t = w + 1;
+            l.state.gen = w;
+            l.state.ends.insert(w, 0);
+            l.state.ends.insert(t, 0);
+            l.changed = true;
+            tx.commit()?;
+            (old, w, t)
+        };
+        let copies = self.logs.file_for_append(t)?;
+        // 2. the copies, from a snapshot taken after the switch
+        let snap = self.read()?;
+        let total: u64 = self
+            .logs
+            .state()
+            .ends
+            .iter()
+            .filter(|(g, _)| old.contains(g))
+            .map(|(_, e)| e)
+            .sum();
+        let mut done = 0u64;
+        let mut cursor = 0u64;
+        progress(0, total);
+        for tab in &tables {
+            let Some(table) = snap.table(*tab)? else { continue };
+            let mut from: Option<Vec<u8>> = None;
+            loop {
+                // entry, value as it was, its copy's marker, and the bytes moved into the log
+                let mut run: Vec<(Vec<u8>, Vec<u8>, [u8; log::MARKER_LEN], u64)> = Vec::new();
+                let (mut bytes, mut more, mut err) = (0u64, false, None);
+                let start = from.take();
+                let mut last: Option<Vec<u8>> = None;
+                let lo = start.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                scan_table(&*table, lo, Bound::Unbounded, false, &mut |k, v| {
+                    last = Some(k.to_vec());
+                    let (value, inline) = match Marker::decode(v) {
+                        Some(m) if old.contains(&m.gen) => match log::read(&snap.files, &m) {
+                            Ok(x) => (x, false),
+                            Err(e) => {
+                                err = Some(e);
+                                return false;
+                            }
+                        },
+                        Some(_) => return true,
+                        None if log::spills(v) => (v.to_vec(), true),
+                        None => return true,
+                    };
+                    let len = value.len() as u64;
+                    let m = Marker {
+                        gen: t,
+                        off: cursor,
+                        len: len as u32,
+                        crc: crc32fast::hash(&value),
+                    };
+                    if let Err(e) = copies.write_at(cursor, &value) {
+                        err = Some(e);
+                        return false;
+                    }
+                    cursor += len;
+                    bytes += len;
+                    if !inline {
+                        done += len;
+                    }
+                    run.push((k.to_vec(), v.to_vec(), m.encode(), if inline { len } else { 0 }));
+                    more = run.len() < 1000 && bytes < 64 << 20;
+                    more
+                })?;
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                if !run.is_empty() {
+                    let mut tx = self.write()?;
+                    {
+                        let WriteTxn { txn, log, .. } = &mut tx;
+                        let l = log.get_mut();
+                        let mut table = txn.open_table(tab.def())?;
+                        for (k, was, m, inline) in &run {
+                            let now = table.get(&k[..])?.map(|v| v.value().to_vec());
+                            if now.as_deref() == Some(&was[..]) {
+                                table.insert(&k[..], &m[..])?;
+                                // a large value of an older layout: now counted in the log
+                                l.state.live += inline;
+                            }
+                        }
+                        l.note_table(*tab);
+                        l.state.ends.insert(t, cursor);
+                        l.changed = true;
+                    }
+                    tx.commit()?;
+                    progress(done.min(total), total);
+                }
+                // the scan stops early only when a run is full
+                if run.is_empty() || more {
+                    break;
+                }
+                from = last;
+            }
+        }
+        drop(snap);
+        // 3. the older generations are no longer referred to
+        let mut tx = self.write()?;
+        {
+            let l = tx.log.get_mut();
+            l.state.ends.retain(|g, _| !old.contains(g));
+            l.state.layout = true;
+            l.changed = true;
+        }
+        tx.finish = Some(vec![w, t]);
+        tx.commit()?;
+        progress(total, total);
+        Ok(true)
+    }
+
+    /// The tables that spill: those given, and those the store has spilled to.
+    fn spilled_tables(&self, spilled: &[Table]) -> Vec<Table> {
         let mut tables: Vec<Table> = spilled.iter().copied().filter(|t| t.spill).collect();
         for name in self
             .logs
@@ -263,43 +436,7 @@ impl Store {
                 tables.push(Table::spilled(name));
             }
         }
-        let garbage = st.end.saturating_sub(st.live);
-        let mut w = self.write()?;
-        // the entries to copy: every spilled value, and large values still in the B-tree
-        let mut moves: Vec<(Table, Vec<u8>)> = Vec::new();
-        let mut inline = false;
-        for t in &tables {
-            let table = match w.txn.open_table(t.def()) {
-                Ok(tab) => tab,
-                Err(e) => return Err(e.into()),
-            };
-            scan_table(&table, Bound::Unbounded, Bound::Unbounded, false, &mut |k, v| {
-                let marked = Marker::decode(v).is_some();
-                if marked || log::spills(v) {
-                    inline |= !marked;
-                    moves.push((*t, k.to_vec()));
-                }
-                true
-            })?;
-        }
-        if !inline && garbage.saturating_mul(4) < st.end.max(1) {
-            w.abort()?;
-            return Ok(false);
-        }
-        {
-            let mut l = w.log.borrow_mut();
-            let gen = st.gen + 1;
-            l.rewrite = Some(gen);
-            l.state = log::State { gen, end: 0, live: 0 };
-            l.changed = true;
-        }
-        for (t, k) in &moves {
-            if let Some(v) = w.get(*t, k)? {
-                w.put(*t, k, &v)?;
-            }
-        }
-        w.commit()?;
-        Ok(true)
+        tables
     }
 
     /// Bytes of the value log's files.
@@ -364,6 +501,16 @@ pub trait Reader {
 
     /// Number of entries.
     fn len(&self, t: Table) -> Result<u64>;
+
+    /// [`Reader::scan`] of the keys alone: spilled values are not read from the log.
+    fn scan_keys(
+        &self,
+        t: Table,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<()>;
 
     /// Whether the table has no entries.
     fn is_empty(&self, t: Table) -> Result<bool> {
@@ -512,6 +659,20 @@ impl Reader for ReadTxn {
             None => Ok(0),
         }
     }
+
+    fn scan_keys(
+        &self,
+        t: Table,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<()> {
+        match self.table(t)? {
+            Some(table) => scan_table(&*table, lo, hi, rev, &mut |k, _| f(k)),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The write transaction.
@@ -523,6 +684,8 @@ pub struct WriteTxn {
     group: std::sync::Arc<Group>,
     /// Its appends to the value log, and the log's state as they change it.
     log: std::cell::RefCell<TxnLog>,
+    /// A compaction's last transaction: the generations whose files remain after it.
+    finish: Option<Vec<u32>>,
 }
 
 /// Inserts a value into a table, spilling it to the log when the table spills and the value
@@ -533,13 +696,7 @@ fn insert(log: &std::cell::RefCell<TxnLog>, table: &mut RwTable<'_>, t: Table, k
         return Ok(());
     }
     let mut l = log.borrow_mut();
-    let old = if l.rewrite.is_none() {
-        table.get(key)?.map(|v| v.value().to_vec())
-    } else {
-        // a compaction's copy: the old value is in the old generation, not counted anew
-        None
-    };
-    if let Some(old) = old {
+    if let Some(old) = table.get(key)?.map(|v| v.value().to_vec()) {
         l.release(&old);
     }
     if log::spills(value) {
@@ -605,8 +762,8 @@ impl WriteTxn {
     pub fn commit(mut self) -> Result<()> {
         use std::sync::atomic::Ordering::SeqCst;
         self.log.get_mut().save(&self.txn)?;
-        if self.log.get_mut().rewrite.is_some() {
-            return self.commit_rewrite();
+        if let Some(keep) = self.finish.take() {
+            return self.commit_finish(keep);
         }
         self.txn.set_durability(redb::Durability::None)?;
         self.txn.commit()?;
@@ -641,23 +798,17 @@ impl WriteTxn {
         Ok(())
     }
 
-    /// A compaction's commit: the new generation synced, then committed durably while no
-    /// reader takes a snapshot, then the old generations' files dropped (readers that began
-    /// before keep them open until they end) and removed.
-    fn commit_rewrite(mut self) -> Result<()> {
+    /// A compaction's last commit: durable, after which the set of log files is that of the
+    /// generations `keep`, and the other files are removed. A reader takes its snapshot and
+    /// its set of files together: one with the new set began after this commit, and refers to
+    /// those generations only; one with the old set has those files open until it ends.
+    fn commit_finish(mut self, keep: Vec<u32>) -> Result<()> {
         use std::sync::atomic::Ordering::SeqCst;
         let logs = self.log.get_mut().logs.clone();
-        let gen = self.log.get_mut().rewrite.expect("a rewrite");
         logs.sync()?;
-        let old: Vec<std::sync::Arc<log::LogFile>> = {
-            let mut files = logs.files.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.txn.set_durability(redb::Durability::Immediate)?;
-            self.txn.commit()?;
-            let (keep, old): (Vec<_>, Vec<_>) =
-                files.iter().map(|(g, f)| (*g, f.clone())).partition(|(g, _)| *g == gen);
-            *files = std::sync::Arc::new(keep.into_iter().collect());
-            old.into_iter().map(|(_, f)| f).collect()
-        };
+        self.txn.set_durability(redb::Durability::Immediate)?;
+        self.txn.commit()?;
+        let gone = logs.retain(&keep);
         self.log.get_mut().committed();
         let n = self.group.committed.fetch_add(1, SeqCst) + 1;
         {
@@ -673,7 +824,7 @@ impl WriteTxn {
             idle.generation += 1;
             idle.txns.clear();
         }
-        for f in old {
+        for f in gone {
             f.remove();
         }
         Ok(())
@@ -821,6 +972,17 @@ impl Reader for Writer<'_> {
     fn len(&self, t: Table) -> Result<u64> {
         self.read(t, |tab| tab.count())
     }
+
+    fn scan_keys(
+        &self,
+        t: Table,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<()> {
+        self.read(t, |tab| tab.scan_bytes(lo, hi, rev, &mut |k, _| f(k)))
+    }
 }
 
 impl Write for Writer<'_> {
@@ -858,5 +1020,17 @@ impl Reader for WriteTxn {
         let table = self.txn.open_table(t.def())?;
         let n = table.len()?;
         Ok(n)
+    }
+
+    fn scan_keys(
+        &self,
+        t: Table,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<()> {
+        let table = self.txn.open_table(t.def())?;
+        scan_table(&table, lo, hi, rev, &mut |k, _| f(k))
     }
 }

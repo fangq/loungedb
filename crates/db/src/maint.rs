@@ -10,8 +10,8 @@ use lounge_storage::{Reader, Table};
 use md5::{Digest, Md5};
 
 use crate::db::{
-    body_key, decode_body, encode_body, load_info, stored_revs, u64_be, BODIES, BY_ID, DOC_COUNT, DOC_DEL_COUNT, META,
-    UPDATE_SEQ,
+    body_key, decode_body, encode_body, load_info, stored_revs, u64_be, BODIES, BY_ID, BY_SEQ, DOC_COUNT,
+    DOC_DEL_COUNT, META, UPDATE_SEQ,
 };
 use crate::info::{put_varint, ByteReader, FullDocInfo, RevValue};
 use crate::{AllDocs, AllDocsQuery, Database, Doc, DocRow, Error};
@@ -330,14 +330,47 @@ impl Database {
 
     // ---- compaction -------------------------------------------------------------------------
 
-    /// Drops the bodies of revisions that are no longer leaves (their nodes become "missing",
-    /// as after CouchDB's compaction), then gives the freed space back to the file system.
+    /// Compacts: [`Database::compact_with`], progress not followed.
     pub fn compact(&self) -> Result<(), Error> {
+        self.compact_with(&mut |_, _, _| {})
+    }
+
+    /// Compacts the database while readers and writers go on, in four phases, each reported
+    /// to `progress(phase, done, total)`:
+    ///
+    /// 1. `"revisions"`: the bodies of revisions that are no longer leaves are dropped (their
+    ///    nodes become "missing", as after CouchDB's compaction).
+    /// 2. `"attachments"`: attachment and array data no stored revision uses any more is
+    ///    dropped: found from a snapshot, with the documents changed since added in the
+    ///    transaction that drops it, and data stored ahead of a document (a region write)
+    ///    left alone for an hour.
+    /// 3. `"log"`: the value log's data in use copied into a new generation
+    ///    ([`lounge_storage::Store::compact_log`]).
+    /// 4. `"file"`: the B-tree's free pages given back, which waits for transactions under
+    ///    way and holds new ones for as long as it takes.
+    pub fn compact_with(&self, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), Error> {
+        self.prune_revisions(progress)?;
+        self.sweep_blobs(progress)?;
+        self.store()
+            .compact_log(&[BODIES, lounge_blobstore::CHUNKS], &mut |d, t| progress("log", d, t))?;
+        progress("file", 0, 1);
+        self.store_mut().shrink()?;
+        progress("file", 1, 1);
+        Ok(())
+    }
+
+    fn prune_revisions(&self, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), Error> {
         let mut changed: Vec<FullDocInfo> = Vec::new();
         {
             let r = self.store().read()?;
+            let total = r.len(BY_ID)?;
+            let mut done = 0u64;
             let mut err = None;
             r.scan(BY_ID, Bound::Unbounded, Bound::Unbounded, false, &mut |k, v| {
+                done += 1;
+                if done.is_multiple_of(10_000) {
+                    progress("revisions", done, total);
+                }
                 let id = String::from_utf8_lossy(k);
                 match FullDocInfo::decode(&id, v) {
                     Ok(info) => {
@@ -358,10 +391,12 @@ impl Database {
             if let Some(e) = err {
                 return Err(e);
             }
+            progress("revisions", total, total);
         }
-        if !changed.is_empty() {
+        // in runs, so that writers wait for one run at most
+        for run in changed.chunks(1000) {
             let mut w = self.store().write()?;
-            for old in changed {
+            for old in run {
                 // re-read under the write transaction: it may have changed since
                 let Some(old) = load_info(&w, &old.id)? else { continue };
                 let tree = keytree::map(
@@ -376,38 +411,83 @@ impl Database {
             }
             w.commit()?;
         }
-        // attachment data no stored revision uses any more
-        {
-            let mut w = self.store().write()?;
+        Ok(())
+    }
+
+    fn sweep_blobs(&self, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), Error> {
+        // what the stored revisions use, as of a snapshot
+        let (mut live, existing, seq) = {
+            let r = self.store().read()?;
+            let existing = lounge_blobstore::ids(&r)?;
+            if existing.is_empty() {
+                return Ok(());
+            }
+            let seq = u64_be(r.get(META, crate::db::UPDATE_SEQ)?);
+            let total = r.len(BODIES)?;
             let mut live = std::collections::HashSet::new();
-            let mut err = None;
-            w.scan(
-                BODIES,
-                Bound::Unbounded,
-                Bound::Unbounded,
-                false,
-                &mut |_, v| match crate::atts::StoredBody::decode(v) {
-                    Ok(b) => {
-                        live.extend(b.atts.iter().map(|a| a.blob));
-                        crate::jdata::blob_refs(&JValue::Object(b.fields), &mut live);
-                        true
-                    }
+            let (mut done, mut err) = (0u64, None);
+            r.scan(BODIES, Bound::Unbounded, Bound::Unbounded, false, &mut |_, v| {
+                done += 1;
+                if done.is_multiple_of(1000) {
+                    progress("attachments", done, total);
+                }
+                match body_blobs(v, &mut live) {
+                    Ok(()) => true,
                     Err(e) => {
                         err = Some(e);
                         false
                     }
-                },
-            )?;
+                }
+            })?;
             if let Some(e) = err {
                 return Err(e);
             }
-            lounge_blobstore::sweep(&mut w, &live)?;
-            w.commit()?;
+            (live, existing, seq)
+        };
+        // data stored ahead of its document, lately
+        {
+            let mut fresh = self.fresh_blobs.lock().unwrap_or_else(|e| e.into_inner());
+            fresh.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(3600));
+            live.extend(fresh.keys().copied());
         }
-        let mut store = self.store_mut();
-        while store.compact(&[BODIES, lounge_blobstore::CHUNKS])? {}
+        let mut w = self.store().write()?;
+        // the documents changed since the snapshot: what their stored revisions use now
+        let mut changed = Vec::new();
+        w.scan(
+            BY_SEQ,
+            Bound::Excluded(&seq.to_be_bytes()[..]),
+            Bound::Unbounded,
+            false,
+            &mut |_, v| {
+                changed.push(String::from_utf8_lossy(v).into_owned());
+                true
+            },
+        )?;
+        for id in changed {
+            let Some(info) = load_info(&w, &id)? else { continue };
+            for rev in stored_revs(&info.tree) {
+                if let Some(b) = w.get(BODIES, &body_key(&id, &rev))? {
+                    body_blobs(&b, &mut live)?;
+                }
+            }
+        }
+        // only data there at the snapshot: what came since may be for documents to come
+        let dead: std::collections::HashSet<lounge_blobstore::BlobId> = existing.difference(&live).copied().collect();
+        if !dead.is_empty() {
+            lounge_blobstore::remove(&mut w, &dead)?;
+        }
+        w.commit()?;
+        progress("attachments", 1, 1);
         Ok(())
     }
+}
+
+/// The blobs a stored body uses: its attachments', and its arrays' data.
+fn body_blobs(v: &[u8], live: &mut std::collections::HashSet<lounge_blobstore::BlobId>) -> Result<(), Error> {
+    let b = crate::atts::StoredBody::decode(v)?;
+    live.extend(b.atts.iter().map(|a| a.blob));
+    crate::jdata::blob_refs(&JValue::Object(b.fields), live);
+    Ok(())
 }
 
 fn encode_purge(p: &PurgeInfo) -> Vec<u8> {
