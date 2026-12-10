@@ -73,6 +73,11 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
   the whole attachment.
 - `_find` without an index, and json indexes, read the fields as stored: a selector on a
   JData array payload (`_ArrayZipData_`) sees the stored reference, not its base64 text.
+- Sequences have CouchDB's `N-opaque` form; the opaque part is not CouchDB's Erlang encoding.
+- Resharding: split jobs are kept in memory (one cut short by a restart is cleaned up, not
+  resumed); ranges are not merged back; views of the new ranges build on first query; a
+  `_changes` feed given a sequence from before a split starts over. `/_cluster_setup`
+  refuses `add_node`.
 - `_find`, views and `_jpath` are otherwise as CouchDB; replication ids are computed from
   CouchDB's inputs but are not byte-identical to CouchDB's.
 
@@ -99,10 +104,12 @@ Both suites also run on databases of 4 shards (`Q=4`, docs/clustering.md step 1)
 results. The Elixir suite also runs against the first of three nodes with databases of six
 shards spread over them (`CLUSTER=3 Q=6 compat/run-elixir.sh`, step 2).
 
-Left out on purpose (`compat/skip-loungedb.elixir`): clustering, resharding and partitions;
-CoffeeScript and Erlang views, filters and lists; rewrite functions;
-`_index_info`; tests that read CouchDB internals (Erlang-encoded sequences,
-its own revision hashes, a dev cluster's `local.ini`).
+Left out on purpose (`compat/skip-loungedb.elixir`): partitions; CoffeeScript and Erlang
+views, filters and lists; rewrite functions; `_index_info`; the disk monitor; tests that read
+CouchDB internals (Erlang-encoded sequences, its own revision hashes, a dev cluster's
+`local.ini`). CouchDB's quorum and reshard modules are skipped too: they expect a CouchDB dev
+cluster and have not been tried against loungedb. loungedb's own tests cover the same ground
+(`crates/http/tests/cluster.rs`, `crates/http/tests/reshard.rs`, `compat/run-cluster-faults.sh`).
 
 The seven that failed before (2026-12-09) and what fixed them: a 304 now carries
 `Content-Length: 0` (an empty body of unknown length, which hyper lets the header through
@@ -125,7 +132,7 @@ encoded.
 | Feature | Phase | Status | Notes |
 |---|---|---|---|
 | Server admins (`[admins]`, plain or `-pbkdf2:` / `-hashed-` hashes) | 6 | done | |
-| `_users` db: pbkdf2-sha256 hashing on save, `couch_users_db` read/write rules, CouchDB's users VDU | 6 | done | `simple`, `pbkdf2` (sha/sha256) and `simple+pbkdf2` verified |
+| `_users` db: pbkdf2-sha256 hashing on save, `couch_users_db` read/write rules, CouchDB's users VDU | 6 | done | `simple`, `pbkdf2` (`[chttpd_auth] pbkdf2_prf`: sha, sha224, sha256, sha384, sha512) and `simple+pbkdf2` verified; `upgrade_hash_on_auth` honoured |
 | `_security` members/admins (names and roles), `[couchdb] default_security` (`admin_only`, `everyone`, `admin_local`) | 6 | done | stored in each new database; `_users` security is not editable |
 | `[chttpd_auth] authentication_db` (any database, changed at runtime), `_design/_auth` made as CouchDB makes it | 6 | done | |
 | Admins added at runtime under `/_node/../_config/admins` (hashed) | 6 | done | |

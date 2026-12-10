@@ -5,7 +5,7 @@
 # Whole modules: features loungedb leaves out by design (see docs/compat-matrix.md), or
 # tests that need a CouchDB cluster or Erlang internals.
 skip_modules = [
-  # clustering, sharding, partitions (Phase 8 / not planned)
+  # quorum and reshard tests (they expect a CouchDB dev cluster), partitions (not implemented)
   "WithQuorumTest", "WithoutQuorumTest", "ReshardAllDocsTest", "ReshardBasicTest",
   "ReshardChangesFeedTest", "PartitionAllDocsTest", "PartitionCrudTest", "PartitionDDocTest",
   "PartitionDesignDocsTest", "PartitionMangoTest", "PartitionSizeLimitTest", "PartitionSizeTest",
