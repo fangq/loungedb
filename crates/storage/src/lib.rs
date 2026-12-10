@@ -59,8 +59,22 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// One database file.
 pub struct Store {
-    db: redb::Database,
+    db: std::sync::Arc<redb::Database>,
     idle: std::sync::Arc<std::sync::Mutex<Idle>>,
+    group: std::sync::Arc<Group>,
+}
+
+/// Group commit, as `couch_db_updater` gathers the updates waiting for it into one write: a
+/// durable commit is made as a commit that does not wait for the disk, then one disk sync (an
+/// empty durable commit, which makes every commit before it durable) serves every writer
+/// whose commit came before it. With one writer at a time that is a sync per commit, as
+/// before; with many, writers that committed while a sync was under way share the next one.
+#[derive(Default)]
+struct Group {
+    /// Commits made so far (numbered from 1).
+    committed: std::sync::atomic::AtomicU64,
+    /// The highest commit number known durable; held while a sync is made.
+    synced: std::sync::Mutex<u64>,
 }
 
 /// Tables a read transaction has opened (opening one is a lookup in redb's table tree).
@@ -87,8 +101,9 @@ impl Store {
     /// Opens the file at `path`, creating it when it does not exist.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
         Ok(Store {
-            db: redb::Database::create(path)?,
+            db: std::sync::Arc::new(redb::Database::create(path)?),
             idle: Default::default(),
+            group: Default::default(),
         })
     }
 
@@ -96,8 +111,9 @@ impl Store {
     pub fn in_memory() -> Result<Store> {
         let db = redb::Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
         Ok(Store {
-            db,
+            db: std::sync::Arc::new(db),
             idle: Default::default(),
+            group: Default::default(),
         })
     }
 
@@ -124,6 +140,9 @@ impl Store {
         Ok(WriteTxn {
             txn: self.db.begin_write()?,
             idle: self.idle.clone(),
+            durable: true,
+            db: self.db.clone(),
+            group: self.group.clone(),
         })
     }
 
@@ -141,7 +160,12 @@ impl Store {
     /// Needs exclusive access: no transaction may be open.
     pub fn compact(&mut self) -> Result<bool> {
         lock(&self.idle).txns.clear();
-        Ok(self.db.compact(redb::CompactionMode::Balanced)?)
+        // a write transaction holds the database too (for its group sync): with one open,
+        // there is nothing this may do
+        match std::sync::Arc::get_mut(&mut self.db) {
+            Some(db) => Ok(db.compact(redb::CompactionMode::Balanced)?),
+            None => Ok(false),
+        }
     }
 }
 
@@ -314,6 +338,9 @@ impl Reader for ReadTxn {
 pub struct WriteTxn {
     txn: redb::WriteTransaction,
     idle: std::sync::Arc<std::sync::Mutex<Idle>>,
+    durable: bool,
+    db: std::sync::Arc<redb::Database>,
+    group: std::sync::Arc<Group>,
 }
 
 impl WriteTxn {
@@ -340,21 +367,39 @@ impl WriteTxn {
     /// Commits without waiting for the disk (for tests and bulk loads); a later durable commit
     /// makes it durable too.
     pub fn set_durable(&mut self, durable: bool) -> Result<()> {
-        self.txn.set_durability(if durable {
-            redb::Durability::Immediate
-        } else {
-            redb::Durability::None
-        })?;
+        self.durable = durable;
         Ok(())
     }
 
-    /// Makes the changes durable and visible.
-    pub fn commit(self) -> Result<()> {
+    /// Makes the changes visible, and durable (unless [`WriteTxn::set_durable`] said not to)
+    /// before it returns: see [`Group`].
+    pub fn commit(mut self) -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.txn.set_durability(redb::Durability::None)?;
         self.txn.commit()?;
-        // the idle readers saw less than this commit
-        let mut idle = lock(&self.idle);
-        idle.generation += 1;
-        idle.txns.clear();
+        let me = self.group.committed.fetch_add(1, SeqCst) + 1;
+        {
+            // the idle readers saw less than this commit
+            let mut idle = lock(&self.idle);
+            idle.generation += 1;
+            idle.txns.clear();
+        }
+        if !self.durable {
+            return Ok(());
+        }
+        let mut synced = self
+            .group
+            .synced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *synced >= me {
+            // a sync begun after this commit has been made
+            return Ok(());
+        }
+        // every commit numbered up to here was made before this sync begins
+        let upto = self.group.committed.load(SeqCst);
+        self.db.begin_write()?.commit()?;
+        *synced = upto;
         Ok(())
     }
 

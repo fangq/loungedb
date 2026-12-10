@@ -319,9 +319,13 @@ fn annotate_in(v: &mut JValue, key: Option<&str>) {
 }
 
 impl crate::Database {
-    /// Stores array data (a tile) and returns the reference to put in a document.
+    /// Stores array data (a tile) and returns the reference to put in a document. The commit
+    /// does not wait for the disk: the document update that refers to the tile follows and is
+    /// durable, which makes this one durable too (a tile left alone by a crash in between is
+    /// referred to by nothing, and compaction removes it).
     pub fn put_payload(&self, data: &[u8]) -> Result<JValue, Error> {
         let mut w = self.store().write()?;
+        w.set_durable(false)?;
         let id = lounge_blobstore::put(&mut w, data)?;
         w.commit()?;
         Ok(blob_ref(&id, data.len() as u64))

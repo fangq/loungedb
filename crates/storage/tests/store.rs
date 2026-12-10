@@ -193,3 +193,40 @@ fn readers_reused_see_every_commit() {
     drop(s);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn group_commits_from_many_writers_are_all_kept() {
+    // writers committing at once share disk syncs (see `Group`): every commit must be there
+    // after the file is closed and opened again, and a compaction still runs afterwards
+    let dir = std::env::temp_dir().join(format!("lounge-group-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("g.redb");
+    {
+        let s = std::sync::Arc::new(Store::open(&path).unwrap());
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        let mut w = s.write().unwrap();
+                        w.put(T, format!("{t}-{i:03}").as_bytes(), b"x").unwrap();
+                        w.commit().unwrap();
+                        // a writer sees its own commit as soon as commit returns
+                        let r = s.read().unwrap();
+                        assert!(r.get(T, format!("{t}-{i:03}").as_bytes()).unwrap().is_some());
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let mut s = std::sync::Arc::into_inner(s).unwrap();
+        s.compact().unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.read().unwrap().len(T).unwrap(), 400);
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
