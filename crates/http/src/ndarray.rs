@@ -282,8 +282,10 @@ fn write(couch: &Couch, h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult
         })
         .map_err(jerr)?;
     let mut new_items = items;
+    let mut stored = Vec::new();
     for (c, bytes) in changed {
         new_items[c] = h.db.put_payload(id, &bytes)?;
+        stored.push(new_items[c].clone());
     }
     let target = path::lookup_mut(&mut v, &steps).and_then(|x| match x {
         JValue::Object(o) => o.get_mut("_ArrayZipData_"),
@@ -302,7 +304,10 @@ fn write(couch: &Couch, h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult
         start: rev.pos,
         ids: vec![rev.id.clone()],
     };
-    let new_rev = crate::access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
+    let res = crate::access::update(couch, h, req, vec![doc], UpdateOptions::default());
+    // committed, or not to be: compaction may treat these tiles as any others now
+    h.db.settle_payloads(id, &stored);
+    let new_rev = res?.remove(0)?;
     h.notify(h.db.info()?.update_seq);
     Ok(json(
         201,

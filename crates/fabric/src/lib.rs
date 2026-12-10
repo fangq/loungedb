@@ -367,6 +367,14 @@ impl Db {
         self.shard(id).put_payload(data)
     }
 
+    /// Payloads stored by [`Db::put_payload`] for `id`, now committed in a revision (copies on
+    /// other nodes release theirs after a while by themselves).
+    pub fn settle_payloads(&self, id: &str, refs: &[JValue]) {
+        for d in self.shard(id).copies().iter().filter_map(Shard::local) {
+            d.settle_payloads(refs);
+        }
+    }
+
     pub fn payload_data(&self, id: &str, v: &JValue) -> Result<Vec<u8>, Error> {
         self.shard(id).payload_data(v)
     }

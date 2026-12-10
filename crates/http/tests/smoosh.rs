@@ -86,6 +86,8 @@ async fn a_database_mostly_unused_is_compacted() {
     );
     let (file, active) = churn(&app).await;
     assert!(file > 5 * active, "{file} on disk for {active} in use");
+    // in use: the last revision and its attachment (200 KB as stored), as CouchDB counts it
+    assert!((190_000..400_000).contains(&active), "active {active}");
     // the channels, as smoosh's status gives them
     let (s, st) = call(&app, "GET", "/_node/_local/_smoosh/status", None).await;
     assert_eq!(s, 200);

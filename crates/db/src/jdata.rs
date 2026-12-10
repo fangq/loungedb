@@ -335,6 +335,17 @@ impl crate::Database {
         Ok(blob_ref(&id, data.len() as u64))
     }
 
+    /// The payloads stored by [`Database::put_payload`] now referred to by a committed
+    /// revision (or abandoned): compaction no longer needs to leave them alone.
+    pub fn settle_payloads(&self, refs: &[JValue]) {
+        let mut fresh = self.fresh_blobs.lock().unwrap_or_else(|e| e.into_inner());
+        for r in refs {
+            if let Some((id, _)) = as_blob_ref(r) {
+                fresh.remove(&id);
+            }
+        }
+    }
+
     /// The bytes of a payload in any of its forms: a blob reference, base64 text, or a byte
     /// array.
     pub fn payload_data(&self, v: &JValue) -> Result<Vec<u8>, Error> {

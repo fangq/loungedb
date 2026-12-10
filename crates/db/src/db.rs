@@ -642,12 +642,10 @@ impl Database {
                 if size < 1 << 16 {
                     if let Some(b) = w.get(BODIES, &body_key(id, &rev))? {
                         if let Ok(b) = StoredBody::decode(&b) {
-                            stale += b
-                                .atts
-                                .iter()
-                                .filter(|a| !kept_blobs.contains(&a.blob))
-                                .map(|a| if a.gzip { a.encoded_length } else { a.length })
-                                .sum::<u64>();
+                            for a in b.atts.iter().filter(|a| !kept_blobs.contains(&a.blob)) {
+                                // as stored (compressed at rest, or not), as the store counts it
+                                stale += lounge_blobstore::stored_size(&w, &a.blob)?.unwrap_or(0);
+                            }
                         }
                     }
                 }

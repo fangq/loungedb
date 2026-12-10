@@ -445,6 +445,14 @@ impl Store {
     }
 }
 
+/// A stored value's size: a spilled one's from its marker.
+fn raw_len(t: Table, v: &[u8]) -> u64 {
+    match Marker::decode(v).filter(|_| t.spill) {
+        Some(m) => m.len as u64,
+        None => v.len() as u64,
+    }
+}
+
 /// A value as stored to the value it stands for: a spilled value read from the log.
 fn resolve(
     files: &std::collections::HashMap<u32, std::sync::Arc<log::LogFile>>,
@@ -501,6 +509,10 @@ pub trait Reader {
 
     /// Number of entries.
     fn len(&self, t: Table) -> Result<u64>;
+
+    /// Bytes a value takes in the store (a spilled one's in the log), without reading a
+    /// spilled value; `None` when there is no such key.
+    fn stored_len(&self, t: Table, key: &[u8]) -> Result<Option<u64>>;
 
     /// [`Reader::scan`] of the keys alone: spilled values are not read from the log.
     fn scan_keys(
@@ -658,6 +670,12 @@ impl Reader for ReadTxn {
             Some(table) => Ok(table.len()?),
             None => Ok(0),
         }
+    }
+
+    fn stored_len(&self, t: Table, key: &[u8]) -> Result<Option<u64>> {
+        let Some(table) = self.table(t)? else { return Ok(None) };
+        let n = table.get(key)?.map(|v| raw_len(t, v.value()));
+        Ok(n)
     }
 
     fn scan_keys(
@@ -973,6 +991,10 @@ impl Reader for Writer<'_> {
         self.read(t, |tab| tab.count())
     }
 
+    fn stored_len(&self, t: Table, key: &[u8]) -> Result<Option<u64>> {
+        Ok(self.read(t, |tab| tab.get_bytes(key))?.map(|v| raw_len(t, &v)))
+    }
+
     fn scan_keys(
         &self,
         t: Table,
@@ -1019,6 +1041,12 @@ impl Reader for WriteTxn {
     fn len(&self, t: Table) -> Result<u64> {
         let table = self.txn.open_table(t.def())?;
         let n = table.len()?;
+        Ok(n)
+    }
+
+    fn stored_len(&self, t: Table, key: &[u8]) -> Result<Option<u64>> {
+        let table = self.txn.open_table(t.def())?;
+        let n = table.get(key)?.map(|v| raw_len(t, v.value()));
         Ok(n)
     }
 
