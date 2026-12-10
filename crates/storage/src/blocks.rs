@@ -93,6 +93,100 @@ impl CountBlocks<'_> {
         }
     }
 
+    /// The start of the block after the one starting at `start`, in the same sequence.
+    fn next_block(&self, r: &(impl Reader + ?Sized), start: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut found = None;
+        let end = self.sequence_end(start);
+        r.scan(
+            self.blocks,
+            Bound::Excluded(start),
+            end.as_ref().map(Vec::as_slice),
+            false,
+            &mut |k, _| {
+                found = Some(k.to_vec());
+                false
+            },
+        )?;
+        Ok(found)
+    }
+
+    /// [`CountBlocks::remove`] for many keys, then [`CountBlocks::add`] for many: one
+    /// lookup and one write per block touched rather than per key. Every key added must be
+    /// in the items table, and every key removed gone from it (or no longer counted).
+    pub fn apply(&self, w: &mut dyn Write, mut removed: Vec<Vec<u8>>, mut added: Vec<Vec<u8>>) -> Result<()> {
+        removed.sort_unstable();
+        let mut i = 0;
+        while i < removed.len() {
+            let Some((start, n)) = self.block_of(w, &removed[i])? else {
+                i += 1;
+                continue;
+            };
+            let next = self.next_block(w, &start)?;
+            let j = i + removed[i..]
+                .iter()
+                .take_while(|k| {
+                    next.as_deref().is_none_or(|nx| k.as_slice() < nx) && self.prefix(k) == self.prefix(&start)
+                })
+                .count();
+            let n = n.saturating_sub((j - i) as u64);
+            if n == 0 && start.len() > self.prefix_len {
+                w.delete(self.blocks, &start)?;
+            } else {
+                w.put(self.blocks, &start, &n.to_be_bytes())?;
+            }
+            i = j.max(i + 1);
+        }
+        added.sort_unstable();
+        let mut i = 0;
+        while i < added.len() {
+            let (start, n) = self
+                .block_of(w, &added[i])?
+                .unwrap_or_else(|| (self.prefix(&added[i]).to_vec(), 0));
+            let next = self.next_block(w, &start)?;
+            let j = i + added[i..]
+                .iter()
+                .take_while(|k| {
+                    next.as_deref().is_none_or(|nx| k.as_slice() < nx) && self.prefix(k) == self.prefix(&start)
+                })
+                .count();
+            let j = j.max(i + 1);
+            self.put_split(w, start, n + (j - i) as u64, next.as_deref())?;
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// Writes a block of `n` entries; one of more than `max` is cut, in one pass over its
+    /// entries, into blocks of `max / 2` (the first still at `start`).
+    fn put_split(&self, w: &mut dyn Write, start: Vec<u8>, n: u64, end: Option<&[u8]>) -> Result<()> {
+        if n <= self.max {
+            return w.put(self.blocks, &start, &n.to_be_bytes());
+        }
+        let fill = (self.max / 2).max(1);
+        let seq_end = self.sequence_end(&start);
+        let hi = match end {
+            Some(e) => Bound::Excluded(e),
+            None => seq_end.as_ref().map(Vec::as_slice),
+        };
+        let mut cuts: Vec<(Vec<u8>, u64)> = vec![(start.clone(), 0)];
+        w.scan(self.items, Bound::Included(&start), hi, false, &mut |k, v| {
+            if !(self.counted)(v) {
+                return true;
+            }
+            let last = cuts.last_mut().expect("one at least");
+            if last.1 < fill {
+                last.1 += 1;
+            } else {
+                cuts.push((k.to_vec(), 1));
+            }
+            true
+        })?;
+        for (k, c) in cuts {
+            w.put(self.blocks, &k, &c.to_be_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Uncounts an entry (removed from the items table, or no longer counted).
     pub fn remove(&self, w: &mut dyn Write, key: &[u8]) -> Result<()> {
         let Some((start, n)) = self.block_of(w, key)? else {
@@ -283,6 +377,82 @@ mod tests {
             };
             empty.remove(&mut w, b"\x00abc").unwrap();
             assert_eq!(empty.rank(&w, b"\x00abc", true).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn batches_match_counting() {
+        let counted = |v: &[u8]| v == b"y";
+        for prefix_len in [0usize, 1] {
+            let s = Store::in_memory().unwrap();
+            let cb = CountBlocks {
+                blocks: BLOCKS,
+                items: ITEMS,
+                prefix_len,
+                max: 8,
+                counted: &counted,
+            };
+            let key = |i: u32| {
+                let mut k = vec![(i % 2) as u8];
+                k.extend_from_slice(&(i.wrapping_mul(7919) % 5000).to_be_bytes());
+                k
+            };
+            let mut live = std::collections::BTreeSet::new();
+            let mut next = 0u32;
+            for round in 0..40u32 {
+                let mut w = s.write().unwrap();
+                let (mut added, mut removed) = (Vec::new(), Vec::new());
+                // batches of every size: one, a block's worth, several blocks' worth
+                for _ in 0..[1, 7, 30, 3][round as usize % 4] {
+                    let k = key(next);
+                    next += 1;
+                    let counted = !next.is_multiple_of(6);
+                    w.put(ITEMS, &k, if counted { b"y" } else { b"n" }).unwrap();
+                    if counted && live.insert(k.clone()) {
+                        added.push(k);
+                    }
+                }
+                // some of the earlier ones go
+                let gone: Vec<Vec<u8>> = live
+                    .iter()
+                    .filter(|k| !added.contains(k))
+                    .step_by(5 + round as usize % 3)
+                    .take(round as usize % 9)
+                    .cloned()
+                    .collect();
+                for k in gone {
+                    w.delete(ITEMS, &k).unwrap();
+                    live.remove(&k);
+                    removed.push(k);
+                }
+                cb.apply(&mut w, removed, added).unwrap();
+                w.commit().unwrap();
+                let r = s.read().unwrap();
+                for i in (0..5000u32).step_by(97) {
+                    for p in [0u8, 1] {
+                        let mut k = vec![p];
+                        k.extend_from_slice(&i.to_be_bytes());
+                        for inc in [false, true] {
+                            let got = cb.rank(&r, &k, inc).unwrap().unwrap_or(0);
+                            assert_eq!(
+                                got,
+                                brute(&s, &k, inc, prefix_len),
+                                "round {round}: {k:?} {inc} {prefix_len}"
+                            );
+                        }
+                    }
+                }
+                // no block over the limit
+                r.scan(BLOCKS, Bound::Unbounded, Bound::Unbounded, false, &mut |k, v| {
+                    assert!(
+                        u64_of(v) <= cb.max,
+                        "round {round} prefix {prefix_len}: block {k:?} holds {}",
+                        u64_of(v)
+                    );
+                    true
+                })
+                .unwrap();
+            }
         }
     }
 }

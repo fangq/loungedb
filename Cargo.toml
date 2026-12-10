@@ -29,6 +29,7 @@ lounge-http = { path = "crates/http" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
 axum = "0.8"
 indexmap = "2"
+serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 thiserror = "2"
 proptest = "1"

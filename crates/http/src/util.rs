@@ -162,8 +162,8 @@ impl Req {
     pub fn json_param(&self, name: &str) -> Result<Option<JValue>, ApiError> {
         match self.param(name) {
             None => Ok(None),
-            Some(v) => serde_json::from_str::<serde_json::Value>(v)
-                .map(|j| Some(j.into()))
+            Some(v) => serde_json::from_str::<JValue>(v)
+                .map(Some)
                 .map_err(|_| ApiError::bad_request(format!("Invalid JSON for parameter {name}"))),
         }
     }
@@ -208,9 +208,7 @@ impl Req {
             }
             return Ok(v);
         }
-        serde_json::from_slice::<serde_json::Value>(&self.body)
-            .map(JValue::from)
-            .map_err(|_| ApiError::bad_request("invalid UTF-8 JSON"))
+        serde_json::from_slice::<JValue>(&self.body).map_err(|_| ApiError::bad_request("invalid UTF-8 JSON"))
     }
 
     /// The body as a JSON object.

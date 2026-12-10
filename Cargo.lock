@@ -1089,6 +1089,8 @@ name = "lounge-jvalue"
 version = "0.1.0"
 dependencies = [
  "indexmap",
+ "proptest",
+ "serde",
  "serde_json",
 ]
 

@@ -106,6 +106,32 @@ pub(crate) fn count_live(w: &mut dyn Write, id: &str, was: bool, is: bool) -> Re
     Ok(())
 }
 
+/// Changes to the count blocks gathered over a write, applied together.
+#[derive(Default)]
+pub(crate) struct BlockCounts {
+    pub seq_gone: Vec<Vec<u8>>,
+    pub seq_new: Vec<Vec<u8>>,
+    pub id_gone: Vec<Vec<u8>>,
+    pub id_new: Vec<Vec<u8>>,
+}
+
+impl BlockCounts {
+    /// [`count_live`], gathered.
+    pub fn live(&mut self, id: &str, was: bool, is: bool) {
+        match (was, is) {
+            (false, true) => self.id_new.push(id.as_bytes().to_vec()),
+            (true, false) => self.id_gone.push(id.as_bytes().to_vec()),
+            _ => {}
+        }
+    }
+
+    pub fn apply(self, w: &mut dyn Write) -> Result<(), Error> {
+        seq_blocks().apply(w, self.seq_gone, self.seq_new)?;
+        id_blocks().apply(w, self.id_gone, self.id_new)?;
+        Ok(())
+    }
+}
+
 /// CouchDB's default `revs_limit`.
 pub const DEFAULT_REVS_LIMIT: u64 = 1000;
 
@@ -486,6 +512,7 @@ impl Database {
         // merge, in order, each id once
         let mut seq = u64_be(w.get(META, UPDATE_SEQ)?);
         let mut design = false;
+        let mut counts = BlockCounts::default();
         let (mut docs_live, mut docs_deleted) = (u64_be(w.get(META, DOC_COUNT)?), u64_be(w.get(META, DOC_DEL_COUNT)?));
         let replicated = !opts.new_edits || opts.all_or_nothing;
         for id in &order {
@@ -561,13 +588,15 @@ impl Database {
             for gone in stored_revs(&old.tree).difference(&stored_revs(&info.tree)) {
                 w.delete(BODIES, &body_key(id, gone))?;
             }
-            if old.seq != 0 {
-                delete_seq(&mut w, old.seq)?;
+            // the count blocks are brought up to date once, after the batch
+            if old.seq != 0 && w.delete(BY_SEQ, &old.seq.to_be_bytes())? {
+                counts.seq_gone.push(old.seq.to_be_bytes().to_vec());
             }
-            put_seq(&mut w, seq, id)?;
+            w.put(BY_SEQ, &seq.to_be_bytes(), id.as_bytes())?;
+            counts.seq_new.push(seq.to_be_bytes().to_vec());
             design |= id.starts_with("_design/");
             w.put(BY_ID, id.as_bytes(), &info.encode())?;
-            count_live(&mut w, id, !old.tree.is_empty() && !old.deleted, !info.deleted)?;
+            counts.live(id, !old.tree.is_empty() && !old.deleted, !info.deleted);
             // counts
             if !old.tree.is_empty() {
                 if old.deleted {
@@ -582,6 +611,7 @@ impl Database {
                 docs_live += 1;
             }
         }
+        counts.apply(&mut w)?;
         w.put(META, UPDATE_SEQ, &seq.to_be_bytes())?;
         w.put(META, DOC_COUNT, &docs_live.to_be_bytes())?;
         w.put(META, DOC_DEL_COUNT, &docs_deleted.to_be_bytes())?;

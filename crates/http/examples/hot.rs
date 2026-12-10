@@ -54,10 +54,17 @@ async fn main() {
         .unwrap(),
     );
     call(&app, "PUT", "/db", None).await;
-    for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
-        let docs: Vec<Value> = chunk.iter().map(|&i| doc(i)).collect();
-        call(&app, "POST", "/db/_bulk_docs", Some(json!({ "docs": docs }))).await;
+    let bodies: Vec<Value> = (0..n)
+        .collect::<Vec<_>>()
+        .chunks(1000)
+        .map(|chunk| json!({ "docs": chunk.iter().map(|&i| doc(i)).collect::<Vec<_>>() }))
+        .collect();
+    let t = Instant::now();
+    for body in bodies {
+        call(&app, "POST", "/db/_bulk_docs", Some(body)).await;
     }
+    let s = t.elapsed().as_secs_f64();
+    eprintln!("load: {n} docs in {s:.3}s = {:.0} docs/s", n as f64 / s);
     call(
         &app,
         "PUT",

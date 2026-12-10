@@ -267,6 +267,91 @@ impl From<serde_json::Value> for JValue {
     }
 }
 
+/// A number's JSON text as [`From<serde_json::Value>`] takes it: an integer that fits, else a
+/// float that writes back as the same text, else the text itself.
+fn number_of_text(text: &str) -> JValue {
+    if let Ok(i) = text.parse::<i64>() {
+        return JValue::Int(i);
+    }
+    if let Ok(u) = text.parse::<u64>() {
+        return JValue::UInt(u);
+    }
+    match text.parse::<f64>() {
+        Ok(f) if f.is_finite() && serde_json::Number::from_f64(f).is_some_and(|m| m.to_string() == text) => {
+            JValue::Float(f)
+        }
+        _ => JValue::BigNum(text.into()),
+    }
+}
+
+/// JSON parsed straight into a value (`serde_json::from_slice::<JValue>`), as going through
+/// `serde_json::Value` would make it, without that copy.
+impl<'de> serde::Deserialize<'de> for JValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<JValue, D::Error> {
+        d.deserialize_any(JVisitor)
+    }
+}
+
+struct JVisitor;
+
+/// The key serde_json gives a number's text under (with `arbitrary_precision`).
+const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
+impl<'de> serde::de::Visitor<'de> for JVisitor {
+    type Value = JValue;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<JValue, E> {
+        Ok(JValue::Null)
+    }
+    fn visit_none<E>(self) -> Result<JValue, E> {
+        Ok(JValue::Null)
+    }
+    fn visit_bool<E>(self, b: bool) -> Result<JValue, E> {
+        Ok(JValue::Bool(b))
+    }
+    fn visit_i64<E>(self, i: i64) -> Result<JValue, E> {
+        Ok(JValue::Int(i))
+    }
+    fn visit_u64<E>(self, u: u64) -> Result<JValue, E> {
+        Ok(i64::try_from(u).map_or(JValue::UInt(u), JValue::Int))
+    }
+    fn visit_f64<E>(self, f: f64) -> Result<JValue, E> {
+        Ok(JValue::from(serde_json::Value::from(f)))
+    }
+    fn visit_str<E>(self, s: &str) -> Result<JValue, E> {
+        Ok(JValue::Str(s.into()))
+    }
+    fn visit_string<E>(self, s: String) -> Result<JValue, E> {
+        Ok(JValue::Str(s.into()))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<JValue, A::Error> {
+        let mut v = Vec::with_capacity(a.size_hint().unwrap_or(0).min(4096));
+        while let Some(x) = a.next_element::<JValue>()? {
+            v.push(x);
+        }
+        Ok(JValue::Array(v))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<JValue, A::Error> {
+        let mut o = Object::new();
+        let Some(first) = a.next_key::<std::borrow::Cow<'de, str>>()? else {
+            return Ok(JValue::Object(o));
+        };
+        if first == NUMBER_TOKEN {
+            let text: String = a.next_value()?;
+            return Ok(number_of_text(&text));
+        }
+        o.insert(first.into(), a.next_value()?);
+        while let Some(k) = a.next_key::<std::borrow::Cow<'de, str>>()? {
+            let v = a.next_value()?;
+            o.insert(k.into(), v);
+        }
+        Ok(JValue::Object(o))
+    }
+}
+
 /// JSON form of a value. N-D arrays become nested lists (complex arrays: `null` until the JData
 /// encoder exists, Phase 4); extensions have no JSON form and become `null`.
 impl JValue {
