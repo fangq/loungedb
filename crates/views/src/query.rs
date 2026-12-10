@@ -258,7 +258,7 @@ impl ViewIndex {
             p.extend_from_slice(&(vi as u16).to_be_bytes());
             p
         };
-        let r = db.read_txn()?;
+        let r = self.file(db)?.read()?;
         // one range, or one per key
         // one range per key, in the keys' order (reversed when descending); the doc id
         // bounds apply within each key

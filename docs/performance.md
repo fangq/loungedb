@@ -24,6 +24,10 @@ settings, conflicts for map functions): within run-to-run noise of the numbers a
 (GET one document 95-102k/s, `_jpath` 140-190k/s, JS view build 61k docs/s). Short
 measurements here vary by 10-15% between runs.
 
+Rechecked again after indexes moved to files of their own (same day, a slower run of the
+machine): view queries 4.0-4.1k/s and grouped reduces 4.0-4.2k/s both before and after the
+move, JS view build 55-62k docs/s; the move costs nothing measurable.
+
 ## Designs
 
 - **JSON output** (`JValue::write_json`): the same bytes serde_json would produce, without

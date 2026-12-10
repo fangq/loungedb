@@ -39,7 +39,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `_security` | 3 | done | 1044-1059 |
 | `_revs_limit` | 3 | done | 1061-1070 |
 | `_purge`, `_purged_infos`, `_purged_infos_limit` | 3 | done | 912, 945, 1072 |
-| `_compact`, `_compact/{ddoc}`, `_view_cleanup` | 3/5 | partial (db compaction) | chttpd_httpd_handlers |
+| `_compact`, `_compact/{ddoc}` (each index in a file of its own), `_view_cleanup` (unused index files) | 3/5 | done | chttpd_httpd_handlers |
 | `_find`, `_index`, `_explain` | 5 | done (json indexes) | mango_httpd |
 | `_time_seq`, `_auto_purge` | – | won't (yet) | 1089 |
 | `_partition/*`, `_temp_view` | – | won't (yet) | |
@@ -82,7 +82,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 ## Elixir suite (test/elixir/test) pass rate
 
 `compat/run-elixir.sh` runs CouchDB's own suite (from a CouchDB checkout, `main` as of
-2026-12) against loungedb in Docker. Last run: **516 of 524 tests pass (98.5%)**; 6 more
+2026-12) against loungedb in Docker. Last run: **517 of 524 tests pass (98.7%)**; 6 more
 are excluded by the suite itself. Replication with CouchDB 3.5.3 both ways, by either
 side's replicator: passing (`compat/run-interop.sh`).
 
@@ -95,7 +95,6 @@ Still failing:
 
 | Difference | Tests |
 |---|---|
-| A view index has no size of its own (it shares the database file) | ViewCompactionTest |
 | A 304 for a document has no `Content-Length: 0` (hyper drops it) | BasicsTest (etag) |
 | `$or` across indexed fields does not pick an index | JSONIndexSelectionTest "with or" |
 | `_users/_changes` as a logged-in non-admin is 403, CouchDB says 401 | UsersDbSecurityTest |

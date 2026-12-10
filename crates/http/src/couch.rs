@@ -323,7 +323,11 @@ impl Couch {
             ));
         }
         let db = match self.path_of(name) {
-            Some(p) => Database::open(name, &p)?,
+            Some(p) => {
+                // indexes left by a database of this name that is gone
+                lounge_views::files::forget(0, Some(&p), true);
+                Database::open(name, &p)?
+            }
             None => Database::in_memory(name)?,
         };
         let h = self.handle(name, db)?;
@@ -364,9 +368,13 @@ impl Couch {
         let mut dbs = self.lock();
         let open = dbs.remove(name);
         let was_open = open.is_some();
-        // its feeds end with it
+        // its feeds end with it, and its indexes
         if let Some(h) = &open {
             h.notifier.close();
+            lounge_views::files::forget(h.db.instance(), None, false);
+        }
+        if let Some(p) = self.path_of(name) {
+            lounge_views::files::forget(0, Some(&p), true);
         }
         match self.path_of(name) {
             Some(p) if p.exists() => {

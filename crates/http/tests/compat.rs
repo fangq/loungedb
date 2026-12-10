@@ -1332,3 +1332,81 @@ async fn feeds_end_with_their_database() {
         .to_bytes();
     assert!(String::from_utf8_lossy(&rest).contains("\"last_seq\""));
 }
+
+/// Each index has a file of its own: `_info` gives its sizes, `_compact/{ddoc}` shrinks it,
+/// `_view_cleanup` deletes unused ones, and a database made again under the same name
+/// starts without the old indexes.
+#[tokio::test]
+async fn index_files() {
+    let dir = std::env::temp_dir().join(format!("lounge-ix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let couch = Couch::new(Config {
+        admins: vec![(ADM.into(), "pass".into())],
+        iterations: 5,
+        data_dir: Some(dir.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let t = T { app: router(couch) };
+    t.ok("PUT", "/ix", None).await;
+    let ddoc = json!({"_id": "_design/foo", "views": {"v": {"map": "function(doc) { emit(doc._id, doc.n); }"}}});
+    t.ok("PUT", "/ix/_design/foo", Some(ddoc.clone())).await;
+    let docs: Vec<Value> = (0..300).map(|i| json!({"_id": format!("d{i:03}"), "n": i})).collect();
+    t.ok("POST", "/ix/_bulk_docs", Some(json!({"docs": docs}))).await;
+    // rows rewritten a few times leave free pages behind
+    for round in 0..3 {
+        let all = t.ok("GET", "/ix/_all_docs", None).await;
+        let docs: Vec<Value> = all["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["id"].as_str().unwrap().starts_with('d'))
+            .map(|r| json!({"_id": r["id"], "_rev": r["value"]["rev"], "n": round, "pad": "x".repeat(200)}))
+            .collect();
+        t.ok("POST", "/ix/_bulk_docs", Some(json!({"docs": docs}))).await;
+        assert_eq!(
+            t.ok("GET", "/ix/_design/foo/_view/v?limit=1", None).await["total_rows"],
+            300
+        );
+    }
+    let files: Vec<_> = std::fs::read_dir(dir.join(".ix_design")).unwrap().flatten().collect();
+    assert_eq!(files.len(), 1);
+    let info = t.ok("GET", "/ix/_design/foo/_info", None).await;
+    let (file, active) = (
+        info["view_index"]["sizes"]["file"].as_u64().unwrap(),
+        info["view_index"]["sizes"]["active"].as_u64().unwrap(),
+    );
+    assert!(active > 0 && active < file, "{info}");
+    let (s, v) = t.call("POST", "/ix/_compact/foo", Some(json!({}))).await;
+    assert_eq!((s, v["ok"].as_bool()), (202, Some(true)));
+    for _ in 0..100 {
+        let info = t.ok("GET", "/ix/_design/foo/_info", None).await;
+        if info["view_index"]["compact_running"] == false && info["view_index"]["sizes"]["file"].as_u64() < Some(file) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let info = t.ok("GET", "/ix/_design/foo/_info", None).await;
+    assert!(info["view_index"]["sizes"]["file"].as_u64().unwrap() < file, "{info}");
+    assert_eq!(
+        t.ok("GET", "/ix/_design/foo/_view/v?key=%22d007%22", None).await["rows"][0]["value"],
+        2
+    );
+    assert_eq!(t.call("POST", "/ix/_compact/nope", Some(json!({}))).await.0, 404);
+    // a changed design document leaves the old index to _view_cleanup
+    let rev = t.ok("GET", "/ix/_design/foo", None).await["_rev"].clone();
+    let ddoc2 =
+        json!({"_id": "_design/foo", "_rev": rev, "views": {"v": {"map": "function(doc) { emit(doc.n, null); }"}}});
+    t.ok("PUT", "/ix/_design/foo", Some(ddoc2)).await;
+    t.ok("GET", "/ix/_design/foo/_view/v?limit=1", None).await;
+    assert_eq!(std::fs::read_dir(dir.join(".ix_design")).unwrap().count(), 2);
+    t.ok("POST", "/ix/_view_cleanup", Some(json!({}))).await;
+    assert_eq!(std::fs::read_dir(dir.join(".ix_design")).unwrap().count(), 1);
+    // gone with the database; a new one of the same name starts empty
+    t.ok("DELETE", "/ix", None).await;
+    assert!(!dir.join(".ix_design").exists());
+    t.ok("PUT", "/ix", None).await;
+    t.ok("PUT", "/ix/_design/foo", Some(ddoc)).await;
+    assert_eq!(t.ok("GET", "/ix/_design/foo/_view/v", None).await["total_rows"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

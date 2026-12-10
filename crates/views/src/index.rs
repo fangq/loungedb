@@ -1,7 +1,8 @@
-//! A design document's views, kept in the database's own file and updated from its changes
-//! (`couch_mrview`).
+//! A design document's views, kept in a file of their own ([`crate::files`]) and updated from
+//! the database's changes (`couch_mrview`).
 //!
-//! Tables, shared by all indexes of a database and keyed by the index signature (16 bytes):
+//! Tables, keyed by the index signature (16 bytes; databases written before indexes had files
+//! of their own kept every index in these tables of the database's file):
 //! - `view_rows`: signature, view number (2 bytes), the key's collation sort key, the document
 //!   id (escaped, terminated), an emit counter (4 bytes) -> BJData `[key, doc id, value]`;
 //! - `view_ids`: signature, document id -> the row keys that document emitted;
@@ -340,7 +341,12 @@ impl ViewIndex {
 
     /// The indexed state.
     pub fn meta(&self, db: &Database) -> Result<Meta, Error> {
-        self.read_meta(&db.read_txn()?)
+        self.read_meta(&self.file(db)?.read()?)
+    }
+
+    /// This index's store.
+    pub fn file(&self, db: &Database) -> Result<std::sync::Arc<crate::files::IndexFile>, Error> {
+        crate::files::file(db, &self.sig)
     }
 
     fn delete_prefix(w: &mut WriteTxn, t: Table, prefix: &[u8]) -> Result<(), Error> {
@@ -361,7 +367,7 @@ impl ViewIndex {
 
     /// Removes everything this index stored.
     pub fn clear(&self, db: &Database) -> Result<(), Error> {
-        let mut w = db.write_txn()?;
+        let mut w = self.file(db)?.write()?;
         Self::delete_prefix(&mut w, ROWS, &self.sig)?;
         Self::delete_prefix(&mut w, IDS, &self.sig)?;
         Self::delete_prefix(&mut w, BLOCKS, &self.sig)?;
@@ -516,7 +522,7 @@ impl ViewIndex {
         let purge_seq = db.purge_seq()?;
         if purge_seq > meta.purge_seq {
             let infos = db.purged_infos(meta.purge_seq)?;
-            let mut w = db.write_txn()?;
+            let mut w = self.file(db)?.write()?;
             for p in &infos {
                 self.remove_doc(&mut w, &p.id, &mut meta.counts)?;
             }
@@ -576,7 +582,7 @@ impl ViewIndex {
                 };
                 work.push((id, emitted));
             }
-            let mut w = db.write_txn()?;
+            let mut w = self.file(db)?.write()?;
             for (id, emitted) in &work {
                 if !fresh {
                     self.remove_doc(&mut w, id, &mut meta.counts)?;
@@ -590,7 +596,7 @@ impl ViewIndex {
             w.commit()?;
         }
         if fresh {
-            let mut w = db.write_txn()?;
+            let mut w = self.file(db)?.write()?;
             blocks().rebuild_within(&mut w, &self.sig)?;
             meta.collator = done_tag;
             w.put(META, &self.sig, &meta.encode())?;
@@ -650,27 +656,25 @@ pub fn live_signatures(db: &Database) -> Result<HashSet<[u8; 16]>, Error> {
     Ok(out)
 }
 
-/// Deletes the index data no design document uses any more.
+/// Deletes the indexes no design document uses any more, and what indexes written before
+/// they had files of their own left in the database's file.
 pub fn cleanup(db: &Database) -> Result<usize, Error> {
     let live = live_signatures(db)?;
-    let mut dead = Vec::new();
-    db.read_txn()?
-        .scan(META, Bound::Unbounded, Bound::Unbounded, false, &mut |k, _| {
-            if let Ok(sig) = <[u8; 16]>::try_from(k) {
-                if !live.contains(&sig) {
-                    dead.push(sig);
-                }
-            }
-            true
-        })?;
-    let mut w = db.write_txn()?;
+    let dead: Vec<[u8; 16]> = crate::files::signatures(db)
+        .into_iter()
+        .filter(|s| !live.contains(s))
+        .collect();
     for sig in &dead {
-        ViewIndex::delete_prefix(&mut w, ROWS, sig)?;
-        ViewIndex::delete_prefix(&mut w, IDS, sig)?;
-        ViewIndex::delete_prefix(&mut w, BLOCKS, sig)?;
-        w.delete(META, sig)?;
+        crate::files::remove(db, sig)?;
     }
-    w.commit()?;
+    let legacy = !db.read_txn()?.is_empty(META)?;
+    if legacy {
+        let mut w = db.write_txn()?;
+        for t in [ROWS, IDS, BLOCKS, META] {
+            ViewIndex::delete_prefix(&mut w, t, &[])?;
+        }
+        w.commit()?;
+    }
     Ok(dead.len())
 }
 
@@ -691,10 +695,12 @@ pub(crate) fn decode_row(b: &[u8]) -> Result<(JValue, String, JValue), Error> {
 /// `_info`'s numbers for an index.
 pub fn info(ix: &ViewIndex, db: &Database) -> Result<JValue, Error> {
     let m = ix.meta(db)?;
+    let f = ix.file(db)?;
+    let (file, active) = f.sizes()?;
     let mut sizes = Object::new();
-    sizes.insert("file".into(), JValue::Int(0));
-    sizes.insert("active".into(), JValue::Int(0));
-    sizes.insert("external".into(), JValue::Int(0));
+    sizes.insert("file".into(), JValue::UInt(file));
+    sizes.insert("active".into(), JValue::UInt(active));
+    sizes.insert("external".into(), JValue::UInt(active));
     let mut o = Object::new();
     o.insert("signature".into(), JValue::Str(ix.signature().into()));
     o.insert("language".into(), JValue::Str(ix.language.as_str().into()));
@@ -702,7 +708,7 @@ pub fn info(ix: &ViewIndex, db: &Database) -> Result<JValue, Error> {
     o.insert("update_seq".into(), JValue::Int(m.seq as i64));
     o.insert("purge_seq".into(), JValue::Int(m.purge_seq as i64));
     o.insert("updater_running".into(), JValue::Bool(false));
-    o.insert("compact_running".into(), JValue::Bool(false));
+    o.insert("compact_running".into(), JValue::Bool(f.compacting()));
     o.insert("waiting_clients".into(), JValue::Int(0));
     o.insert("waiting_commit".into(), JValue::Bool(false));
     o.insert(

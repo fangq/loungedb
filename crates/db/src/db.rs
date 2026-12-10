@@ -151,6 +151,10 @@ pub struct OpenOptions {
 /// A database.
 pub struct Database {
     name: String,
+    /// The file, when there is one.
+    path: Option<std::path::PathBuf>,
+    /// Unique to this open database (indexes in memory are kept by it).
+    instance: u64,
     /// Shared by transactions; taken exclusively to compact the file.
     store: RwLock<Store>,
     /// Which attachments are stored gzip-encoded.
@@ -227,15 +231,17 @@ struct Prepared {
 impl Database {
     /// Opens (or creates) the database stored at `path`.
     pub fn open(name: &str, path: impl AsRef<Path>) -> Result<Database, Error> {
-        Database::with_store(name, Store::open(path)?)
+        let p = path.as_ref().to_path_buf();
+        Database::with_store(name, Store::open(&p)?, Some(p))
     }
 
     /// A database in memory, for tests.
     pub fn in_memory(name: &str) -> Result<Database, Error> {
-        Database::with_store(name, Store::in_memory()?)
+        Database::with_store(name, Store::in_memory()?, None)
     }
 
-    fn with_store(name: &str, store: Store) -> Result<Database, Error> {
+    fn with_store(name: &str, store: Store, path: Option<std::path::PathBuf>) -> Result<Database, Error> {
+        static INSTANCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         if store.read()?.get(META, ID_BLOCKS_KEPT)?.is_none() {
             let mut w = store.write()?;
             id_blocks().rebuild(&mut w)?;
@@ -244,6 +250,8 @@ impl Database {
         }
         Ok(Database {
             name: name.into(),
+            path,
+            instance: INSTANCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             store: RwLock::new(store),
             att_compression: RwLock::new(Default::default()),
         })
@@ -251,6 +259,16 @@ impl Database {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The database's file (`None` in memory).
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// A number no other database opened by this process has.
+    pub fn instance(&self) -> u64 {
+        self.instance
     }
 
     /// Which attachments later writes store gzip-encoded (`[attachments]` settings).
@@ -261,12 +279,12 @@ impl Database {
         }
     }
 
-    /// A read snapshot of the database's store (for indexes kept in the same file).
+    /// A read snapshot of the database's store (indexes were kept in the same file once).
     pub fn read_txn(&self) -> Result<lounge_storage::ReadTxn, Error> {
         Ok(self.store().read()?)
     }
 
-    /// The store's write transaction (for indexes kept in the same file).
+    /// The store's write transaction (to clear indexes kept in the same file once).
     pub fn write_txn(&self) -> Result<lounge_storage::WriteTxn, Error> {
         Ok(self.store().write()?)
     }

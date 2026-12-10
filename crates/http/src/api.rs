@@ -114,9 +114,16 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_ensure_full_commit"] => only(&req, &[Method::POST], || {
                     Ok(json(201, &ok_with(vec![("instance_start_time", s("0"))])))
                 }),
-                ["_compact", ..] => only(&req, &[Method::POST], || {
+                ["_compact"] => only(&req, &[Method::POST], || {
                     let h2 = h.clone();
                     std::thread::spawn(move || h2.db.compact());
+                    Ok(json(202, &ok_with(vec![])))
+                }),
+                // a design document's index, in its own file
+                ["_compact", ddoc] => only(&req, &[Method::POST], || {
+                    let ix = crate::views::index_of(&h, &format!("_design/{ddoc}"))?;
+                    let f = ix.file(&h.db).map_err(crate::views::view_error)?;
+                    std::thread::spawn(move || f.compact());
                     Ok(json(202, &ok_with(vec![])))
                 }),
                 ["_view_cleanup"] => crate::views::cleanup(&h, &req),

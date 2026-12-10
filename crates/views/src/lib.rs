@@ -1,7 +1,9 @@
 //! lounge-views: CouchDB views (`couch_mrview`): design document map/reduce functions, indexed
-//! incrementally from a database's changes into its own file, and queried by collation order.
+//! incrementally from a database's changes into a file of their own ([`files`]), and queried by
+//! collation order.
 //! Mango's json indexes are views of language "query".
 
+pub mod files;
 pub mod index;
 pub mod query;
 pub mod reduce;
