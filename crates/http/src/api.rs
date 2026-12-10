@@ -374,7 +374,7 @@ fn purge(h: &DbHandle, req: &Req) -> ApiResult {
         reqs.push((id.to_string(), revs?));
     }
     let purged = h.db.purge(&reqs)?;
-    h.notifier.notify(h.db.info()?.update_seq);
+    h.notify(h.db.info()?.update_seq);
     let mut out = Object::new();
     for ((id, _), revs) in reqs.iter().zip(purged) {
         out.insert(
@@ -516,7 +516,7 @@ fn form_post(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
     }
     validate_att_names(&doc)?;
     let rev = crate::access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
-    h.notifier.notify(h.db.info()?.update_seq);
+    h.notify(h.db.info()?.update_seq);
     Ok(with_etag(
         json(201, &ok_with(vec![("id", s(id)), ("rev", s(rev.to_string()))])),
         &rev.to_string(),
@@ -561,7 +561,7 @@ fn copy_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         atts: src.atts,
     };
     let new_rev = access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
-    h.notifier.notify(h.db.info()?.update_seq);
+    h.notify(h.db.info()?.update_seq);
     let rev = new_rev.to_string();
     Ok(with_etag(
         json(201, &ok_with(vec![("id", s(&target)), ("rev", s(&rev))])),
@@ -810,7 +810,7 @@ fn att_req(couch: &Couch, h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiR
                 }
             }
             let new_rev = crate::access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
-            h.notifier.notify(h.db.info()?.update_seq);
+            h.notify(h.db.info()?.update_seq);
             let status = if req.method == Method::PUT { 201 } else { 200 };
             let mut r = json(status, &ok_with(vec![("id", s(id)), ("rev", s(new_rev.to_string()))]));
             if req.method == Method::PUT {
@@ -1006,7 +1006,7 @@ fn put_doc(
             },
         )?
         .remove(0);
-        h.notifier.notify(h.db.info()?.update_seq);
+        h.notify(h.db.info()?.update_seq);
         match r {
             Ok(r) => r,
             // batch=ok is accepted before it is written: its failures are not reported
@@ -1103,7 +1103,7 @@ fn bulk_docs(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
             all_or_nothing: false,
         },
     )?;
-    h.notifier.notify(h.db.info()?.update_seq);
+    h.notify(h.db.info()?.update_seq);
     let mut out = Vec::new();
     for slot in slots {
         let row = match slot {

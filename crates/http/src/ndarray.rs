@@ -230,7 +230,7 @@ fn write(couch: &Couch, h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult
         ids: vec![rev.id.clone()],
     };
     let new_rev = crate::access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
-    h.notifier.notify(h.db.info()?.update_seq);
+    h.notify(h.db.info()?.update_seq);
     Ok(json(
         201,
         &ok_with(vec![("id", s(id)), ("rev", s(new_rev.to_string()))]),

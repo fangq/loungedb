@@ -64,6 +64,19 @@ impl Default for Config {
 pub struct DbHandle {
     pub db: Database,
     pub notifier: Notifier,
+    name: String,
+    couch: std::sync::Weak<Couch>,
+}
+
+impl DbHandle {
+    /// Announces a new update sequence to the database's feeds, and records the update for
+    /// `/_db_updates`.
+    pub fn notify(&self, seq: u64) {
+        self.notifier.notify(seq);
+        if let Some(c) = self.couch.upgrade() {
+            c.db_event("updated", &self.name);
+        }
+    }
 }
 
 /// The server.
@@ -88,6 +101,8 @@ pub struct Couch {
     pub(crate) me: std::sync::Weak<Couch>,
     /// `/_node/_local/_config` (made on first use).
     pub(crate) node_config: crate::node::NodeConfig,
+    /// Database events for `/_db_updates`, not yet written.
+    pub(crate) db_events: Arc<crate::db_updates::Events>,
     started: std::time::Instant,
 }
 
@@ -151,6 +166,7 @@ impl Couch {
             replicator: lounge_replicator::Scheduler::new(),
             me: std::sync::Weak::new(),
             node_config: crate::node::NodeConfig::new(),
+            db_events: Default::default(),
             started: std::time::Instant::now(),
         };
         // kept in the data directory, so they survive restarts
@@ -233,7 +249,7 @@ impl Couch {
         // a conflict means another request made it first
         if h.db.update_docs(vec![doc], Default::default()).is_ok() {
             if let Ok(i) = h.db.info() {
-                h.notifier.notify(i.update_seq);
+                h.notify(i.update_seq);
             }
         }
     }
@@ -251,12 +267,19 @@ impl Couch {
         self.dbs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn handle(db: Database) -> Result<Arc<DbHandle>, ApiError> {
+    fn handle(&self, name: &str, db: Database) -> Result<Arc<DbHandle>, ApiError> {
         let seq = db.info()?.update_seq;
         Ok(Arc::new(DbHandle {
             db,
             notifier: Notifier::new(seq),
+            name: name.into(),
+            couch: self.me.clone(),
         }))
+    }
+
+    /// Records a database event (`created`, `updated`, `deleted`) for `/_db_updates`.
+    pub(crate) fn db_event(&self, kind: &str, name: &str) {
+        self.db_events.record(&self.me, kind, name);
     }
 
     /// An existing database (opened on first use), or `not_found`.
@@ -267,7 +290,7 @@ impl Couch {
         }
         match self.path_of(name) {
             Some(p) if p.is_file() => {
-                let h = Couch::handle(Database::open(name, &p)?)?;
+                let h = self.handle(name, Database::open(name, &p)?)?;
                 dbs.insert(name.into(), h.clone());
                 Ok(h)
             }
@@ -291,9 +314,10 @@ impl Couch {
             Some(p) => Database::open(name, &p)?,
             None => Database::in_memory(name)?,
         };
-        let h = Couch::handle(db)?;
+        let h = self.handle(name, db)?;
         dbs.insert(name.into(), h.clone());
         drop(dbs);
+        self.db_event("created", name);
         // the default security object is the new database's own (couch_db_updater:
         // default_security_object/1): admin_only, or open with everyone/admin_local
         let open = matches!(
@@ -330,9 +354,15 @@ impl Couch {
         match self.path_of(name) {
             Some(p) if p.exists() => {
                 std::fs::remove_file(&p).map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?;
+                drop(dbs);
+                self.db_event("deleted", name);
                 Ok(())
             }
-            _ if was_open && self.config.data_dir.is_none() => Ok(()),
+            _ if was_open && self.config.data_dir.is_none() => {
+                drop(dbs);
+                self.db_event("deleted", name);
+                Ok(())
+            }
             _ => Err(ApiError::new(404, "not_found", "Database does not exist.")),
         }
     }

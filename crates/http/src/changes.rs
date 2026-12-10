@@ -26,6 +26,8 @@ enum Feed {
 #[derive(Clone, Debug)]
 enum Filter {
     None,
+    /// `/_db_updates`: the event documents of `_global_changes`, as event rows.
+    DbEvents,
     DocIds(Vec<String>),
     Design,
     /// `_selector`: Mango.
@@ -239,6 +241,7 @@ fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiE
             last_seen = c.seq;
             let keep = match &a.filter {
                 Filter::None => true,
+                Filter::DbEvents => crate::db_updates::event_of(&c.id).is_some(),
                 Filter::DocIds(ids) => ids.contains(&c.id),
                 Filter::Design => c.id.starts_with("_design/"),
                 Filter::Selector(sel) => {
@@ -299,6 +302,22 @@ fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiE
         update_seq.max(since)
     };
     let mut rows = Vec::with_capacity(found.len());
+    if matches!(a.filter, Filter::DbEvents) {
+        for c in found {
+            let (db, kind) = crate::db_updates::event_of(&c.id).expect("filtered");
+            let row = obj(vec![
+                ("db_name", s(db)),
+                ("type", s(kind)),
+                ("seq", s(format_seq(c.seq))),
+            ]);
+            rows.push((c.seq, row));
+        }
+        return Ok(Batch {
+            rows,
+            last_seq,
+            pending: 0,
+        });
+    }
     for c in found {
         let mut row = vec![
             ("seq", s(format_seq(c.seq))),
@@ -361,15 +380,20 @@ pub async fn changes(couch: Arc<Couch>, db: String, req: Req) -> Result<Response
         Ok((h, a))
     })
     .await?;
+    stream_or_normal(h, args).await
+}
+
+/// The normal feed's one response, or a streamed one for the others.
+async fn stream_or_normal(h: Arc<DbHandle>, args: Args) -> Result<Response, ApiError> {
     if args.feed == Feed::Normal {
         let (h2, a2) = (h.clone(), args.clone());
         let b = blocking(move || collect(&h2, &a2, a2.since, a2.limit.unwrap_or(u64::MAX))).await?;
         let rows: Vec<String> = b.rows.iter().map(|(_, r)| to_json(r)).collect();
         let text = format!(
-            "{{\"results\":[\n{}\n],\n\"last_seq\":{},\"pending\":{}}}\n",
+            "{{\"results\":[\n{}\n],\n\"last_seq\":{}{}}}\n",
             rows.join(",\n"),
             to_json(&s(format_seq(b.last_seq))),
-            b.pending
+            pending_field(&args, b.pending)
         );
         return Ok(respond(Body::from(text), false));
     }
@@ -380,6 +404,81 @@ pub async fn changes(couch: Arc<Couch>, db: String, req: Req) -> Result<Response
         rx.recv().await.map(|b| (Ok::<Bytes, std::convert::Infallible>(b), rx))
     });
     Ok(respond(Body::from_stream(stream), eventsource))
+}
+
+/// `,"pending":n` after `last_seq`; `/_db_updates` has none.
+fn pending_field(a: &Args, pending: u64) -> String {
+    if matches!(a.filter, Filter::DbEvents) {
+        String::new()
+    } else {
+        format!(",\"pending\":{pending}")
+    }
+}
+
+/// `GET /_db_updates` (`global_changes_httpd:handle_global_changes_req/1`): server admins
+/// only; `feed`, `since`, `limit`, `descending`, `heartbeat` and `timeout` as for `_changes`.
+pub async fn db_updates(couch: Arc<Couch>, req: Req) -> Result<Response, ApiError> {
+    if req.method != Method::GET && req.method != Method::HEAD {
+        return Err(ApiError::method_not_allowed("GET"));
+    }
+    crate::access::check_server_admin(&req)?;
+    let (h, args) = blocking(move || {
+        let h = couch.get_db(crate::db_updates::DB)?;
+        let feed = match req.param("feed").unwrap_or("normal") {
+            "normal" => Feed::Normal,
+            "longpoll" => Feed::Longpoll,
+            "continuous" => Feed::Continuous,
+            "eventsource" => Feed::EventSource,
+            _ => {
+                return Err(ApiError::bad_request(
+                    "Supported `feed` types: normal, continuous, longpoll, eventsource",
+                ))
+            }
+        };
+        let int = |name: &str| -> Result<Option<u64>, ApiError> {
+            match req.param(name) {
+                None => Ok(None),
+                Some(v) => v
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(|_| ApiError::bad_request("invalid_integer")),
+            }
+        };
+        let since = match parse_since(req.param("since").unwrap_or("0")) {
+            Since::Seq(n) => n,
+            Since::Now => h.db.info()?.update_seq,
+        };
+        let heartbeat = match req.param("heartbeat") {
+            None | Some("false") => None,
+            Some("true") => Some(DEFAULT_TIMEOUT),
+            Some(_) => int("heartbeat")?.map(|n| Duration::from_millis(n.max(1))),
+        };
+        let a = Args {
+            feed,
+            since,
+            limit: int("limit")?,
+            descending: req.param("descending") == Some("true"),
+            include_docs: false,
+            attachments: false,
+            att_encoding_info: false,
+            conflicts: false,
+            style: ChangesStyle::MainOnly,
+            filter: Filter::DbEvents,
+            heartbeat,
+            heartbeat_seq: false,
+            timeout: int("timeout")?.map_or(DEFAULT_TIMEOUT, |n| Duration::from_millis(n.max(1))),
+        };
+        Ok((h, a))
+    })
+    .await?;
+    if args.limit == Some(0) && args.feed == Feed::Normal {
+        let text = format!(
+            "{{\"results\":[\n\n],\n\"last_seq\":{}}}\n",
+            to_json(&s(format_seq(args.since)))
+        );
+        return Ok(respond(Body::from(text), false));
+    }
+    stream_or_normal(h, args).await
 }
 
 fn respond(body: Body, eventsource: bool) -> Response {
@@ -476,14 +575,14 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
     }
     let end = match a.feed {
         Feed::Continuous => format!(
-            "{{\"last_seq\":{},\"pending\":{}}}\n",
+            "{{\"last_seq\":{}{}}}\n",
             to_json(&s(format_seq(last_seq))),
-            pending
+            pending_field(&a, pending)
         ),
         Feed::Longpoll => format!(
-            "\n],\n\"last_seq\":{},\"pending\":{}}}\n",
+            "\n],\n\"last_seq\":{}{}}}\n",
             to_json(&s(format_seq(last_seq))),
-            pending
+            pending_field(&a, pending)
         ),
         _ => String::new(),
     };

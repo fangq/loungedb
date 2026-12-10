@@ -238,7 +238,7 @@ fn record_state(couch: &Couch, db: &str, doc_id: &str, state: &str, extra: Vec<(
     }
     if h.db.update_docs(vec![doc], UpdateOptions::default()).is_ok() {
         if let Ok(i) = h.db.info() {
-            h.notifier.notify(i.update_seq);
+            h.notify(i.update_seq);
         }
     }
 }

@@ -267,7 +267,7 @@ fn delete_index(couch: &Couch, h: &DbHandle, req: &Req, id: &str, name: Option<&
         ids: vec![rev.id],
     };
     crate::access::update(couch, h, req, vec![d], UpdateOptions::default())?.remove(0)?;
-    h.notifier.notify(h.db.info()?.update_seq);
+    h.notify(h.db.info()?.update_seq);
     Ok(())
 }
 
@@ -407,7 +407,7 @@ fn create_index(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
         };
     }
     crate::access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
-    h.notifier.notify(h.db.info()?.update_seq);
+    h.notify(h.db.info()?.update_seq);
     Ok(json(
         200,
         &obj(vec![

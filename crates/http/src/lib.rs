@@ -9,6 +9,7 @@ mod api;
 mod auth;
 mod changes;
 pub mod couch;
+mod db_updates;
 mod find;
 pub mod lenient;
 mod multipart;
@@ -217,6 +218,9 @@ async fn handle_inner(
     if let [first] = req.path.as_slice() {
         if first == "_replicate" {
             return replicate::replicate(couch, req).await;
+        }
+        if first == "_db_updates" {
+            return changes::db_updates(couch, req).await;
         }
     }
     if req.path.len() == 1 && req.path[0] == "_session" {

@@ -961,3 +961,71 @@ async fn session_redirects() {
     let (s, h, _) = t.req("DELETE", "/_session?next=/", &[("host", "h")], Vec::new()).await;
     assert_eq!((s, h["location"].to_str().unwrap()), (302, "http://h/"));
 }
+
+/// `/_db_updates` reads `_global_changes`, which the server fills in batches.
+#[tokio::test]
+async fn db_updates_feed() {
+    let t = T::new();
+    let (s, _) = t.call("GET", "/_db_updates", None).await;
+    assert_eq!(s, 404, "no _global_changes yet");
+    t.ok("PUT", "/_global_changes", None).await;
+    t.ok("PUT", "/a", None).await;
+    t.ok("PUT", "/a/d", Some(json!({}))).await;
+    // events are written a moment later
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        let v = t.ok("GET", "/_db_updates", None).await;
+        rows = v["results"].as_array().unwrap().clone();
+        if rows.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut seen: Vec<(String, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["db_name"].as_str().unwrap().into(),
+                r["type"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [("a".to_string(), "created".to_string()), ("a".into(), "updated".into())]
+    );
+    assert!(rows[0]["seq"].is_string());
+    let v = t.ok("GET", "/_db_updates", None).await;
+    assert!(v.get("pending").is_none());
+    let last = v["last_seq"].as_str().unwrap().to_string();
+    // a longpoll from there wakes on the next event
+    t.ok("DELETE", "/a", None).await;
+    let v = t
+        .ok(
+            "GET",
+            &format!("/_db_updates?feed=longpoll&timeout=5000&since={last}"),
+            None,
+        )
+        .await;
+    assert_eq!(v["results"][0]["db_name"], "a");
+    assert_eq!(v["results"][0]["type"], "deleted");
+    // limit, continuous
+    let (_, _, b) = t
+        .req("GET", "/_db_updates?feed=continuous&limit=1", &[], Vec::new())
+        .await;
+    let lines: Vec<Value> = String::from_utf8(b)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0]["db_name"].is_string() && lines[1]["last_seq"].is_string());
+    // admins only; bad arguments
+    let (s, _) = t.with("GET", "/_db_updates", None, &[("authorization", "")]).await;
+    assert_eq!(s, 401);
+    assert_eq!(t.call("GET", "/_db_updates?feed=nope", None).await.0, 400);
+    assert_eq!(t.call("GET", "/_db_updates?limit=-1", None).await.0, 400);
+    assert_eq!(t.call("POST", "/_db_updates", Some(json!({}))).await.0, 405);
+}
