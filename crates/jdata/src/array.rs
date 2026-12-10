@@ -154,7 +154,8 @@ impl Layout {
         Ok((st(lo), st(hi)))
     }
 
-    fn decode_tile(&self, c: u64, payload: &[u8]) -> Result<Vec<u8>, Error> {
+    /// Tile `c`'s elements from its stored payload: decompressed, and unshuffled.
+    pub fn decode_tile(&self, c: u64, payload: &[u8]) -> Result<Vec<u8>, Error> {
         let raw = self.codec.decompress(payload, self.grid.tile_bytes(c))?;
         Ok(if self.shuffle > 1 {
             unshuffle(&raw, self.shuffle)
@@ -180,12 +181,28 @@ impl Layout {
         hi: &[u64],
         mut fetch: impl FnMut(usize) -> Result<Vec<u8>, Error>,
     ) -> Result<Vec<u8>, Error> {
+        self.read_region_tiles(lo, hi, |c| {
+            self.decode_tile(c as u64, &fetch(c)?).map(std::sync::Arc::new)
+        })
+    }
+
+    /// [`Layout::read_region`] with `tile` giving tile `c` decoded ([`Layout::decode_tile`]),
+    /// for a caller that keeps decoded tiles.
+    pub fn read_region_tiles(
+        &self,
+        lo: &[u64],
+        hi: &[u64],
+        mut tile: impl FnMut(usize) -> Result<std::sync::Arc<Vec<u8>>, Error>,
+    ) -> Result<Vec<u8>, Error> {
         let (slo, shi) = self.bounds(lo, hi)?;
         let n: u64 = slo.iter().zip(&shi).map(|(a, b)| b - a).product();
         let mut out = vec![0u8; n as usize * self.grid.es];
         for c in self.grid.meeting(&slo, &shi) {
-            let tile = self.decode_tile(c, &fetch(c as usize)?)?;
-            self.grid.to_region(c, &tile, &slo, &shi, &mut out);
+            let t = tile(c as usize)?;
+            if t.len() != self.grid.tile_bytes(c) {
+                return Err(Error::Corrupt(format!("tile {c} decodes to {} bytes", t.len())));
+            }
+            self.grid.to_region(c, &t, &slo, &shi, &mut out);
         }
         Ok(out)
     }

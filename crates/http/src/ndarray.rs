@@ -117,6 +117,59 @@ fn array_at<'a>(v: &'a JValue, steps: &[Step], p: &str) -> Result<&'a lounge_jva
     }
 }
 
+/// A decoded tile's name: its stored bytes (by content) and how they decode.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TileKey {
+    blob: [u8; 32],
+    codec: lounge_jdata::Codec,
+    shuffle: usize,
+    bytes: usize,
+}
+
+/// Decoded tiles, up to a byte budget; the oldest go first.
+struct TileCache {
+    budget: usize,
+    held: usize,
+    map: std::collections::HashMap<TileKey, std::sync::Arc<Vec<u8>>>,
+    order: std::collections::VecDeque<TileKey>,
+}
+
+impl TileCache {
+    fn get(&mut self, k: &TileKey) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.map.get(k).cloned()
+    }
+
+    fn put(&mut self, k: TileKey, t: std::sync::Arc<Vec<u8>>) {
+        if t.len() > self.budget / 4 || self.map.contains_key(&k) {
+            return;
+        }
+        self.held += t.len();
+        self.map.insert(k, t);
+        self.order.push_back(k);
+        while self.held > self.budget {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(t) = self.map.remove(&old) {
+                self.held -= t.len();
+            }
+        }
+    }
+}
+
+/// The server's decoded tiles (64 MiB of them).
+fn tiles() -> std::sync::MutexGuard<'static, TileCache> {
+    static C: std::sync::OnceLock<std::sync::Mutex<TileCache>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        std::sync::Mutex::new(TileCache {
+            budget: 64 << 20,
+            held: 0,
+            map: Default::default(),
+            order: Default::default(),
+        })
+    })
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+}
+
 /// `GET` or `PUT .../_region/{path}`.
 pub fn region(couch: &Couch, h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
     match req.method {
@@ -135,9 +188,29 @@ fn read(h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
     let items = lounge_jdata::array::payloads(o);
     let (lo, hi) = parse_region(req.param("r"), &l.dims)?;
     let bytes = l
-        .read_region(&lo, &hi, |c| {
-            h.db.payload_data(id, items[c])
-                .map_err(|e| lounge_jdata::Error::Corrupt(e.reason()))
+        .read_region_tiles(&lo, &hi, |c| {
+            let fetch = || {
+                h.db.payload_data(id, items[c])
+                    .map_err(|e| lounge_jdata::Error::Corrupt(e.reason()))
+            };
+            // a tile stored apart is named by its content: decoded once, kept a while
+            match lounge_db::jdata::as_blob_ref(items[c]) {
+                Some((blob, _)) => {
+                    let key = TileKey {
+                        blob: blob.0,
+                        codec: l.codec,
+                        shuffle: l.shuffle,
+                        bytes: l.grid.tile_bytes(c as u64),
+                    };
+                    if let Some(t) = tiles().get(&key) {
+                        return Ok(t);
+                    }
+                    let t = std::sync::Arc::new(l.decode_tile(c as u64, &fetch()?)?);
+                    tiles().put(key, t.clone());
+                    Ok(t)
+                }
+                None => Ok(std::sync::Arc::new(l.decode_tile(c as u64, &fetch()?)?)),
+            }
         })
         .map_err(jerr)?;
     let dims: Vec<u64> = lo.iter().zip(&hi).map(|(a, b)| b - a).collect();

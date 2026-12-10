@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use crate::Error;
 
 /// A codec named by `_ArrayZipType_`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Codec {
     Zlib,
     Gzip,
