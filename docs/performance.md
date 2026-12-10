@@ -106,6 +106,89 @@ than in the second round on both builds).
 Databases made before the groups get them when opened; view indexes made before them are
 rebuilt once (layout `+blocks3`).
 
+## Against CouchDB 3.5.3 (2026-12-10)
+
+`compat/run-h2h.sh` runs the same HTTP requests (`crates/http/examples/h2h.rs`) against CouchDB
+3.5.3 (the `couchdb:3` image) and loungedb. Both servers run in that image, on the same 8
+CPUs (4 cores), with the same settings (`compat/h2h.ini`: one shard, warnings-only logs,
+limits raised for a 16 MB JSON document), and only the one under test runs. The client runs
+in a third container on the other 8 CPUs, on one private Docker network. The numbers are the
+best of 3 rounds (requests/s, or ms where marked); `compat/h2h-report.py` makes the table.
+The machine also ran someone else's job using about 4 CPUs throughout, so expect ±10%.
+
+Small documents (20,000 of about 300 bytes; a JS view with `_stats`; a Mango index):
+
+| test | conc | CouchDB | loungedb | ratio |
+|---|---|---|---|---|
+| GET one document | 1 | 4,214 | 51,679 | 12× |
+| GET one document | 16 | 21,078 | 336,356 | 16× |
+| PUT one new document | 1 | 850 | 2,312 | 2.7× |
+| PUT one new document | 16 | 5,717 | 2,595 → 3,591 (group commit) | 0.45× → 0.6-0.9× |
+| `_bulk_docs`, 1000 per request | 1 | 39 | 74 → 80 | 1.9-2.5× |
+| `_all_docs`, 100 rows | 16 | 6,436 | 159,743 | 25× |
+| `_all_docs?include_docs`, 100 rows | 16 | 2,170 | 36,861 | 17× |
+| view `key=`, 20 rows | 16 | 12,815 | 210,583 | 16× |
+| view reduce `group=true` | 16 | 1,211 | 139,132 | 115× |
+| `_find` with an index, 25 rows | 16 | 641 | 55,944 | 87× |
+| `_find` without an index (scan of 20k) | 4 | 10.9 | 614 | 56× |
+| `_changes?include_docs`, 100 rows | 16 | 1,690 | 24,602 | 15× |
+| `_bulk_get`, 100 documents | 16 | 1,444 | 33,315 | 23× |
+| load: JS view build, Mango index build | | 42k, 54k docs/s | 74k, 217k docs/s | 1.8×, 4× |
+
+An 8 MiB volume (128³ float32), stored as CouchDB users store one: a JSON list (16 MB of
+text), one binary attachment, or 64 attachments of 32³ tiles. loungedb also takes a chunked
+JData array (zstd, byte-shuffled, 32³ tiles), sent as BJData or JSON, and a plain BJData
+typed array. One connection; ms per request:
+
+| test | CouchDB | loungedb |
+|---|---|---|
+| upload: JSON list | 580 | 607 → 442 |
+| upload: one attachment | 38 | 63 (each 1 MiB chunk zstd-compressed at rest) |
+| upload: 64 tile attachments | 68 | 73 |
+| upload: JData tiles as BJData / as JSON | – | 15 / 22.5 (compressed by the client) |
+| upload: BJData typed array | – | 61 |
+| read whole: JSON list | 236 | 89 |
+| read whole: one attachment | 24 | 7.2 |
+| read whole: JData doc as JSON (base64 tiles) / as BJData | – | 5.5 / 2.0 |
+| read whole: `_region` of everything, raw bytes | – | 1.6 |
+| one field: GET the JSON-list document | 235 | 88 |
+| one field: GET the attachment's document (stub) | 0.34 | 0.03 |
+| one field: `_jpath` on the JData document | – | 0.02 |
+| region 32³ on one tile: GET the tile attachment | 0.47 | 0.14 |
+| region 32³ on one tile: `_region` | – | 0.06 |
+| region 40³ over 8 tiles: 8 parallel tile GETs | 0.99 | 0.23 |
+| region 40³ over 8 tiles: `_region` | – | 0.11 |
+| update 16³: re-PUT the whole attachment | 65 | 39 |
+| update 16³: re-PUT one tile attachment | 5.1 | 1.9 |
+| update 16³: `PUT _region` | – | 5.8 → 5.2 |
+| `_find` without an index, 200 docs with a 32³ JSON list each | 102 | 45 |
+| the same, the arrays as attachments | 3.8 | 0.13 |
+| the same, the arrays as JData tiles | – | 0.24 |
+
+What this shows:
+
+- The server, not the format, makes most of the difference: on the same representation
+  (JSON documents, attachments) loungedb answers 10-100× faster for reads and queries, and
+  2-3× for large transfers. Concurrent single-document writes are the exception: CouchDB
+  gathers them into one disk sync, and loungedb now does too (group commit, `WriteTxn::commit`),
+  which brought 16 writers from 0.45× to roughly even.
+- BJData and JData matter for array data: a volume read as BJData (2 ms) or raw through
+  `_region` (1.6 ms) instead of as a JSON list (89 ms here, 236 ms on CouchDB), uploads of
+  15 ms instead of 440-600 ms, and partial reads and writes without the rest of the volume.
+  A CouchDB client that keeps its arrays in binary attachments, or tiles them itself, gets
+  partial reads too; loungedb's `_region` is then 2-9× faster than the same tiles fetched
+  from CouchDB, and does the tiling on the server.
+- For small documents BJData is no faster than JSON: GET with `Accept: application/bjdata`
+  was 311k/s against 336k/s for JSON (the JSON path transcodes the stored bytes; the BJData
+  one builds the document first).
+- Disk: loungedb's live data is smaller (zstd at rest: 16 MiB against CouchDB's 24-25 MiB for
+  3 volumes), but its files hold more free space between compactions (redb keeps freed pages
+  for reuse), so file sizes were 1.4-2.5× CouchDB's after the loads and 0.5× after the update
+  rounds.
+- `PUT _region` (5 ms) is slower than re-sending one tile attachment (1.9 ms): it decodes and
+  re-encodes the tile with zstd and rewrites the document's 64 tile references. Its tile
+  commit no longer waits for the disk (the document's commit makes it durable).
+
 ## Designs
 
 - **JSON output** (`JValue::write_json`): the same bytes serde_json would produce, without
