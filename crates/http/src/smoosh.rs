@@ -102,12 +102,7 @@ impl Task {
             "log" => (25, 95),
             _ => (95, 100),
         };
-        let p = lo
-            + if total == 0 {
-                0
-            } else {
-                (hi - lo) * done.min(total) / total
-            };
+        let p = lo + ((hi - lo) * done.min(total)).checked_div(total).unwrap_or(0);
         self.progress.store(p, Ordering::Relaxed);
         *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = phase.to_string();
         self.updated_on.store(unix_now(), Ordering::Relaxed);

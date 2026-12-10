@@ -81,8 +81,10 @@ pub fn parse_since_vec(text: &str, q: usize) -> SinceVec {
                 let n = u16::from_be_bytes([p[1], p[2]]) as usize;
                 if n == q && p.len() == 3 + 8 * n {
                     let v = p[3..]
-                        .chunks_exact(8)
-                        .map(|c| u64::from_be_bytes(c.try_into().expect("8 bytes")))
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| u64::from_be_bytes(*c))
                         .collect();
                     return SinceVec::Seq(SeqVec(v));
                 }
