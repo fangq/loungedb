@@ -76,6 +76,36 @@ high-precision numbers, repeated keys) and the members that need more than the r
 Tests hold the two paths to the same bytes. A single PUT stays at one fsync'd commit (~0.4 ms
 here), as CouchDB's.
 
+### Third round (2026-12-10)
+
+Same benchmark (`examples/hot`, 10k documents, one shard), the round before (1797c20) and now
+measured back to back, best of three; µs per request:
+
+| path | before | now | what changed |
+|---|---|---|---|
+| `_bulk_docs`, 1000 per request | ~111k docs/s | ~150k | mimalloc as the server's allocator |
+| GET one document | 7.6 | 5.8 | read transactions kept between commits; revisions written without `fmt` |
+| `GET _jpath` | 6.6 | 5.2 | |
+| `_all_docs` range of 100 | 36.9 | 22.3 | offsets from groups of blocks; rows sized ahead |
+| `_all_docs?include_docs` | 155 | 95 | winners read from the encoding |
+| view query `key=&limit=20` | 21.4 | 14.8 | groups of blocks |
+| view reduce `group=true` | 8.4 | 6.5 | |
+| `_find` with an index | 30.8 | 23.1 | |
+| `_find` without an index (10k docs) | 3401 | 2542 | bodies read by range in runs of 64; keys compared as bytes |
+| `_changes?include_docs`, 100 rows | 274 | 139 | no second tree decode per row; rows written directly |
+| `_bulk_get`, 100 winners | 303 | 150 | one snapshot per shard for the whole request |
+| `_bulk_get`, 100 named revisions | 363 | 151 | the same, and the path read from the encoding |
+| `_revs_diff`, 100 ids | 130 | 85 | (allocator) |
+
+At 300k documents the offsets no longer grow with the database: `_all_docs` 64.5 → 28.7 µs,
+a view query 49.3 → 19.6 µs, `_changes?include_docs` 374 → 162 µs (O(n/B) block sums before,
+O(n/(B·G)) now). Over HTTP (`ab -k`), a GET is 67-69k/s on one connection and 331-344k/s on
+16, a few percent above the system allocator on the same run (the machine measured lower
+than in the second round on both builds).
+
+Databases made before the groups get them when opened; view indexes made before them are
+rebuilt once (layout `+blocks3`).
+
 ## Designs
 
 - **JSON output** (`JValue::write_json`): the same bytes serde_json would produce, without
@@ -89,9 +119,11 @@ here), as CouchDB's.
   plan.md), so walking past one is skipping a 40-byte reference.
 - **Count blocks** (`lounge_storage::CountBlocks`): CouchDB's `offset` needs the rank of a key,
   which a B-tree without counts gives only by counting. A side table keeps the number of
-  entries per block of keys (split above 512, dropped when empty): a rank is the sum of the
-  blocks before the key's block plus a scan within it, O(n/B + B). Used for view rows and for
-  live document ids (`_all_docs`). A fresh view build makes its blocks in one pass at the end.
+  entries per block of keys (split above 128, dropped when empty), and a second one the sums
+  of runs of up to 64 blocks (groups): a rank is the sum of the groups before the key's
+  block's group, of the blocks of that group before it, and a scan within it,
+  O(n/(B·G) + G + B). Used for view rows, live document ids (`_all_docs`) and changes
+  (`pending`). A fresh view build makes its blocks and groups in one pass at the end.
 - **Reduce cache**: a reduce answer is kept per (database, index signature, query) while the
   index's update and purge sequences stay the same; any write that reaches the index
   invalidates it.
