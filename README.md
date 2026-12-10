@@ -51,7 +51,7 @@
   member of a document without decoding the rest.
 - **Fast** — measured against CouchDB 3.5.3 on the same machine: 10-25 times as many
   document reads, listings and view queries per second, 60-120 times for reduces and Mango
-  queries, twice the bulk-write throughput; a volume stored the same way reads 2.6-3 times
+  queries, 3.4 times the single-document writes and twice the bulk-write throughput; a volume stored the same way reads 2.6-3 times
   faster, and 100 times faster as BJData than as a JSON list on CouchDB. See
   [Performance](#performance).
 - **Small files** — values compressed at rest, and large ones kept byte for byte in an
@@ -302,9 +302,8 @@ filters or lists in Erlang or CoffeeScript. A loungedb node cannot join a CouchD
 `compat/run-h2h.sh` runs the same HTTP requests against CouchDB 3.5.3 (the `couchdb:3`
 Docker image) and loungedb: both in that image, on the same 4 CPU cores, with the same
 settings (one shard, quiet logs), one at a time, with the client in a third container on
-other cores. The figures are the best of 3 rounds (PUT with 16 clients: one round after concurrent
-writes were batched), on an AMD Ryzen 7 9800X3D also running
-another job (expect ±10%; single-document writes, bound by the disk's sync time, vary more).
+other cores. The figures are the best of 3 rounds (the rows marked * are from one round after
+later changes), on an AMD Ryzen 7 9800X3D also running another job (expect ±10%; single-document writes, bound by the disk's sync time, vary more).
 
 **Small documents** (20,000 of about 300 bytes, a JavaScript view with `_stats`, a Mango
 index on one field); requests per second, the higher the better:
@@ -314,7 +313,7 @@ index on one field); requests per second, the higher the better:
 | GET one document | 1 | 4,135 | 41,786 | 10× |
 | GET one document | 16 | 21,365 | 333,629 | 16× |
 | PUT one new document | 1 | 709 | 2,326 | 3.3× |
-| PUT one new document | 16 | 5,552 | 18,646 | 3.4× |
+| PUT one new document* | 16 | 5,552 | 18,646 | 3.4× |
 | `_bulk_docs`, 1000 documents per request | 1 | 40 | 79 | 2.0× |
 | `_all_docs`, 100 rows | 16 | 6,539 | 164,334 | 25× |
 | `_all_docs?include_docs`, 100 rows | 16 | 2,205 | 36,773 | 17× |
@@ -335,7 +334,7 @@ or as JSON, and as a plain BJData typed array. One client; milliseconds, the low
 | test | CouchDB 3.5.3 | loungedb |
 |---|---:|---:|
 | upload: JSON list | 562 | 434 |
-| upload: one attachment | 40 | 60 |
+| upload: one attachment* | 39 | 28 |
 | upload: 64 tile attachments | 71 | 63 |
 | upload: JData tiles as BJData / as JSON | – | 13 / 21 |
 | upload: BJData typed array | – | 53 |
@@ -350,7 +349,7 @@ or as JSON, and as a plain BJData typed array. One client; milliseconds, the low
 | a 32³ block on one tile: `_region` | – | 0.06 |
 | a 40³ block over 8 tiles: 8 tile attachments, in parallel | 0.90 | 0.25 |
 | a 40³ block over 8 tiles: `_region` | – | 0.11 |
-| change a 16³ block: PUT the whole attachment again | 61 | 38 |
+| change a 16³ block: PUT the whole attachment again* | 60 | 22 |
 | change a 16³ block: PUT one tile attachment again | 5.0 | 2.1 |
 | change a 16³ block: `PUT _region` | – | 5.6 |
 | `_find` without an index over 200 documents, each with a 32³ JSON list | 101 | 45 |
@@ -379,7 +378,8 @@ servers compact back to their data in use. (Disk figures from a one-round run af
 - **The server makes most of the difference, not the format.** With the same data stored
   the same way (JSON documents, attachments), loungedb answers document reads, listings and
   view queries 10-25 times faster, reduces and Mango queries 60-120 times faster, writes
-  single documents 3.4 times as fast (one client or 16) and in bulk about twice as fast, and moves large documents and attachments 2.6-3 times faster.
+  single documents 3.4 times as fast (one client or 16) and in bulk about twice as fast, and
+  moves large documents and attachments 1.4-3 times faster.
 - **BJData and JData matter for arrays.** A volume reads in 1.7 ms as BJData or raw through
   `_region`, against 232 ms as a JSON list on CouchDB; it uploads in 13 ms as BJData tiles,
   against 430-560 ms as a JSON list; and reading or changing a part of it costs what that
@@ -388,10 +388,10 @@ servers compact back to their data in use. (Disk figures from a one-round run af
   itself), `_region` is still 7-8 times faster, and the server does the tiling.
 - **For small documents BJData is not faster than JSON**: loungedb writes JSON straight from
   the stored BJData, without building the document.
-- **Where CouchDB is ahead:** uploading one large attachment (loungedb compresses it at rest),
-  and changing a block through
-  `_region` costs more than PUTting the one tile attachment it falls in (5.6 against 2.1 ms:
-  the tile is decoded and encoded again, and the document's 64 tile references rewritten).
+- **Where it costs more:** changing a block through `_region` costs more than PUTting the one
+  tile attachment it falls in (5.6 against 2.1 ms: the tile is decoded and encoded again, and
+  the document's 64 tile references rewritten), though less than CouchDB's 5.0 ms for that
+  tile.
 
 More on what was measured, and on loungedb's own benchmarks, in
 [docs/performance.md](docs/performance.md).

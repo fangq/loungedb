@@ -150,7 +150,7 @@ typed array. One connection; ms per request:
 | test | CouchDB | loungedb |
 |---|---|---|
 | upload: JSON list | 580 | 607 → 442 |
-| upload: one attachment | 38 | 63 (each 1 MiB chunk zstd-compressed at rest) |
+| upload: one attachment | 38 | 63 (each 1 MiB chunk zstd-compressed at rest) → 27.5 (in parallel) |
 | upload: 64 tile attachments | 68 | 73 |
 | upload: JData tiles as BJData / as JSON | – | 15 / 22.5 (compressed by the client) |
 | upload: BJData typed array | – | 61 |
@@ -221,6 +221,17 @@ updates on a file (NVMe, another job running; noisy):
 
 Against CouchDB over HTTP (`ROUNDS=1 compat/run-h2h.sh`), PUT with 16 clients went from 4,506 to
 18,646/s (p50 0.85 ms), 3.4 times CouchDB's 5,467; nothing else changed.
+
+### Large attachments hashed and compressed in parallel
+
+Uploading one 8 MiB attachment took 57-63 ms against CouchDB's 37-40: CouchDB writes the bytes,
+where loungedb hashed the blob (SHA-256), each 1 MiB chunk (SHA-256), compressed each chunk
+(zstd) and took the MD5 digest, all on one thread. `examples/atttime` timed the blob store at
+40 ms and the MD5 at 10. Now the chunks are hashed beside the whole blob, the new ones are
+compressed on as many threads as there are cores, and the MD5 is taken while the blob is
+stored: the blob store takes 12 ms, and over HTTP (`ROUNDS=1 compat/run-h2h.sh`) the upload
+27.5 ms (CouchDB 39.4), and re-PUTting the whole attachment 22 ms (from 38; CouchDB 60).
+Blobs of one chunk stay on the caller's thread.
 
 ## Designs
 

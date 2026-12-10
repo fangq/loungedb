@@ -89,23 +89,74 @@ fn unpack(stored: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     }
 }
 
-/// Stores a blob (a no-op when it is already there) and returns its id.
+/// Stores a blob (a no-op when it is already there) and returns its id. A blob of several
+/// chunks is hashed, and its new chunks compressed, on several threads.
 pub fn put(w: &mut dyn Write, data: &[u8]) -> Result<BlobId> {
-    let id = BlobId::of(data);
+    let chunks: Vec<&[u8]> = data.chunks(CHUNK).collect();
+    let (id, cids) = if chunks.len() > 1 {
+        std::thread::scope(|s| {
+            let whole = s.spawn(|| BlobId::of(data));
+            let cids = par_map(&chunks, BlobId::of);
+            (whole.join().expect("hashing does not panic"), cids)
+        })
+    } else {
+        let id = BlobId::of(data);
+        (id, chunks.iter().map(|_| id).collect())
+    };
     if w.get(BLOBS, &id.0)?.is_some() {
         return Ok(id);
     }
-    let mut m = Vec::with_capacity(8 + 32 * data.len().div_ceil(CHUNK).max(1));
-    m.extend_from_slice(&(data.len() as u64).to_be_bytes());
-    for chunk in data.chunks(CHUNK) {
-        let cid = BlobId::of(chunk);
-        if w.get(CHUNKS, &cid.0)?.is_none() {
-            w.put(CHUNKS, &cid.0, &pack(chunk))?;
+    // the chunks not stored yet (once each)
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = Vec::new();
+    for (i, cid) in cids.iter().enumerate() {
+        if seen.insert(cid.0) && w.get(CHUNKS, &cid.0)?.is_none() {
+            todo.push(i);
         }
+    }
+    let packed = par_map(&todo.iter().map(|&i| chunks[i]).collect::<Vec<_>>(), pack);
+    for (i, p) in todo.into_iter().zip(packed) {
+        w.put(CHUNKS, &cids[i].0, &p)?;
+    }
+    let mut m = Vec::with_capacity(8 + 32 * cids.len());
+    m.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    for cid in &cids {
         m.extend_from_slice(&cid.0);
     }
     w.put(BLOBS, &id.0, &m)?;
     Ok(id)
+}
+
+/// `f` of each item, in order: on as many threads as there are cores (up to one per item),
+/// or on this one for a single item.
+fn par_map<T: Send>(items: &[&[u8]], f: impl Fn(&[u8]) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(|c| f(c)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<(usize, T)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break done };
+                        done.push((i, f(item)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    });
+    out.sort_unstable_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, t)| t).collect()
 }
 
 /// The length of a blob, `None` when it is not stored.
@@ -271,6 +322,32 @@ mod tests {
         assert_eq!(get(&r, &a).unwrap(), None);
         assert_eq!(get(&r, &b).unwrap().unwrap(), big);
         assert_eq!(r.len(CHUNKS).unwrap(), 3);
+    }
+
+    #[test]
+    fn many_chunks_in_order_repeated_and_shared() {
+        let s = Store::in_memory().unwrap();
+        // 20 chunks (more than most machines' cores): distinct ones, a run of equal ones, and
+        // a tail
+        let mut big = Vec::new();
+        for i in 0..20u8 {
+            let fill = if (8..12).contains(&i) { 200 } else { i };
+            big.extend((0..CHUNK).map(|j| fill.wrapping_add((j % 7) as u8)));
+        }
+        big.extend_from_slice(b"tail");
+        // another that shares its first 10 chunks
+        let mut other = big[..CHUNK * 10].to_vec();
+        other.extend_from_slice(b"other tail");
+        let mut w = s.write().unwrap();
+        let b = put(&mut w, &big).unwrap();
+        let o = put(&mut w, &other).unwrap();
+        w.commit().unwrap();
+        let r = s.read().unwrap();
+        assert_eq!(get(&r, &b).unwrap().unwrap(), big);
+        assert_eq!(get(&r, &o).unwrap().unwrap(), other);
+        assert_eq!(chunk_ids(&r, &b).unwrap().len(), 21);
+        // 16 distinct + 1 for the run of 4 + the tail; then the other's tail
+        assert_eq!(r.len(CHUNKS).unwrap(), 19);
     }
 
     #[test]

@@ -265,31 +265,38 @@ pub fn resolve(
                 return Err(Error::BadRequest(format!("attachment {} has no data", a.name)));
             }
             AttData::Inline(bytes) => {
-                // (stored bytes, decoded length, digest of the stored bytes, encoded)
+                // (stored bytes, decoded length, digest when it is not that of the stored
+                // bytes, encoded)
                 let (stored, length, digest, gzip) = if a.gzip {
                     // encoded already: checked, measured and kept; the digest is the
                     // encoded data's, as the sender's is
                     let plain_len = gunzip(&a.name, bytes)?.len() as u64;
-                    let digest = a.digest.unwrap_or_else(|| Md5::digest(bytes).into());
-                    (bytes.clone(), plain_len, digest, true)
+                    (bytes.clone(), plain_len, a.digest, true)
                 } else if comp.compressible(&a.content_type) {
                     let z = comp.gzip(bytes);
                     // an edit's data gets the digest of what is stored, whatever digest came
                     // with it (couch_att:inline_from_json does not read one: clients send
                     // the old digest with new data); a replicated revision keeps its source's
-                    let digest = match (new_revpos, a.digest) {
-                        (None, Some(d)) => d,
-                        _ => Md5::digest(&z).into(),
-                    };
+                    let digest = if new_revpos.is_none() { a.digest } else { None };
                     (z, bytes.len() as u64, digest, true)
                 } else {
-                    let digest = match (new_revpos, a.digest) {
-                        (None, Some(d)) => d,
-                        _ => Md5::digest(bytes).into(),
-                    };
+                    let digest = if new_revpos.is_none() { a.digest } else { None };
                     (bytes.clone(), bytes.len() as u64, digest, false)
                 };
-                let blob = lounge_blobstore::put(w, &stored).map_err(Error::from)?;
+                // the digest computed while the blob is stored
+                let (digest, blob) = match digest {
+                    Some(d) => (d, lounge_blobstore::put(w, &stored).map_err(Error::from)?),
+                    None if stored.len() > lounge_blobstore::CHUNK => std::thread::scope(|s| {
+                        let md5 = s.spawn(|| -> [u8; 16] { Md5::digest(&stored).into() });
+                        let blob = lounge_blobstore::put(w, &stored);
+                        let d = md5.join().expect("hashing does not panic");
+                        blob.map(|b| (d, b)).map_err(Error::from)
+                    })?,
+                    None => (
+                        Md5::digest(&stored).into(),
+                        lounge_blobstore::put(w, &stored).map_err(Error::from)?,
+                    ),
+                };
                 StoredAtt {
                     name: a.name.clone(),
                     content_type: a.content_type.clone(),
