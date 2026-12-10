@@ -162,7 +162,11 @@ impl Couch {
             ),
         ]);
         for node in self.peers() {
-            self.rpc_for(&node)?.call("cluster_create_db", args.clone())?;
+            // a node that is gone learns of it from the shard map when it is back
+            match self.rpc_for(&node)?.call("cluster_create_db", args.clone()) {
+                Ok(_) | Err(Error::Unavailable(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(())
     }
@@ -170,8 +174,13 @@ impl Couch {
     /// Tells every other node a database is gone.
     pub(crate) fn announce_delete(&self, name: &str) -> Result<(), ApiError> {
         for node in self.peers() {
-            self.rpc_for(&node)?
-                .call("cluster_delete_db", wire::obj(vec![("db", wire::s(name))]))?;
+            match self
+                .rpc_for(&node)?
+                .call("cluster_delete_db", wire::obj(vec![("db", wire::s(name))]))
+            {
+                Ok(_) | Err(Error::Unavailable(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(())
     }
@@ -258,6 +267,14 @@ fn serve(couch: &Couch, op: &str, body: &[u8]) -> Result<JValue, Error> {
     }
     let name = wire::get_str(&a, "db")?;
     let range = wire::get_str(&a, "range")?;
+    // the shard map itself, which internal replication keeps the same on every node
+    if name == crate::shardmap::DBS {
+        let d = couch
+            .dbs_db()
+            .map_err(to_db)?
+            .ok_or_else(|| Error::Unavailable("this node keeps no shard map".into()))?;
+        return lounge_fabric::remote::serve(d, op, &a, &crate::access::validator_of);
+    }
     let h = couch.get_db(&name).map_err(to_db)?;
     let i =
         h.db.shard_ranges()
@@ -295,6 +312,27 @@ impl Couch {
     /// tried again next round. Answers the revisions sent.
     pub fn sync_round(&self) -> u64 {
         let mut sent = 0;
+        // the shard map first: a node that missed a database's making or deletion learns of
+        // it (deletions travel as the map's deleted documents)
+        if let Ok(Some(mine)) = self.dbs_shard() {
+            for node in self.peers() {
+                let Ok(rpc) = self.rpc_for(&node) else { continue };
+                let other = lounge_fabric::Shard::Remote(lounge_fabric::Remote {
+                    db: crate::shardmap::DBS.into(),
+                    range: crate::shardmap::DBS.into(),
+                    node: node.clone(),
+                    rpc,
+                });
+                let since = lounge_fabric::sync::checkpoint(mine, &node);
+                if let Ok(done) = lounge_fabric::sync::sync(mine, &other, since) {
+                    sent += done.sent;
+                    if done.seq != since {
+                        let _ = lounge_fabric::sync::save_checkpoint(mine, &node, done.seq);
+                    }
+                }
+            }
+            self.reconcile_shards();
+        }
         for name in self.sharded_names().unwrap_or_default() {
             let Ok(h) = self.get_db(&name) else { continue };
             for range in h.db.shards() {
@@ -318,6 +356,67 @@ impl Couch {
             }
         }
         sent
+    }
+}
+
+impl Couch {
+    /// After the shard map changed through another node: databases it no longer has are
+    /// closed here, and shard files no database of the map uses are removed (a database
+    /// made through another node gets its files here when first opened).
+    fn reconcile_shards(&self) {
+        // all of it under the lock of the open databases: making a database (here or for
+        // another node) holds it from its first file to its map entry
+        let mut dbs = self.lock();
+        let live: std::collections::HashSet<String> = self.sharded_names().unwrap_or_default().into_iter().collect();
+        // open databases of several shards that are gone from the map
+        let gone: Vec<String> = dbs
+            .iter()
+            .filter(|(n, h)| !live.contains(*n) && (h.db.q() > 1 || h.db.has_remote()))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in &gone {
+            if let Some(h) = dbs.remove(n) {
+                h.notifier.close();
+                for d in h.db.local_shards() {
+                    lounge_views::files::forget(d.instance(), None, false);
+                }
+            }
+        }
+        // files no live map names and no open database uses
+        let Some(dir) = &self.config.data_dir else { return };
+        let mut keep = std::collections::HashSet::new();
+        for n in &live {
+            if let Ok(Some(map)) = self.shard_map(n) {
+                for (_, p) in self.shard_paths(n, &map).unwrap_or_default() {
+                    keep.insert(p);
+                }
+            }
+        }
+        for h in dbs.values() {
+            for d in h.db.local_shards() {
+                if let Some(p) = d.path() {
+                    keep.insert(p.to_path_buf());
+                }
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(dir.join("shards")) {
+            for range in rd.flatten() {
+                let Ok(files) = std::fs::read_dir(range.path()) else {
+                    continue;
+                };
+                for f in files.flatten() {
+                    let p = f.path();
+                    if p.extension().is_some_and(|e| e == "redb") && !keep.contains(&p) {
+                        lounge_views::files::forget(0, Some(&p), true);
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+        drop(dbs);
+        for n in &gone {
+            self.db_event("deleted", n);
+        }
     }
 }
 

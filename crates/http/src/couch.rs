@@ -118,7 +118,7 @@ pub struct Couch {
     /// `_stats` and `_prometheus`.
     pub(crate) stats: crate::stats::Stats,
     /// The shard map (`_dbs`), opened on first use.
-    pub(crate) shard_dbs: std::sync::OnceLock<Database>,
+    pub(crate) shard_dbs: std::sync::OnceLock<lounge_fabric::Shard>,
     /// The clients of the other nodes of the cluster.
     pub(crate) rpcs: Mutex<HashMap<String, Arc<dyn lounge_fabric::Rpc>>>,
     started: std::time::Instant,
@@ -284,7 +284,7 @@ impl Couch {
         self.config.data_dir.as_ref().map(|d| d.join(file_name(name)))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<DbHandle>>> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<DbHandle>>> {
         self.dbs.lock().unwrap_or_else(|e| e.into_inner())
     }
 

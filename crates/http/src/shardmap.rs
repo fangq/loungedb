@@ -50,7 +50,12 @@ impl ShardMap {
 
 impl Couch {
     /// The shard map's database (opened on first use); `None` in memory.
-    fn dbs_db(&self) -> Result<Option<&Database>, ApiError> {
+    pub(crate) fn dbs_db(&self) -> Result<Option<&Database>, ApiError> {
+        Ok(self.dbs_shard()?.and_then(lounge_fabric::Shard::local))
+    }
+
+    /// The shard map's database as a shard (internal replication syncs it between nodes).
+    pub(crate) fn dbs_shard(&self) -> Result<Option<&lounge_fabric::Shard>, ApiError> {
         let Some(dir) = &self.config.data_dir else {
             return Ok(None);
         };
@@ -58,7 +63,7 @@ impl Couch {
             return Ok(Some(d));
         }
         let d = Database::open(DBS, dir.join(format!("{DBS}.redb")))?;
-        Ok(Some(self.shard_dbs.get_or_init(|| d)))
+        Ok(Some(self.shard_dbs.get_or_init(|| lounge_fabric::Shard::Local(d))))
     }
 
     /// The shards of a database of several, if it is one.

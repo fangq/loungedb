@@ -43,7 +43,7 @@ pub fn sync(source: &Shard, target: &Shard, since: u64) -> R<Synced> {
             true
         })?;
         let Some(&(last, _, _)) = batch.last() else {
-            return Ok(out);
+            break;
         };
         let mut docs = Vec::new();
         for (_, id, revs) in &batch {
@@ -90,9 +90,14 @@ pub fn sync(source: &Shard, target: &Shard, since: u64) -> R<Synced> {
         }
         out.seq = last;
         if batch.len() < BATCH {
-            return Ok(out);
+            break;
         }
     }
+    // a copy made while its node was away has no security object yet: the source's
+    if let (Ok(Some(sec)), Ok(None)) = (source.security(), target.security()) {
+        target.set_security(&sec)?;
+    }
+    Ok(out)
 }
 
 /// The `_local` id a sync's checkpoint is kept under on the source copy (`mem3_rep`'s

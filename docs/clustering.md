@@ -1,9 +1,9 @@
 # Clustering (Phase 8): design
 
-Status: steps 1 and 2 (below) are built: databases of several shards, spread over several
-nodes with one copy of each shard (`lounge-fabric`, `PUT /db?q=N`, `[cluster] q`,
-`[cluster] nodes`). Steps 3 and 4 (copies, quorums, internal replication, moves) are design
-only. This note picks up where plan.md's Phase 8 leaves
+Status: steps 1-3 (below) are built: databases of several shards, spread over several
+nodes, with copies of each shard kept the same by internal replication (`lounge-fabric`,
+`PUT /db?q=N&n=M`, `[cluster] q`, `n`, `nodes`). Step 4 (moving shards, resharding) is
+design only. This note picks up where plan.md's Phase 8 leaves
 off and ties each part to what exists in the code now. CouchDB's own modules are named
 where loungedb follows them (`mem3`, `fabric`, `rexi`).
 
@@ -155,9 +155,26 @@ Copies of a range converge in two ways:
      517 of 524, as on one node.
    - Left for step 3: `_users`, `_replicator` and the other system databases stay on each
      node; a node that is down when a database is made or deleted misses it.
-3. Quorums, read repair, internal replication. Fault tests: stop a node during writes,
-   partition one (Docker network disconnect), and check that every copy converges and no
-   acknowledged write is lost.
+3. **Done, without quorum answers or read repair.** Copies and internal replication:
+   - a range's `n` copies (`?n=`, `[cluster] n`, 3 by default, at most the nodes) on nodes
+     `i, i+1, ...`; reads from the first copy that answers, writes to every copy (a
+     document's answer the first success); feeds tag each range's sequence with the copy
+     read, and start a range over when resumed on another copy;
+   - each node pushes its copies to the others every `[cluster] sync_interval_ms` (2000):
+     changes after a checkpoint (`_local/shard-sync-<node>`), the revisions the target lacks,
+     written as replicated edits; a copy made late also gets the security object;
+   - the shard map (`_dbs`) is synced the same way, so a node away when a database is made
+     or deleted learns of it (it closes databases gone from the map and removes shard files
+     no map uses); creating or deleting does not wait for nodes that are away;
+   - tests: differential tests with 3 copies and with a copy of every range never answering;
+     diverging copies converge; three nodes over HTTP (writes while a node is gone, its
+     catch-up, a node away while databases are made and deleted);
+     `compat/run-cluster-faults.sh` stops a container during writes in Docker; and
+     `CLUSTER=3 Q=4 compat/run-elixir.sh` (3 copies): 517 of 524, as on one node.
+   - Not done: `w`/`r` quorums (a write is a success as soon as one copy has it, never
+     202), read repair (a copy back from away answers stale reads until the next round),
+     `_users` and the other system databases shared between nodes, purges and `_local`
+     documents between copies, and a security object changed while a copy was away.
 4. Shard moves, then resharding.
 
 ## Risks

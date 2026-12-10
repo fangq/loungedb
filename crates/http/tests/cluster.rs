@@ -354,3 +354,64 @@ async fn copies_survive_a_node_and_catch_up() {
         let _ = std::fs::remove_dir_all(&node.dir);
     }
 }
+
+/// A node that is away when a database is made and another deleted learns of both from the
+/// shard map, which internal replication keeps the same everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_away_learns_of_databases_made_and_deleted() {
+    let n = cluster("c").await;
+    ok(&n[0], "PUT", "/old?q=2&n=3", None).await;
+    ok(&n[0], "PUT", "/old/x", Some(json!({}))).await;
+    assert_eq!(shard_files(&n[2]).len(), 2);
+    set_down(&n[2], true);
+    // made and filled, and the other deleted, while the third node is away
+    ok(&n[0], "PUT", "/late?q=2&n=3", None).await;
+    let docs: Vec<Value> = (0..20).map(|i| json!({"_id": format!("l{i:02}")})).collect();
+    ok(&n[0], "POST", "/late/_bulk_docs", Some(json!({"docs": docs}))).await;
+    ok(
+        &n[0],
+        "PUT",
+        "/late/_security",
+        Some(json!({"members": {"names": ["bob"]}})),
+    )
+    .await;
+    ok(&n[1], "DELETE", "/old", None).await;
+    set_down(&n[2], false);
+    for _ in 0..2 {
+        for node in &n {
+            let c = node.couch.clone();
+            tokio::task::spawn_blocking(move || c.sync_round()).await.unwrap();
+        }
+    }
+    // the third node on its own
+    set_down(&n[0], true);
+    set_down(&n[1], true);
+    assert_eq!(ok(&n[2], "GET", "/late", None).await["doc_count"], 20);
+    assert_eq!(
+        ok(&n[2], "GET", "/late/_security", None).await["members"]["names"],
+        json!(["bob"])
+    );
+    assert_eq!(call(&n[2], "GET", "/old", None).await.0, 404);
+    assert!(!ok(&n[2], "GET", "/_all_dbs", None)
+        .await
+        .as_array()
+        .unwrap()
+        .contains(&json!("old")));
+    // two files: late's; old's are gone
+    assert_eq!(shard_files(&n[2]).len(), 2);
+    let names: Vec<String> = std::fs::read_dir(n[2].dir.join("shards"))
+        .unwrap()
+        .flatten()
+        .flat_map(|r| {
+            std::fs::read_dir(r.path())
+                .unwrap()
+                .flatten()
+                .map(|f| f.file_name().to_string_lossy().into_owned())
+        })
+        .filter(|f| f.ends_with(".redb"))
+        .collect();
+    assert!(names.iter().all(|f| f.starts_with("late.")), "{names:?}");
+    for node in &n {
+        let _ = std::fs::remove_dir_all(&node.dir);
+    }
+}
