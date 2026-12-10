@@ -91,7 +91,8 @@ loungedb as PouchDB's CI runs them against CouchDB (`SERVER=couchdb-master`, Nod
 integration 1933 tests, find 340, mapreduce 209 (the pending ones are pending upstream).
 
 Both suites also run on databases of 4 shards (`Q=4`, docs/clustering.md step 1): the same
-results.
+results. The Elixir suite also runs against the first of three nodes with databases of six
+shards spread over them (`CLUSTER=3 Q=6 compat/run-elixir.sh`, step 2): 517 of 524, the same.
 
 Left out on purpose (`compat/skip-loungedb.elixir`): clustering, resharding and partitions;
 CoffeeScript and Erlang views and filters; show, list and rewrite functions;

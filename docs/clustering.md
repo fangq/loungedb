@@ -1,7 +1,9 @@
 # Clustering (Phase 8): design
 
-Status: step 1 (below) is built: databases of several shards on one node
-(`lounge-fabric`, `PUT /db?q=N`, `[cluster] q`). Steps 2-4 are design only. This note picks up where plan.md's Phase 8 leaves
+Status: steps 1 and 2 (below) are built: databases of several shards, spread over several
+nodes with one copy of each shard (`lounge-fabric`, `PUT /db?q=N`, `[cluster] q`,
+`[cluster] nodes`). Steps 3 and 4 (copies, quorums, internal replication, moves) are design
+only. This note picks up where plan.md's Phase 8 leaves
 off and ties each part to what exists in the code now. CouchDB's own modules are named
 where loungedb follows them (`mem3`, `fabric`, `rexi`).
 
@@ -43,7 +45,15 @@ them, and `placement` (zones) comes last.
 
 ## How nodes talk
 
-**Over the HTTP API itself, not a new RPC protocol.** A shard is a database, and every
+**As built (step 2): one internal endpoint, `POST /_cluster/rpc/<op>`, one operation per
+shard method** (`lounge_fabric::remote`, `lounge_views::remote`), BJData both ways, signed
+with HMAC-SHA256 of `[cluster] secret`. The plan below was to reuse the public endpoints;
+the coordinator turned out to need operations they do not offer as they are (unfinalized
+reductions, raw scans, feeds with full revision trees, writes with their validator), so the
+operations follow `Database`'s methods instead. What follows is the original reasoning,
+kept for the parts that still hold (a shard is a database; HTTP/2 between nodes).
+
+**Planned: over the HTTP API itself, not a new RPC protocol.** A shard is a database, and every
 operation a coordinator needs on a shard (open_revs, `_bulk_docs` with `new_edits=false`,
 `_all_docs` ranges, `_changes`, view queries, `_revs_diff`, `_local` docs) is already an
 endpoint with tests and fuzzing behind it. Internal requests go to
@@ -131,8 +141,20 @@ Copies of a range converge in two ways:
    - With `q=4` (`LOUNGEDB_Q=4`, `Q=4 compat/run-*.sh`): every Rust test, the Elixir suite
      (517 of 524, the same as one shard) and all of PouchDB's suites pass.
    - Left for later: a view's `update_seq` is the shards' sum, not a vector.
-2. `_nodes`/`_dbs` and the internal transport. Three nodes in Docker (`compat/run-cluster.sh`)
-   with `n=3`, and the Elixir suite run against one of them.
+2. **Done (one copy of each shard).** `_dbs` on every node and the internal transport:
+   - membership is static (`[cluster] nodes = name=url, ...` on every node, `[cluster]
+     secret`); a new database's ranges go to the nodes in turn, its map is sent to every
+     node, which makes its own shard files; deletion goes to every node;
+   - a remote shard has the methods of a local one; feeds and scans page; writes carry their
+     validator as data and are validated where the shard is; views and `_find` merge over
+     local and remote shards alike; feeds of databases with remote shards look again every
+     half second (writes through other nodes notify nothing here);
+   - tests: the differential tests also run with half the shards behind a loopback that sends
+     every call through bytes; three nodes over real HTTP in one test process; and
+     `CLUSTER=3 Q=6 compat/run-elixir.sh` (three containers, the suite against the first):
+     517 of 524, as on one node.
+   - Left for step 3: `_users`, `_replicator` and the other system databases stay on each
+     node; a node that is down when a database is made or deleted misses it.
 3. Quorums, read repair, internal replication. Fault tests: stop a node during writes,
    partition one (Docker network disconnect), and check that every copy converges and no
    acknowledged write is lost.
