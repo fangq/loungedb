@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::ops::Bound;
 
-use lounge_storage::{Reader, Table, WriteTxn};
+use lounge_storage::{Reader, Table, Write};
 use sha2::{Digest, Sha256};
 
 /// Manifests: blob id -> length (8 bytes) and the chunk ids.
@@ -44,7 +44,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn manifest(r: &impl Reader, id: &BlobId) -> Result<Option<(u64, Vec<[u8; 32]>)>> {
+fn manifest(r: &(impl Reader + ?Sized), id: &BlobId) -> Result<Option<(u64, Vec<[u8; 32]>)>> {
     let Some(m) = r.get(BLOBS, &id.0)? else { return Ok(None) };
     if m.len() < 8 || (m.len() - 8) % 32 != 0 {
         return Err(Error::Corrupt(format!("bad manifest for {}", id.hex())));
@@ -90,7 +90,7 @@ fn unpack(stored: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
 }
 
 /// Stores a blob (a no-op when it is already there) and returns its id.
-pub fn put(w: &mut WriteTxn, data: &[u8]) -> Result<BlobId> {
+pub fn put(w: &mut dyn Write, data: &[u8]) -> Result<BlobId> {
     let id = BlobId::of(data);
     if w.get(BLOBS, &id.0)?.is_some() {
         return Ok(id);
@@ -109,12 +109,12 @@ pub fn put(w: &mut WriteTxn, data: &[u8]) -> Result<BlobId> {
 }
 
 /// The length of a blob, `None` when it is not stored.
-pub fn len(r: &impl Reader, id: &BlobId) -> Result<Option<u64>> {
+pub fn len(r: &(impl Reader + ?Sized), id: &BlobId) -> Result<Option<u64>> {
     Ok(manifest(r, id)?.map(|(len, _)| len))
 }
 
 /// A blob's bytes.
-pub fn get(r: &impl Reader, id: &BlobId) -> Result<Option<Vec<u8>>> {
+pub fn get(r: &(impl Reader + ?Sized), id: &BlobId) -> Result<Option<Vec<u8>>> {
     match manifest(r, id)? {
         Some((len, _)) => get_range(r, id, 0, len).map(Some),
         None => Ok(None),
@@ -122,7 +122,7 @@ pub fn get(r: &impl Reader, id: &BlobId) -> Result<Option<Vec<u8>>> {
 }
 
 /// Bytes `start..end` of a blob (clipped to its length).
-pub fn get_range(r: &impl Reader, id: &BlobId, start: u64, end: u64) -> Result<Vec<u8>> {
+pub fn get_range(r: &(impl Reader + ?Sized), id: &BlobId, start: u64, end: u64) -> Result<Vec<u8>> {
     let (len, chunks) = manifest(r, id)?.ok_or_else(|| Error::Corrupt(format!("no blob {}", id.hex())))?;
     let end = end.min(len);
     let mut out = Vec::with_capacity(end.saturating_sub(start) as usize);
@@ -148,7 +148,7 @@ pub fn get_range(r: &impl Reader, id: &BlobId, start: u64, end: u64) -> Result<V
 
 /// Deletes the blobs not in `live`, and the chunks no remaining blob uses. Returns how many
 /// blobs were deleted.
-pub fn sweep(w: &mut WriteTxn, live: &HashSet<BlobId>) -> Result<u64> {
+pub fn sweep(w: &mut dyn Write, live: &HashSet<BlobId>) -> Result<u64> {
     let mut dead = Vec::new();
     let mut kept_chunks: HashSet<[u8; 32]> = HashSet::new();
     let mut bad = None;

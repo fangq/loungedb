@@ -10,7 +10,7 @@
 
 use std::ops::Bound;
 
-use crate::{Reader, Result, Table, WriteTxn};
+use crate::{Reader, Result, Table, Write};
 
 /// Count blocks over a table.
 pub struct CountBlocks<'a> {
@@ -31,7 +31,7 @@ impl CountBlocks<'_> {
     }
 
     /// The block a key falls in: its start and count.
-    fn block_of(&self, r: &impl Reader, key: &[u8]) -> Result<Option<(Vec<u8>, u64)>> {
+    fn block_of(&self, r: &(impl Reader + ?Sized), key: &[u8]) -> Result<Option<(Vec<u8>, u64)>> {
         let mut found = None;
         r.scan(
             self.blocks,
@@ -57,7 +57,7 @@ impl CountBlocks<'_> {
     }
 
     /// Counts an entry just put in the items table.
-    pub fn add(&self, w: &mut WriteTxn, key: &[u8]) -> Result<()> {
+    pub fn add(&self, w: &mut dyn Write, key: &[u8]) -> Result<()> {
         let (start, n) = self.block_of(w, key)?.unwrap_or_else(|| (self.prefix(key).to_vec(), 0));
         let n = n + 1;
         if n <= self.max {
@@ -94,7 +94,7 @@ impl CountBlocks<'_> {
     }
 
     /// Uncounts an entry (removed from the items table, or no longer counted).
-    pub fn remove(&self, w: &mut WriteTxn, key: &[u8]) -> Result<()> {
+    pub fn remove(&self, w: &mut dyn Write, key: &[u8]) -> Result<()> {
         let Some((start, n)) = self.block_of(w, key)? else {
             return Ok(());
         };
@@ -109,7 +109,7 @@ impl CountBlocks<'_> {
 
     /// How many counted entries of the key's sequence sort before `key` (or up to it, when
     /// `inclusive`). `None` when the sequence has no blocks.
-    pub fn rank(&self, r: &impl Reader, key: &[u8], inclusive: bool) -> Result<Option<u64>> {
+    pub fn rank(&self, r: &(impl Reader + ?Sized), key: &[u8], inclusive: bool) -> Result<Option<u64>> {
         let Some((start, _)) = self.block_of(r, key)? else {
             return Ok(None);
         };
@@ -139,12 +139,12 @@ impl CountBlocks<'_> {
     }
 
     /// Makes the blocks of a whole table afresh (for a table that had none), in one pass.
-    pub fn rebuild(&self, w: &mut WriteTxn) -> Result<()> {
+    pub fn rebuild(&self, w: &mut dyn Write) -> Result<()> {
         self.rebuild_within(w, &[])
     }
 
     /// [`CountBlocks::rebuild`] for the keys that start with `within` only.
-    pub fn rebuild_within(&self, w: &mut WriteTxn, within: &[u8]) -> Result<()> {
+    pub fn rebuild_within(&self, w: &mut dyn Write, within: &[u8]) -> Result<()> {
         let mut old = Vec::new();
         w.scan(
             self.blocks,

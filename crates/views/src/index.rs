@@ -19,7 +19,7 @@ use lounge_collate::{write_sort_key, Collation, COLLATOR_VERSION};
 use lounge_db::{ChangesStyle, Database, OpenOptions};
 use lounge_js::Js;
 use lounge_jvalue::{JValue, Object};
-use lounge_storage::{Reader, Table, WriteTxn};
+use lounge_storage::{Reader, Table, Write};
 use md5::{Digest, Md5};
 
 use crate::reduce::{self, Reduce};
@@ -347,7 +347,7 @@ pub fn push_doc_id(out: &mut Vec<u8>, id: &str) {
 type Emitted = Vec<Vec<(JValue, JValue)>>;
 
 impl ViewIndex {
-    pub(crate) fn read_meta(&self, r: &impl Reader) -> Result<Meta, Error> {
+    pub(crate) fn read_meta(&self, r: &(impl Reader + ?Sized)) -> Result<Meta, Error> {
         Ok(r.get(META, &self.sig)?.map(|b| Meta::decode(&b)).unwrap_or_default())
     }
 
@@ -361,7 +361,7 @@ impl ViewIndex {
         crate::files::file(db, &self.sig)
     }
 
-    fn delete_prefix(w: &mut WriteTxn, t: Table, prefix: &[u8]) -> Result<(), Error> {
+    fn delete_prefix(w: &mut dyn Write, t: Table, prefix: &[u8]) -> Result<(), Error> {
         let mut keys = Vec::new();
         w.scan(t, Bound::Included(prefix), Bound::Unbounded, false, &mut |k, _| {
             if k.starts_with(prefix) {
@@ -389,7 +389,7 @@ impl ViewIndex {
     }
 
     /// Removes a document's rows; returns how many each view lost.
-    fn remove_doc(&self, w: &mut WriteTxn, id: &str, counts: &mut [u64]) -> Result<(), Error> {
+    fn remove_doc(&self, w: &mut dyn Write, id: &str, counts: &mut [u64]) -> Result<(), Error> {
         let mut ik = self.sig.to_vec();
         ik.extend_from_slice(id.as_bytes());
         if let Some(b) = w.get(IDS, &ik)? {
@@ -409,7 +409,7 @@ impl ViewIndex {
 
     fn add_doc(
         &self,
-        w: &mut WriteTxn,
+        w: &mut dyn Write,
         id: &str,
         emitted: &Emitted,
         counts: &mut [u64],
@@ -576,6 +576,23 @@ impl ViewIndex {
                 batch.len() < BATCH
             })?;
             let Some(&(last, _, _)) = batch.last() else { break };
+            // map functions see the conflicts, as couch_mrview_updater opens docs; the batch's
+            // documents are read together, in one snapshot
+            let mut opened = if js.is_some() {
+                let o = OpenOptions {
+                    conflicts: true,
+                    local_seq: self.local_seq,
+                    ..Default::default()
+                };
+                let list: Vec<(String, Option<lounge_revtree::Rev>)> = batch
+                    .iter()
+                    .filter(|(_, id, deleted)| !*deleted && (self.include_design || !id.starts_with("_design/")))
+                    .map(|(_, id, _)| (id.clone(), None))
+                    .collect();
+                db.open_docs(&list, &o)?.into_iter()
+            } else {
+                Vec::new().into_iter()
+            };
             let mut work = Vec::with_capacity(batch.len());
             for (_, id, deleted) in batch {
                 let skip = deleted || (id.starts_with("_design/") && !self.include_design);
@@ -585,13 +602,7 @@ impl ViewIndex {
                     // field indexes read only their fields, from the stored bytes
                     db.raw_fields(&id)?.map(|raw| self.emit_fields(&id, &raw))
                 } else {
-                    // map functions see the conflicts, as couch_mrview_updater opens docs
-                    let o = OpenOptions {
-                        conflicts: true,
-                        local_seq: self.local_seq,
-                        ..Default::default()
-                    };
-                    match db.open_doc(&id, &o) {
+                    match opened.next().expect("one per document not skipped") {
                         Ok(doc) => Some(self.emit(js.as_ref(), &JValue::Object(doc))?),
                         Err(lounge_db::Error::NotFound(_)) => None,
                         Err(e) => return Err(e.into()),
@@ -599,7 +610,10 @@ impl ViewIndex {
                 };
                 work.push((id, emitted));
             }
-            let mut w = self.file(db)?.write()?;
+            let file = self.file(db)?;
+            let txn = file.write()?;
+            // the index's tables opened once for the batch
+            let mut w = txn.writer();
             for (id, emitted) in &work {
                 if !fresh {
                     self.remove_doc(&mut w, id, &mut meta.counts)?;
@@ -610,7 +624,8 @@ impl ViewIndex {
             }
             meta.seq = last;
             w.put(META, &self.sig, &meta.encode())?;
-            w.commit()?;
+            drop(w);
+            txn.commit()?;
         }
         if fresh {
             let mut w = self.file(db)?.write()?;
@@ -639,17 +654,17 @@ fn blocks() -> lounge_storage::CountBlocks<'static> {
     }
 }
 
-fn block_add(w: &mut WriteTxn, key: &[u8]) -> Result<(), Error> {
+fn block_add(w: &mut dyn Write, key: &[u8]) -> Result<(), Error> {
     Ok(blocks().add(w, key)?)
 }
 
-fn block_remove(w: &mut WriteTxn, key: &[u8]) -> Result<(), Error> {
+fn block_remove(w: &mut dyn Write, key: &[u8]) -> Result<(), Error> {
     Ok(blocks().remove(w, key)?)
 }
 
 /// How many rows of a view sort before `key` (or up to it, when `inclusive`). `None` for
 /// an empty view.
-pub(crate) fn rank(r: &impl Reader, key: &[u8], inclusive: bool) -> Result<Option<u64>, Error> {
+pub(crate) fn rank(r: &(impl Reader + ?Sized), key: &[u8], inclusive: bool) -> Result<Option<u64>, Error> {
     Ok(blocks().rank(r, key, inclusive)?)
 }
 

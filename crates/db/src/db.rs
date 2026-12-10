@@ -25,7 +25,7 @@ use lounge_jvalue::{JValue, Object};
 use lounge_revtree::keytree::{self, MergeResult, TreeValue};
 use lounge_revtree::rev::revs_to_path;
 use lounge_revtree::{Rev, RevId};
-use lounge_storage::{Reader, Store, Table, WriteTxn};
+use lounge_storage::{Reader, Store, Table, Write};
 use md5::{Digest, Md5};
 
 use crate::atts::{self, Att, AttData, StoredAtt, StoredBody};
@@ -82,14 +82,14 @@ pub(crate) fn seq_blocks() -> lounge_storage::CountBlocks<'static> {
 }
 
 /// Records a document's change at `seq`, counted.
-pub(crate) fn put_seq(w: &mut WriteTxn, seq: u64, id: &str) -> Result<(), Error> {
+pub(crate) fn put_seq(w: &mut dyn Write, seq: u64, id: &str) -> Result<(), Error> {
     w.put(BY_SEQ, &seq.to_be_bytes(), id.as_bytes())?;
     seq_blocks().add(w, &seq.to_be_bytes())?;
     Ok(())
 }
 
 /// Forgets a document's earlier change at `seq`.
-pub(crate) fn delete_seq(w: &mut WriteTxn, seq: u64) -> Result<(), Error> {
+pub(crate) fn delete_seq(w: &mut dyn Write, seq: u64) -> Result<(), Error> {
     if w.delete(BY_SEQ, &seq.to_be_bytes())? {
         seq_blocks().remove(w, &seq.to_be_bytes())?;
     }
@@ -97,7 +97,7 @@ pub(crate) fn delete_seq(w: &mut WriteTxn, seq: u64) -> Result<(), Error> {
 }
 
 /// Keeps the id blocks in step with a document going live or not.
-pub(crate) fn count_live(w: &mut WriteTxn, id: &str, was: bool, is: bool) -> Result<(), Error> {
+pub(crate) fn count_live(w: &mut dyn Write, id: &str, was: bool, is: bool) -> Result<(), Error> {
     match (was, is) {
         (false, true) => id_blocks().add(w, id.as_bytes())?,
         (true, false) => id_blocks().remove(w, id.as_bytes())?,
@@ -398,7 +398,9 @@ impl Database {
     ) -> Result<Vec<Result<Rev, Error>>, Error> {
         let n = docs.len();
         let mut results: Vec<Option<Result<Rev, Error>>> = vec![None; n];
-        let mut w = self.store().write()?;
+        let txn = self.store().write()?;
+        // the tables opened once for the whole batch
+        let mut w = txn.writer();
         let revs_limit = w
             .get(META, REVS_LIMIT)?
             .map_or(DEFAULT_REVS_LIMIT, |v| u64_be(Some(v)))
@@ -456,6 +458,7 @@ impl Database {
         }
         if opts.all_or_nothing && results.iter().any(|r| matches!(r, Some(Err(_)))) {
             drop(w);
+            drop(txn);
             return Ok(results.into_iter().map(|r| r.unwrap_or(Err(Error::Aborted))).collect());
         }
 
@@ -559,7 +562,8 @@ impl Database {
         w.put(META, UPDATE_SEQ, &seq.to_be_bytes())?;
         w.put(META, DOC_COUNT, &docs_live.to_be_bytes())?;
         w.put(META, DOC_DEL_COUNT, &docs_deleted.to_be_bytes())?;
-        w.commit()?;
+        drop(w);
+        txn.commit()?;
         Ok(results
             .into_iter()
             .map(|r| r.expect("every document has a result"))
@@ -594,7 +598,7 @@ impl Database {
     }
 }
 
-fn open_doc_in(r: &impl Reader, id: &str, o: &OpenOptions) -> Result<Object, Error> {
+fn open_doc_in(r: &(impl Reader + ?Sized), id: &str, o: &OpenOptions) -> Result<Object, Error> {
     {
         let info = load_info(r, id)?.ok_or(Error::NotFound("missing"))?;
         let leaves = info.leaves();
@@ -615,7 +619,7 @@ fn open_doc_in(r: &impl Reader, id: &str, o: &OpenOptions) -> Result<Object, Err
 
 /// A stored revision as JSON, with the members `o` asks for, in CouchDB's order.
 pub(crate) fn doc_json(
-    r: &impl Reader,
+    r: &(impl Reader + ?Sized),
     mut doc: Doc,
     path: &RevPath,
     info: &FullDocInfo,
@@ -723,7 +727,7 @@ pub(crate) fn wants_data(doc: &Doc, a: &Att, o: &OpenOptions) -> bool {
 }
 
 /// `_attachments` as `couch_att:to_json/4` writes it.
-fn atts_json(r: &impl Reader, doc: &Doc, o: &OpenOptions) -> Result<Object, Error> {
+fn atts_json(r: &(impl Reader + ?Sized), doc: &Doc, o: &OpenOptions) -> Result<Object, Error> {
     let mut m = Object::new();
     for a in &doc.atts {
         let AttData::Stored(blob) = &a.data else { continue };
@@ -777,7 +781,7 @@ fn atts_json(r: &impl Reader, doc: &Doc, o: &OpenOptions) -> Result<Object, Erro
     Ok(m)
 }
 
-pub(crate) fn load_info(r: &impl Reader, id: &str) -> Result<Option<FullDocInfo>, Error> {
+pub(crate) fn load_info(r: &(impl Reader + ?Sized), id: &str) -> Result<Option<FullDocInfo>, Error> {
     match r.get(BY_ID, id.as_bytes())? {
         Some(b) => Ok(Some(FullDocInfo::decode(id, &b)?)),
         None => Ok(None),
@@ -798,7 +802,11 @@ pub(crate) fn stored_revs(tree: &DocTree) -> HashSet<Rev> {
 /// `(id, value)` path from it to its root. `None` when the revision or its body is not stored.
 pub(crate) type RevPath = Vec<(RevId, RevValue)>;
 
-pub(crate) fn read_rev(r: &impl Reader, info: &FullDocInfo, rev: &Rev) -> Result<Option<(Doc, RevPath)>, Error> {
+pub(crate) fn read_rev(
+    r: &(impl Reader + ?Sized),
+    info: &FullDocInfo,
+    rev: &Rev,
+) -> Result<Option<(Doc, RevPath)>, Error> {
     let (found, _) = keytree::get_full_key_paths(&info.tree, &[(rev.pos, rev.id.clone())]);
     let Some((_, path)) = found.into_iter().next() else {
         return Ok(None);
@@ -826,7 +834,7 @@ pub(crate) fn read_rev(r: &impl Reader, info: &FullDocInfo, rev: &Rev) -> Result
 /// The attachments of the closest stored revision on a path (`ids[skip..]`), when any of
 /// `atts` is a stub that needs them.
 fn ancestor_atts(
-    r: &impl Reader,
+    r: &(impl Reader + ?Sized),
     id: &str,
     revs: &Revs,
     skip: usize,
@@ -846,7 +854,7 @@ fn ancestor_atts(
 
 /// The stored body of a prepared document: its fields and its resolved attachments.
 fn prepare_body(
-    w: &mut WriteTxn,
+    w: &mut dyn Write,
     doc: &Doc,
     skip: usize,
     new_revpos: Option<u64>,
@@ -869,7 +877,7 @@ fn prepare_body(
 /// `prep_and_validate_updates` for interactive edits: conflicts against the stored tree,
 /// attachments resolved, and new revision ids.
 fn prep_interactive(
-    w: &mut WriteTxn,
+    w: &mut dyn Write,
     old: Option<&FullDocInfo>,
     group: Vec<(usize, Doc)>,
     allow_conflict: bool,
@@ -934,7 +942,7 @@ fn prep_interactive(
 /// `prep_and_validate_replicated_updates`: which documents bring a new revision (with its
 /// body), which only lengthen a known path, and which are already stored.
 fn prep_replicated(
-    w: &mut WriteTxn,
+    w: &mut dyn Write,
     old: Option<&FullDocInfo>,
     group: Vec<(usize, Doc)>,
     v: &dyn Validator,
@@ -943,7 +951,7 @@ fn prep_replicated(
 ) -> Result<Vec<Prepared>, Error> {
     let mut out = Vec::new();
     // stubs refer to the closest stored ancestor of the new revision
-    let mut with_body = |w: &mut WriteTxn, idx: usize, doc: Doc, results: &mut [Option<Result<Rev, Error>>]| {
+    let mut with_body = |w: &mut dyn Write, idx: usize, doc: Doc, results: &mut [Option<Result<Rev, Error>>]| {
         let old_doc = closest_ancestor(w, &doc)?;
         if let Err(e) = v.validate(&doc, old_doc.as_ref()) {
             results[idx] = Some(Err(e));
@@ -1012,7 +1020,7 @@ fn prep_replicated(
 }
 
 /// The closest stored ancestor of a replicated revision (`ids[1..]`), as a document.
-fn closest_ancestor(w: &WriteTxn, doc: &Doc) -> Result<Option<Doc>, Error> {
+fn closest_ancestor(w: &dyn Write, doc: &Doc) -> Result<Option<Doc>, Error> {
     let Some(info) = load_info(w, &doc.id)? else {
         return Ok(None);
     };

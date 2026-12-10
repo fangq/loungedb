@@ -23,7 +23,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use lounge_blobstore::BlobId;
 use lounge_jvalue::{JValue, Object};
-use lounge_storage::{Reader, WriteTxn};
+use lounge_storage::{Reader, Write};
 
 use crate::Error;
 
@@ -99,7 +99,7 @@ fn byte_array(bytes: Vec<u8>) -> JValue {
 
 /// Moves the JData payloads of `v` to the blobstore. References already there (a document
 /// read back and written again) must name stored blobs.
-pub fn externalize(w: &mut WriteTxn, v: &mut JValue) -> Result<(), Error> {
+pub fn externalize(w: &mut dyn Write, v: &mut JValue) -> Result<(), Error> {
     match v {
         JValue::Object(o) => {
             if is_jdata_array(o) {
@@ -145,7 +145,7 @@ pub fn externalize(w: &mut WriteTxn, v: &mut JValue) -> Result<(), Error> {
 
 /// Replaces blob references with their data: base64 text (JSON), or with `binary` byte
 /// arrays (BJData).
-pub fn expand(r: &impl Reader, v: &mut JValue, binary: bool) -> Result<(), Error> {
+pub fn expand(r: &(impl Reader + ?Sized), v: &mut JValue, binary: bool) -> Result<(), Error> {
     if let Some((id, _)) = as_blob_ref(v) {
         let bytes =
             lounge_blobstore::get(r, &id)?.ok_or_else(|| Error::Corrupt(format!("array data {} is gone", id.hex())))?;

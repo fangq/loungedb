@@ -15,7 +15,7 @@ fn filled() -> Store {
     s
 }
 
-fn keys(r: &impl Reader, lo: Bound<&[u8]>, hi: Bound<&[u8]>, rev: bool) -> Vec<String> {
+fn keys(r: &(impl Reader + ?Sized), lo: Bound<&[u8]>, hi: Bound<&[u8]>, rev: bool) -> Vec<String> {
     r.collect(T, lo, hi, rev, usize::MAX)
         .unwrap()
         .into_iter()

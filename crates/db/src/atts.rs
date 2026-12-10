@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use lounge_blobstore::BlobId;
 use lounge_jvalue::{JValue, Object};
-use lounge_storage::WriteTxn;
+use lounge_storage::Write;
 use md5::{Digest, Md5};
 
 use crate::info::{put_varint, ByteReader};
@@ -241,7 +241,7 @@ pub fn gunzip_data(name: &str, data: &[u8]) -> Result<Vec<u8>, Error> {
 /// compressible type is stored gzip-encoded; encoded data that comes (a replication's) is
 /// kept as it is.
 pub fn resolve(
-    w: &mut WriteTxn,
+    w: &mut dyn Write,
     doc_id: &str,
     atts: &[Att],
     disk: Option<&[StoredAtt]>,

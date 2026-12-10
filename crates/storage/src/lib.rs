@@ -306,6 +306,152 @@ impl WriteTxn {
     }
 }
 
+/// Writing a table: a [`WriteTxn`], or a [`Writer`] of one.
+pub trait Write: Reader {
+    /// Sets the value of `key`.
+    fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<()>;
+    /// Removes `key`; true when it was there.
+    fn delete(&mut self, t: Table, key: &[u8]) -> Result<bool>;
+}
+
+impl Write for WriteTxn {
+    fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<()> {
+        WriteTxn::put(self, t, key, value)
+    }
+
+    fn delete(&mut self, t: Table, key: &[u8]) -> Result<bool> {
+        WriteTxn::delete(self, t, key)
+    }
+}
+
+type RwTable<'a> = redb::Table<'a, &'static [u8], &'static [u8]>;
+
+/// A [`WriteTxn`]'s tables, each opened once (redb looks a table up when it is opened and
+/// writes its root back when it is closed: for many writes, once). Made by
+/// [`WriteTxn::writer`]; dropped before the transaction commits.
+pub struct Writer<'a> {
+    txn: &'a redb::WriteTransaction,
+    tables: std::cell::RefCell<Vec<(&'static str, RwTable<'a>)>>,
+}
+
+impl WriteTxn {
+    /// A writer of this transaction that keeps its tables open.
+    pub fn writer(&self) -> Writer<'_> {
+        Writer {
+            txn: &self.txn,
+            tables: Default::default(),
+        }
+    }
+}
+
+impl<'a> Writer<'a> {
+    fn slot(&self, t: Table) -> Option<usize> {
+        self.tables.borrow().iter().position(|(n, _)| *n == t.0)
+    }
+
+    /// The index of a table in the cache, opening it (when the cache is free to change).
+    fn open(&self, t: Table) -> Result<Option<usize>> {
+        if let Some(i) = self.slot(t) {
+            return Ok(Some(i));
+        }
+        let Ok(mut tabs) = self.tables.try_borrow_mut() else {
+            return Ok(None);
+        };
+        tabs.push((t.0, self.txn.open_table(t.def())?));
+        Ok(Some(tabs.len() - 1))
+    }
+
+    /// Runs `f` on a table for reading: the cached one, or (inside a scan of another table,
+    /// when the cache is in use) one opened for this read alone.
+    fn read<T>(&self, t: Table, f: impl FnOnce(&dyn ReadOnly) -> Result<T>) -> Result<T> {
+        match self.open(t)? {
+            Some(i) => {
+                let tabs = self.tables.borrow();
+                f(&tabs[i].1)
+            }
+            None => {
+                let tab = self.txn.open_table(t.def())?;
+                f(&tab)
+            }
+        }
+    }
+
+    fn with_mut<T>(&mut self, t: Table, f: impl FnOnce(&mut RwTable<'a>) -> Result<T>) -> Result<T> {
+        let i = match self.open(t)? {
+            Some(i) => i,
+            None => unreachable!("a writer is not written to inside its own scans"),
+        };
+        f(&mut self.tables.get_mut()[i].1)
+    }
+}
+
+/// What reading a table needs, for read-only and writable tables alike.
+trait ReadOnly {
+    fn get_bytes(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+    fn scan_bytes(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<()>;
+    fn count(&self) -> Result<u64>;
+}
+
+impl<T: ReadableTable<&'static [u8], &'static [u8]>> ReadOnly for T {
+    fn get_bytes(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.get(key)?.map(|v| v.value().to_vec()))
+    }
+
+    fn scan_bytes(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<()> {
+        scan_table(self, lo, hi, rev, f)
+    }
+
+    fn count(&self) -> Result<u64> {
+        Ok(self.len()?)
+    }
+}
+
+impl Reader for Writer<'_> {
+    fn get(&self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.read(t, |tab| tab.get_bytes(key))
+    }
+
+    fn scan(
+        &self,
+        t: Table,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<()> {
+        self.read(t, |tab| tab.scan_bytes(lo, hi, rev, f))
+    }
+
+    fn len(&self, t: Table) -> Result<u64> {
+        self.read(t, |tab| tab.count())
+    }
+}
+
+impl Write for Writer<'_> {
+    fn put(&mut self, t: Table, key: &[u8], value: &[u8]) -> Result<()> {
+        self.with_mut(t, |tab| {
+            tab.insert(key, value)?;
+            Ok(())
+        })
+    }
+
+    fn delete(&mut self, t: Table, key: &[u8]) -> Result<bool> {
+        self.with_mut(t, |tab| Ok(tab.remove(key)?.is_some()))
+    }
+}
+
 impl Reader for WriteTxn {
     fn get(&self, t: Table, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let table = self.txn.open_table(t.def())?;

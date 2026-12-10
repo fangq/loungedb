@@ -173,7 +173,7 @@ impl ViewIndex {
     /// Scans the rows of one range, in query order.
     fn scan(
         &self,
-        r: &impl Reader,
+        r: &(impl Reader + ?Sized),
         prefix: &[u8],
         q: &ViewQuery,
         skip: &mut u64,
@@ -404,7 +404,7 @@ impl ViewIndex {
 
     /// Rows before the query's range, in its order (CouchDB's offset), from the count
     /// blocks.
-    fn offset(&self, r: &impl Reader, prefix: &[u8], q: &ViewQuery) -> Result<u64, Error> {
+    fn offset(&self, r: &(impl Reader + ?Sized), prefix: &[u8], q: &ViewQuery) -> Result<u64, Error> {
         if q.start_key.is_none() {
             return Ok(0);
         }
