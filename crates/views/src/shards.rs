@@ -15,7 +15,7 @@ use std::cmp::Ordering;
 
 use lounge_collate::{compare_with, Collation};
 use lounge_db::OpenOptions;
-use lounge_fabric::Shard;
+use lounge_fabric::{Range, Shard};
 use lounge_jvalue::{JValue, Object};
 use lounge_revtree::Rev;
 
@@ -37,13 +37,15 @@ impl ViewIndex {
     /// [`ViewIndex::query`] over the shards of a database.
     pub fn query_shards(
         &self,
-        shards: &[Shard],
+        shards: &[Range],
         open: OpenDoc<'_>,
         view: &str,
         q: &ViewQuery,
     ) -> Result<ViewResult, Error> {
-        if let [Shard::Local(one)] = shards {
-            return self.query(one, view, q);
+        if let [one] = shards {
+            if let [Shard::Local(d)] = one.copies() {
+                return self.query(d, view, q);
+            }
         }
         let (_, def) = self
             .view(view)
@@ -191,12 +193,12 @@ impl ViewIndex {
         Ok(ViewResult::Reduce { rows, update_seq })
     }
 
-    /// A query on one shard, here or on its node.
-    fn query_on(&self, d: &Shard, view: &str, q: &ViewQuery) -> Result<ViewResult, Error> {
-        match d {
+    /// A query on one range: its first copy that answers, here or on its node.
+    fn query_on(&self, r: &Range, view: &str, q: &ViewQuery) -> Result<ViewResult, Error> {
+        on_copies(r, |c| match c {
             Shard::Local(d) => self.query(d, view, q),
-            Shard::Remote(r) => crate::remote::remote_query(r, self, view, q),
-        }
+            Shard::Remote(x) => crate::remote::remote_query(x, self, view, q),
+        })
     }
 
     /// The shards' reductions of one group as one, finalized.
@@ -237,6 +239,18 @@ impl ViewIndex {
             }
         }
     }
+}
+
+/// The first copy's answer that is not "unavailable".
+pub fn on_copies<T>(r: &Range, mut f: impl FnMut(&Shard) -> Result<T, Error>) -> Result<T, Error> {
+    let mut last = None;
+    for c in r.copies() {
+        match f(c) {
+            Err(Error::Db(lounge_db::Error::Unavailable(m))) => last = Some(m),
+            other => return other,
+        }
+    }
+    Err(Error::Db(lounge_db::Error::Unavailable(last.unwrap_or_default())))
 }
 
 /// `include_docs`: the row's document, or the one its value links to (`{"_id": ...}`).

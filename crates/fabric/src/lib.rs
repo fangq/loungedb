@@ -16,7 +16,9 @@
 //! A shard may be on another node ([`remote`]): it is called through an [`remote::Rpc`] with
 //! the same operations.
 
+pub mod copies;
 pub mod remote;
+pub mod sync;
 pub mod wire;
 
 use std::cmp::Ordering;
@@ -29,6 +31,7 @@ use lounge_db::{
 use lounge_jvalue::{JValue, Object};
 use lounge_revtree::Rev;
 
+pub use copies::Range;
 pub use remote::{Loopback, Remote, Rpc, Shard};
 
 /// The hash ranges of `q` shards, `[lo, hi]` inclusive, as `mem3_util:make_key_ranges/1`
@@ -54,7 +57,8 @@ pub fn range_name((lo, hi): (u32, u32)) -> String {
 /// A database of one or more shards.
 pub struct Db {
     name: String,
-    shards: Vec<Shard>,
+    /// The ranges, each with its copies.
+    shards: Vec<Range>,
     ranges: Vec<(u32, u32)>,
 }
 
@@ -67,7 +71,7 @@ impl Db {
     pub fn single(db: Database) -> Db {
         Db {
             name: db.name().to_string(),
-            shards: vec![Shard::Local(db)],
+            shards: vec![Range::one(Shard::Local(db))],
             ranges: ranges(1),
         }
     }
@@ -79,6 +83,15 @@ impl Db {
 
     /// A database of the given shards (here or on other nodes), in range order.
     pub fn with_shards(name: &str, shards: Vec<Shard>) -> Result<Db, Error> {
+        Db::with_copies(name, shards.into_iter().map(|s| vec![s]).collect())
+    }
+
+    /// A database of ranges in range order, each with its copies.
+    pub fn with_copies(name: &str, copies: Vec<Vec<Shard>>) -> Result<Db, Error> {
+        if copies.iter().any(Vec::is_empty) {
+            return Err(invalid("a range needs at least one copy"));
+        }
+        let shards: Vec<Range> = copies.into_iter().map(Range::new).collect();
         if shards.is_empty() {
             return Err(invalid("a database needs at least one shard"));
         }
@@ -106,19 +119,28 @@ impl Db {
         self.shards.len()
     }
 
-    /// The shards, in range order.
-    pub fn shards(&self) -> &[Shard] {
+    /// The ranges, in order, each with its copies.
+    pub fn shards(&self) -> &[Range] {
         &self.shards
     }
 
-    /// The shards on this node.
+    /// The copies on this node.
     pub fn local_shards(&self) -> impl Iterator<Item = &Database> {
-        self.shards.iter().filter_map(Shard::local)
+        self.shards
+            .iter()
+            .flat_map(|r| r.copies().iter().filter_map(Shard::local))
     }
 
-    /// Whether a shard is on another node (its changes come with no local notification).
+    /// The copy of range `i` on this node.
+    pub fn local_copy(&self, i: usize) -> Option<&Database> {
+        self.shards.get(i)?.copies().iter().find_map(Shard::local)
+    }
+
+    /// Whether a copy is on another node (its changes come with no local notification).
     pub fn has_remote(&self) -> bool {
-        self.shards.iter().any(|s| s.remote().is_some())
+        self.shards
+            .iter()
+            .any(|r| r.copies().iter().any(|s| s.remote().is_some()))
     }
 
     /// The hash ranges of the shards.
@@ -138,13 +160,13 @@ impl Db {
             .expect("the ranges cover the hash space")
     }
 
-    /// The shard of a document.
-    pub fn shard(&self, id: &str) -> &Shard {
+    /// The range of a document.
+    pub fn shard(&self, id: &str) -> &Range {
         &self.shards[self.shard_index(id)]
     }
 
-    /// The only shard, when there is one.
-    pub fn single_shard(&self) -> Option<&Shard> {
+    /// The only range, when there is one.
+    pub fn single_shard(&self) -> Option<&Range> {
         match self.shards.as_slice() {
             [d] => Some(d),
             _ => None,
@@ -307,13 +329,13 @@ impl Db {
     /// Which attachments this node's shards store gzip-encoded (each node applies its own
     /// `[attachments]` settings to the shards it holds).
     pub fn set_att_compression(&self, c: AttCompression) {
-        for d in self.local_shards() {
-            d.set_att_compression(c.clone());
+        for r in &self.shards {
+            r.set_att_compression(&c);
         }
     }
 
     pub fn compact(&self) -> Result<(), Error> {
-        self.shards.iter().try_for_each(Shard::compact)
+        self.shards.iter().try_for_each(Range::compact)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -336,14 +358,9 @@ impl Db {
         Ok(out)
     }
 
-    /// Each shard's update sequence.
+    /// Each range's update sequence (tagged with the copy it is of).
     pub fn seq(&self) -> Result<SeqVec, Error> {
-        Ok(SeqVec(
-            self.shards
-                .iter()
-                .map(|d| d.info().map(|i| i.update_seq))
-                .collect::<Result<_, _>>()?,
-        ))
+        Ok(SeqVec(self.shards.iter().map(Range::seq).collect::<Result<_, _>>()?))
     }
 
     /// Bytes in use and free, summed.
@@ -358,7 +375,7 @@ impl Db {
     }
 
     pub fn purge_seq(&self) -> Result<u64, Error> {
-        self.shards.iter().map(Shard::purge_seq).sum()
+        self.shards.iter().map(Range::purge_seq).sum()
     }
 
     /// Every shard's purges since `since` (of each), the shards' in turn.
@@ -389,8 +406,14 @@ impl Db {
         Ok(merge_rows(parts, q.descending, q.skip, q.limit))
     }
 
-    /// `_local_docs`, merged the same way.
+    /// `_local_docs`, merged the same way (internal replication's checkpoints left out).
     pub fn local_docs(&self, q: &AllDocsQuery) -> Result<AllDocs, Error> {
+        let mut r = self.local_docs_all(q)?;
+        r.rows.retain(|row| !row.id.starts_with("_local/shard-sync-"));
+        Ok(r)
+    }
+
+    fn local_docs_all(&self, q: &AllDocsQuery) -> Result<AllDocs, Error> {
         if let Some(d) = self.single_shard() {
             return d.local_docs(q);
         }
@@ -529,6 +552,7 @@ impl Db {
         for s in order {
             let mut stopped = false;
             let mut last = since.0[s];
+            // (sequences come tagged with the copy read: see copies::split_seq)
             let upd = self.shards[s].changes(since.0[s], descending, style, &mut |c| {
                 let seq = c.seq;
                 if f(s, c) {
@@ -543,7 +567,18 @@ impl Db {
                 out.0[s] = last;
                 return Ok(out);
             }
-            out.0[s] = if descending { last } else { upd.max(since.0[s]) };
+            out.0[s] = if descending {
+                last
+            } else {
+                // a later sequence of the same copy; another copy's starts that range over
+                let (uc, us) = copies::split_seq(upd);
+                let (sc, ss) = copies::split_seq(since.0[s]);
+                if uc == sc {
+                    copies::tag_seq(uc, us.max(ss))
+                } else {
+                    upd
+                }
+            };
         }
         Ok(out)
     }

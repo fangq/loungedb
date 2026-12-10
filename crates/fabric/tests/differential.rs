@@ -120,6 +120,34 @@ fn mixed(q: usize) -> Db {
     Db::with_shards("d", shards).unwrap()
 }
 
+/// `q` ranges of `n` copies each; with `down`, one copy of every range is on a node that
+/// never answers (the first copy of odd ranges, the last of even ones).
+fn copied(q: usize, n: usize, down: bool) -> Db {
+    let nobody = Arc::new(Loopback::default());
+    let copies = lounge_fabric::ranges(q)
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            (0..n)
+                .map(|c| {
+                    let gone = down && c == if i % 2 == 1 { 0 } else { n - 1 };
+                    if gone {
+                        Shard::Remote(Remote {
+                            db: "d".into(),
+                            range: lounge_fabric::range_name(r),
+                            node: "down".into(),
+                            rpc: nobody.clone(),
+                        })
+                    } else {
+                        Shard::Local(lounge_db::Database::in_memory("d").unwrap())
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    Db::with_copies("d", copies).unwrap()
+}
+
 fn rows(db: &Db, q: &AllDocsQuery) -> serde_json::Value {
     let r = db.all_docs(q).unwrap();
     serde_json::json!({
@@ -250,15 +278,21 @@ proptest! {
         let four = Db::in_memory("d", 4).unwrap();
         let three = Db::in_memory("d", 3).unwrap();
         let remote = mixed(4);
+        let copies = copied(4, 3, false);
+        let degraded = copied(4, 3, true);
         for o in &ops {
             apply(&one, o);
             apply(&four, o);
             apply(&three, o);
             apply(&remote, o);
+            apply(&copies, o);
+            apply(&degraded, o);
         }
         compare(&one, &four);
         compare(&one, &three);
         compare(&one, &remote);
+        compare(&one, &copies);
+        compare(&one, &degraded);
     }
 }
 

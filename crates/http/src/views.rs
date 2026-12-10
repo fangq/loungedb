@@ -246,7 +246,8 @@ pub fn cleanup(h: &DbHandle, req: &Req) -> ApiResult {
             }
         }
     }
-    for d in h.db.shards() {
+    // every copy of every range, here or on its node
+    for d in h.db.shards().iter().flat_map(|r| r.copies()) {
         match d {
             lounge_fabric::Shard::Local(d) => lounge_views::cleanup_with(d, &live).map_err(view_error)?,
             lounge_fabric::Shard::Remote(r) => {

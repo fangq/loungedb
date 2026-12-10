@@ -340,6 +340,17 @@ impl Couch {
 
     /// Creates a database of `q` shards (`PUT /db?q=..`), or the default.
     pub fn create_db_q(&self, name: &str, q: Option<usize>) -> Result<Arc<DbHandle>, ApiError> {
+        self.create_db_qn(name, q, None)
+    }
+
+    /// Creates a database of `q` shards with `n` copies of each (`PUT /db?q=..&n=..`;
+    /// `[cluster] n`, else 3, at most the cluster's nodes).
+    pub fn create_db_qn(&self, name: &str, q: Option<usize>, n: Option<usize>) -> Result<Arc<DbHandle>, ApiError> {
+        let nodes = self.cluster_nodes().len().max(1);
+        let n = n
+            .or_else(|| crate::node::setting(self, "cluster", "n").and_then(|v| v.trim().parse().ok()))
+            .unwrap_or(3)
+            .clamp(1, nodes);
         validate_db_name(name)?;
         let q = q
             .or_else(|| crate::node::setting(self, "cluster", "q").and_then(|v| v.trim().parse().ok()))
@@ -350,6 +361,7 @@ impl Couch {
         // system databases keep one shard (they are small, and their names are no document
         // ids for the shard map)
         let q = if name.starts_with('_') { 1 } else { q };
+        let n = if name.starts_with('_') { 1 } else { n };
         let mut dbs = self.lock();
         let exists =
             dbs.contains_key(name) || self.path_of(name).is_some_and(|p| p.exists()) || self.shard_map(name)?.is_some();
@@ -360,7 +372,8 @@ impl Couch {
                 "The database could not be created, the file already exists.",
             ));
         }
-        let db = if q > 1 {
+        // several shards, or copies of one on several nodes
+        let db = if q > 1 || n > 1 {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -368,7 +381,7 @@ impl Couch {
                 q,
                 suffix: format!(".{secs}"),
                 // over the cluster's nodes, in turn (all here on a node of its own)
-                placement: self.placement(q),
+                placement: self.placement(q, n),
             };
             let db = self.open_shards(name, &map)?;
             self.put_shard_map(name, &map)?;
@@ -417,7 +430,7 @@ impl Couch {
         // a database over several nodes goes on every node
         let spread = self
             .shard_map(name)?
-            .is_some_and(|m| m.placement.iter().any(|n| n != &self.config.node_name));
+            .is_some_and(|m| m.placement.iter().flatten().any(|n| n != &self.config.node_name));
         let r = self.delete_db_inner(name);
         if r.is_ok() && spread {
             self.announce_delete(name)?;

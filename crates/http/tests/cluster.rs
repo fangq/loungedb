@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 struct Node {
     url: String,
     dir: PathBuf,
+    couch: std::sync::Arc<Couch>,
+    /// While set, the node answers no other node (as if it were gone).
+    down: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 const SECRET: &str = "s3cret-of-the-cluster";
@@ -45,10 +48,28 @@ async fn cluster(tag: &str) -> Vec<Node> {
             ..Default::default()
         })
         .unwrap();
-        tokio::spawn(async move { axum::serve(l, router(couch)).await });
+        let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = down.clone();
+        let app = router(couch.clone()).layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let flag = flag.clone();
+                async move {
+                    if flag.load(std::sync::atomic::Ordering::SeqCst) && req.uri().path().starts_with("/_cluster/") {
+                        return axum::response::IntoResponse::into_response((
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            "down",
+                        ));
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+        tokio::spawn(async move { axum::serve(l, app).await });
         out.push(Node {
             url: urls[i].clone(),
             dir,
+            couch,
+            down,
         });
     }
     out
@@ -96,7 +117,8 @@ fn shard_files(node: &Node) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_database_over_three_nodes() {
     let n = cluster("a").await;
-    ok(&n[0], "PUT", "/c?q=6", None).await;
+    // one copy of each shard (step 2)
+    ok(&n[0], "PUT", "/c?q=6&n=1", None).await;
     // two ranges each, in turn: n1 the 1st and 4th, n2 the 2nd and 5th, n3 the others
     let names: Vec<String> = lounge_fabric::ranges(6)
         .into_iter()
@@ -242,6 +264,92 @@ async fn a_database_over_three_nodes() {
         .unwrap();
     let body = resp.bytes().await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("unauthorized"));
+    for node in &n {
+        let _ = std::fs::remove_dir_all(&node.dir);
+    }
+}
+
+fn set_down(node: &Node, down: bool) {
+    node.down.store(down, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Copies of every shard on every node: writes while a node is gone, then internal
+/// replication brings its copies up to date.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_survive_a_node_and_catch_up() {
+    let n = cluster("b").await;
+    ok(&n[0], "PUT", "/r?q=2&n=3", None).await;
+    // every node holds a copy of both ranges
+    for node in &n {
+        assert_eq!(shard_files(node).len(), 2, "{}", node.url);
+    }
+    let docs: Vec<Value> = (0..30).map(|i| json!({"_id": format!("d{i:02}"), "n": i})).collect();
+    ok(&n[0], "POST", "/r/_bulk_docs", Some(json!({"docs": docs}))).await;
+    // the third node goes away; writes go on
+    set_down(&n[2], true);
+    let more: Vec<Value> = (30..50).map(|i| json!({"_id": format!("d{i:02}"), "n": i})).collect();
+    ok(&n[0], "POST", "/r/_bulk_docs", Some(json!({"docs": more}))).await;
+    let d5 = ok(&n[0], "GET", "/r/d05", None).await;
+    ok(&n[0], "PUT", "/r/d05", Some(json!({"_rev": d5["_rev"], "n": 500}))).await;
+    let d6 = ok(&n[0], "GET", "/r/d06", None).await;
+    ok(
+        &n[0],
+        "DELETE",
+        &format!("/r/d06?rev={}", d6["_rev"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    ok(
+        &n[0],
+        "PUT",
+        "/r/att",
+        Some(json!({"_attachments": {"a.txt": {"content_type": "text/plain", "data": "aGVsbG8="}}})),
+    )
+    .await;
+    // reads through the second node do not need the third
+    assert_eq!(ok(&n[1], "GET", "/r", None).await["doc_count"], 50);
+    assert_eq!(ok(&n[1], "GET", "/r/d05", None).await["n"], 500);
+    // back, and one round of internal replication on each node
+    set_down(&n[2], false);
+    let mut sent = 0;
+    for node in &n {
+        let c = node.couch.clone();
+        sent += tokio::task::spawn_blocking(move || c.sync_round()).await.unwrap();
+    }
+    assert!(sent >= 23, "sent {sent}");
+    // with the others gone, the third node has it all on its own copies
+    set_down(&n[0], true);
+    set_down(&n[1], true);
+    let info = ok(&n[2], "GET", "/r", None).await;
+    assert_eq!(info["doc_count"], 50, "{info}");
+    assert_eq!(ok(&n[2], "GET", "/r/d05", None).await["n"], 500);
+    assert_eq!(call(&n[2], "GET", "/r/d06", None).await.0, 404);
+    let resp = client()
+        .get(format!("{}/r/att/a.txt", n[2].url))
+        .basic_auth("adm", Some("pass"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"hello");
+    let all = ok(&n[2], "GET", "/r/_all_docs", None).await;
+    assert_eq!(all["rows"].as_array().unwrap().len(), 50);
+    // and a write through it while the others are gone, which they get when back
+    ok(&n[2], "PUT", "/r/from3", Some(json!({"v": 3}))).await;
+    set_down(&n[0], false);
+    set_down(&n[1], false);
+    let c = n[2].couch.clone();
+    tokio::task::spawn_blocking(move || c.sync_round()).await.unwrap();
+    set_down(&n[2], true);
+    assert_eq!(ok(&n[0], "GET", "/r/from3", None).await["v"], 3);
+    assert_eq!(ok(&n[1], "GET", "/r", None).await["doc_count"], 51);
+    set_down(&n[2], false);
+    // nothing more to send
+    let mut again = 0;
+    for node in &n {
+        let c = node.couch.clone();
+        again += tokio::task::spawn_blocking(move || c.sync_round()).await.unwrap();
+    }
+    assert_eq!(again, 0);
     for node in &n {
         let _ = std::fs::remove_dir_all(&node.dir);
     }

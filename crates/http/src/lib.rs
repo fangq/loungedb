@@ -42,6 +42,12 @@ pub fn start_replications(couch: &Arc<Couch>) {
     replicate::sync_all(couch);
 }
 
+/// Starts internal replication between the copies of shards on the cluster's nodes
+/// (docs/clustering.md, step 3).
+pub fn start_cluster_sync(couch: &Arc<Couch>) {
+    cluster::start_sync(couch);
+}
+
 /// The axum router of a server.
 pub fn router(couch: Arc<Couch>) -> Router {
     Router::new().fallback(handle).with_state(couch)

@@ -98,13 +98,17 @@ impl Couch {
         crate::node::setting(self, "cluster", "secret").filter(|s| !s.is_empty())
     }
 
-    /// The nodes the ranges of a new database of `q` shards go to, in turn.
-    pub(crate) fn placement(&self, q: usize) -> Vec<String> {
+    /// The nodes of the `n` copies of each range of a new database of `q` shards: range `i`
+    /// on nodes `i`, `i + 1`, ... (by name, around).
+    pub(crate) fn placement(&self, q: usize, n: usize) -> Vec<Vec<String>> {
         let mut nodes: Vec<String> = self.cluster_nodes().into_iter().map(|(n, _)| n).collect();
         if nodes.is_empty() {
             nodes.push(self.config.node_name.clone());
         }
-        (0..q).map(|i| nodes[i % nodes.len()].clone()).collect()
+        let n = n.clamp(1, nodes.len());
+        (0..q)
+            .map(|i| (0..n).map(|k| nodes[(i + k) % nodes.len()].clone()).collect())
+            .collect()
     }
 
     /// The client of a node.
@@ -149,7 +153,12 @@ impl Couch {
             ("suffix", wire::s(&map.suffix)),
             (
                 "placement",
-                JValue::Array(map.placement.iter().map(|n| wire::s(n)).collect()),
+                JValue::Array(
+                    map.placement
+                        .iter()
+                        .map(|c| JValue::Array(c.iter().map(|n| wire::s(n)).collect()))
+                        .collect(),
+                ),
             ),
         ]);
         for node in self.peers() {
@@ -225,7 +234,13 @@ fn serve(couch: &Couch, op: &str, body: &[u8]) -> Result<JValue, Error> {
                 suffix: wire::get_str(&a, "suffix")?,
                 placement: wire::get_list(&a, "placement")?
                     .iter()
-                    .map(|n| n.as_str().unwrap_or_default().to_string())
+                    .map(|c| {
+                        c.as_array()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|n| n.as_str().unwrap_or_default().to_string())
+                            .collect()
+                    })
                     .collect(),
             };
             couch.adopt_db(&name, &map).map_err(to_db)?;
@@ -249,9 +264,9 @@ fn serve(couch: &Couch, op: &str, body: &[u8]) -> Result<JValue, Error> {
             .iter()
             .position(|r| lounge_fabric::range_name(*r) == range)
             .ok_or_else(|| Error::NotFound("missing"))?;
-    let d = h.db.shards()[i]
-        .local()
-        .ok_or_else(|| Error::Unavailable(format!("shard {range} of {name} is not on this node")))?;
+    let d =
+        h.db.local_copy(i)
+            .ok_or_else(|| Error::Unavailable(format!("shard {range} of {name} is not on this node")))?;
     if op == "update_docs" {
         // this node's [attachments] settings for the shards it holds
         d.set_att_compression(lounge_db::AttCompression::from_settings(
@@ -269,4 +284,61 @@ fn serve(couch: &Couch, op: &str, body: &[u8]) -> Result<JValue, Error> {
         couch.db_event("updated", &name);
     }
     Ok(out)
+}
+
+/// How often each node pushes its copies to the others (`[cluster] sync_interval_ms`).
+const SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Couch {
+    /// One round of internal replication: every copy this node holds, pushed to the range's
+    /// other copies from the checkpoint of the last round. A node that does not answer is
+    /// tried again next round. Answers the revisions sent.
+    pub fn sync_round(&self) -> u64 {
+        let mut sent = 0;
+        for name in self.sharded_names().unwrap_or_default() {
+            let Ok(h) = self.get_db(&name) else { continue };
+            for range in h.db.shards() {
+                let copies = range.copies();
+                let Some(mine) = copies.iter().find(|c| c.local().is_some()) else {
+                    continue;
+                };
+                for other in copies {
+                    let Some(r) = other.remote() else { continue };
+                    let since = lounge_fabric::sync::checkpoint(mine, &r.node);
+                    match lounge_fabric::sync::sync(mine, other, since) {
+                        Ok(done) => {
+                            sent += done.sent;
+                            if done.seq != since {
+                                let _ = lounge_fabric::sync::save_checkpoint(mine, &r.node, done.seq);
+                            }
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            }
+        }
+        sent
+    }
+}
+
+/// Starts internal replication on this node: a round every `[cluster] sync_interval_ms`
+/// (2000), while the server runs. Nothing to do on a node of its own.
+pub fn start_sync(couch: &Arc<Couch>) {
+    let me = Arc::downgrade(couch);
+    let _ = std::thread::Builder::new()
+        .name("shard-sync".into())
+        .spawn(move || loop {
+            let interval = match me.upgrade() {
+                Some(c) => {
+                    if c.cluster_nodes().len() > 1 {
+                        c.sync_round();
+                    }
+                    crate::node::setting(&c, "cluster", "sync_interval_ms")
+                        .and_then(|v| v.parse().ok())
+                        .map_or(SYNC_INTERVAL, std::time::Duration::from_millis)
+                }
+                None => return,
+            };
+            std::thread::sleep(interval);
+        });
 }

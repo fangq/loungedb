@@ -138,7 +138,10 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                     std::thread::spawn(move || files.iter().try_for_each(|f| f.compact()));
                     // the shards of other nodes compact there
                     let remotes: Vec<lounge_fabric::Remote> =
-                        h.db.shards().iter().filter_map(|s| s.remote().cloned()).collect();
+                        h.db.shards()
+                            .iter()
+                            .flat_map(|r| r.copies().iter().filter_map(|s| s.remote().cloned()))
+                            .collect();
                     if !remotes.is_empty() {
                         let ix = ix.clone();
                         std::thread::spawn(move || {
@@ -334,7 +337,14 @@ fn db_req(couch: &Couch, db: &str, req: &Req) -> ApiResult {
                     _ => return Err(ApiError::bad_request("q must be a positive integer")),
                 },
             };
-            couch.create_db_q(db, q)?;
+            let n = match req.param("n") {
+                None => None,
+                Some(v) => match v.parse::<usize>() {
+                    Ok(x) if (1..=16).contains(&x) => Some(x),
+                    _ => return Err(ApiError::bad_request("n must be a positive integer")),
+                },
+            };
+            couch.create_db_qn(db, q, n)?;
             let mut r = json(201, &ok_with(vec![]));
             if let Some(v) = absolute_uri(couch, req, &format!("/{}", url_encode(db))) {
                 r.headers_mut().insert(header::LOCATION, v);

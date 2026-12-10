@@ -30,9 +30,12 @@ impl SeqVec {
         SeqVec(vec![0; q])
     }
 
-    /// The numeric prefix clients see: the sum, which grows with every change.
+    /// The numeric prefix clients see: the sum, which grows with every change. (The top 16
+    /// bits of each number say which copy of a shard it is of, not where: they are left out.)
     pub fn sum(&self) -> u64 {
-        self.0.iter().fold(0u64, |a, b| a.saturating_add(*b))
+        self.0
+            .iter()
+            .fold(0u64, |a, b| a.saturating_add(*b & ((1u64 << 48) - 1)))
     }
 
     /// As clients see it. One shard: exactly [`format_seq`], so a database of one shard
@@ -224,7 +227,8 @@ mod tests {
         assert_eq!(parse_since_vec("5", 1), SinceVec::Seq(SeqVec(vec![5])));
         let v = SeqVec(vec![3, 0, 9, u64::MAX]);
         let s = v.format();
-        assert!(s.starts_with(&format!("{}-", u64::MAX)), "{s}");
+        // the prefix sums the sequences without their copy bits (the top 16)
+        assert!(s.starts_with(&format!("{}-", 3 + 9 + ((1u64 << 48) - 1))), "{s}");
         assert_eq!(parse_since_vec(&s, 4), SinceVec::Seq(v.clone()));
         assert_eq!(parse_since_vec(&format!("\"{s}\""), 4), SinceVec::Seq(v));
         assert_eq!(SeqVec(vec![1, 2]).format().split('-').next(), Some("3"));

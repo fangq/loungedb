@@ -25,8 +25,8 @@ pub struct ShardMap {
     pub q: usize,
     /// Ends the shard file names: `.<creation seconds>`.
     pub suffix: String,
-    /// The node holding each range, in range order (all this node's on one node).
-    pub placement: Vec<String>,
+    /// The nodes holding each range's copies, in range order (all this node's on one node).
+    pub placement: Vec<Vec<String>>,
 }
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
@@ -34,12 +34,17 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 }
 
 impl ShardMap {
-    /// The node of range `i` (this one when the map names none).
-    pub fn node_of<'a>(&'a self, i: usize, me: &'a str) -> &'a str {
-        match self.placement.get(i).map(String::as_str) {
-            Some(n) if !n.is_empty() => n,
-            _ => me,
+    /// The nodes of range `i`'s copies (this one when the map names none).
+    pub fn nodes_of(&self, i: usize, me: &str) -> Vec<String> {
+        match self.placement.get(i) {
+            Some(n) if !n.is_empty() => n.clone(),
+            _ => vec![me.to_string()],
         }
+    }
+
+    /// Whether this node holds a copy of range `i`.
+    pub fn holds(&self, i: usize, me: &str) -> bool {
+        self.nodes_of(i, me).iter().any(|n| n == me)
     }
 }
 
@@ -64,21 +69,21 @@ impl Couch {
             Err(lounge_db::Error::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        // by_range in range order: each range's node (the first: one copy each)
-        let mut by_range: Vec<(String, String)> = doc
+        // by_range in range order: the nodes of each range's copies
+        let mut by_range: Vec<(String, Vec<String>)> = doc
             .body
             .get("by_range")
             .and_then(JValue::as_object)
             .map(|o| {
                 o.iter()
                     .map(|(r, nodes)| {
-                        let node = nodes
+                        let nodes = nodes
                             .as_array()
-                            .and_then(|n| n.first())
-                            .and_then(JValue::as_str)
                             .unwrap_or_default()
-                            .to_string();
-                        (r.to_string(), node)
+                            .iter()
+                            .filter_map(|n| n.as_str().map(String::from))
+                            .collect();
+                        (r.to_string(), nodes)
                     })
                     .collect()
             })
@@ -102,12 +107,14 @@ impl Couch {
         let mut by_node: std::collections::BTreeMap<String, Vec<JValue>> = Default::default();
         for (i, r) in lounge_fabric::ranges(map.q).into_iter().enumerate() {
             let n = lounge_fabric::range_name(r);
-            let node = map.node_of(i, &self.config.node_name).to_string();
+            let nodes = map.nodes_of(i, &self.config.node_name);
             by_range.insert(
                 n.as_str().into(),
-                JValue::Array(vec![JValue::Str(node.as_str().into())]),
+                JValue::Array(nodes.iter().map(|x| JValue::Str(x.as_str().into())).collect()),
             );
-            by_node.entry(node).or_default().push(JValue::Str(n.into()));
+            for node in nodes {
+                by_node.entry(node).or_default().push(JValue::Str(n.as_str().into()));
+            }
         }
         let by_node: Object = by_node.into_iter().map(|(k, v)| (k.into(), JValue::Array(v))).collect();
         let mut body = Object::new();
@@ -172,7 +179,7 @@ impl Couch {
             lounge_fabric::ranges(map.q)
                 .into_iter()
                 .enumerate()
-                .filter(|(i, _)| map.node_of(*i, &self.config.node_name) == self.config.node_name)
+                .filter(|(i, _)| map.holds(*i, &self.config.node_name))
                 .map(|(i, r)| {
                     (
                         i,
@@ -200,28 +207,33 @@ impl Couch {
             }
             None => {
                 for i in 0..map.q {
-                    if map.node_of(i, &self.config.node_name) == self.config.node_name {
+                    if map.holds(i, &self.config.node_name) {
                         local.insert(i, Database::in_memory(name)?);
                     }
                 }
             }
         }
-        let mut shards = Vec::with_capacity(map.q);
+        // each range's copies in the map's order: this node's file, the others through theirs
+        let mut copies = Vec::with_capacity(map.q);
         for (i, r) in lounge_fabric::ranges(map.q).into_iter().enumerate() {
-            shards.push(match local.remove(&i) {
-                Some(d) => lounge_fabric::Shard::Local(d),
-                None => {
-                    let node = map.node_of(i, &self.config.node_name).to_string();
-                    lounge_fabric::Shard::Remote(lounge_fabric::Remote {
+            let mut list = Vec::new();
+            for node in map.nodes_of(i, &self.config.node_name) {
+                if node == self.config.node_name {
+                    if let Some(d) = local.remove(&i) {
+                        list.push(lounge_fabric::Shard::Local(d));
+                    }
+                } else {
+                    list.push(lounge_fabric::Shard::Remote(lounge_fabric::Remote {
                         db: name.into(),
                         range: lounge_fabric::range_name(r),
                         rpc: self.rpc_for(&node)?,
                         node,
-                    })
+                    }));
                 }
-            });
+            }
+            copies.push(list);
         }
-        Ok(lounge_fabric::Db::with_shards(name, shards)?)
+        Ok(lounge_fabric::Db::with_copies(name, copies)?)
     }
 
     /// Removes a database's shard files (and their indexes).
