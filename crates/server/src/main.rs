@@ -193,6 +193,7 @@ async fn serve() {
     }
     lounge_http::start_replications(&couch);
     lounge_http::start_cluster_sync(&couch);
+    lounge_http::start_compaction(&couch);
     let bind = listener.local_addr().unwrap_or(bind);
     eprintln!(
         "loungedb {} listening on http://{bind} (data in {}{})",

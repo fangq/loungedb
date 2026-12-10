@@ -121,27 +121,33 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                     Ok(json(201, &ok_with(vec![("instance_start_time", s("0"))])))
                 }),
                 ["_compact"] => only(&req, &[Method::POST], || {
-                    use std::sync::atomic::Ordering;
-                    let h2 = h.clone();
-                    // running from now on: a client polling compact_running waits for the end
-                    h.compacting.store(true, Ordering::Release);
-                    std::thread::spawn(move || {
-                        let r = h2.db.compact();
-                        h2.compacting.store(false, Ordering::Release);
-                        r
-                    });
+                    // running from now on (set before this answers): a client polling
+                    // compact_running waits for the end
+                    if let Some(c) = couch.me.upgrade() {
+                        crate::smoosh::compact_now(&c, &h, db);
+                    }
+                    // the shards of other nodes compact there
+                    let remote: Vec<lounge_fabric::Remote> = h
+                        .db
+                        .shards()
+                        .iter()
+                        .flat_map(|r| r.copies().iter().filter_map(|s| s.remote().cloned()))
+                        .collect();
+                    if !remote.is_empty() {
+                        std::thread::spawn(move || remote.iter().try_for_each(|r| r.compact()));
+                    }
                     Ok(json(202, &ok_with(vec![])))
                 }),
                 // a design document's index, in its own file
                 ["_compact", ddoc] => only(&req, &[Method::POST], || {
                     let ix = crate::views::index_of(&h, &format!("_design/{ddoc}"))?;
-                    let files = h
-                        .db
-                        .local_shards()
-                        .map(|d| ix.file(d))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(crate::views::view_error)?;
-                    std::thread::spawn(move || files.iter().try_for_each(|f| f.compact()));
+                    // made when missing, so that there is a file to compact
+                    for d in h.db.local_shards() {
+                        ix.file(d).map_err(crate::views::view_error)?;
+                    }
+                    if let Some(c) = couch.me.upgrade() {
+                        crate::smoosh::compact_view_now(&c, &h, db, ix.sig);
+                    }
                     // the shards of other nodes compact there
                     let remotes: Vec<lounge_fabric::Remote> =
                         h.db.shards()

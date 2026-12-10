@@ -39,6 +39,10 @@ pub(crate) const BY_SEQ: Table = Table::new("by_seq");
 pub(crate) const BODIES: Table = Table::spilled("bodies");
 
 pub(crate) const UPDATE_SEQ: &[u8] = b"update_seq";
+/// Bytes of revisions that are no longer leaves (their bodies, and attachments their leaves
+/// no longer use), stored until compaction drops them: not counted as active, as CouchDB
+/// counts the leaves' sizes only.
+pub(crate) const STALE: &[u8] = b"stale_bytes";
 pub(crate) const DOC_COUNT: &[u8] = b"doc_count";
 pub(crate) const DOC_DEL_COUNT: &[u8] = b"doc_del_count";
 const REVS_LIMIT: &[u8] = b"revs_limit";
@@ -419,8 +423,12 @@ impl Database {
     }
 
     /// The bytes in use, and the free ones within the file (what redb reports).
+    /// `(active, free)`: bytes in use (the revisions that are leaves) and bytes compaction
+    /// would give back.
     pub fn space(&self) -> Result<(u64, u64), Error> {
-        Ok(self.store().space()?)
+        let (used, free) = self.store().space()?;
+        let stale = u64_be(self.store().read()?.get(META, STALE)?).min(used);
+        Ok((used - stale, free + stale))
     }
 
     /// `(file, active)`: bytes on disk (the database file and its value log; in memory, what
@@ -545,6 +553,7 @@ impl Database {
         let mut design = false;
         let mut counts = BlockCounts::default();
         let (mut docs_live, mut docs_deleted) = (u64_be(w.get(META, DOC_COUNT)?), u64_be(w.get(META, DOC_DEL_COUNT)?));
+        let mut stale = 0u64;
         let replicated = !opts.new_edits || opts.all_or_nothing;
         for id in &order {
             let old = &old_infos[id];
@@ -616,7 +625,34 @@ impl Database {
                     w.put(BODIES, &body_key(id, rev), &body.encode()?)?;
                 }
             }
-            for gone in stored_revs(&old.tree).difference(&stored_revs(&info.tree)) {
+            // leaves that are leaves no more, their bodies kept until compaction: stale
+            let still = stored_revs(&info.tree);
+            let leaves_now = leaf_sizes(&info.tree);
+            let kept_blobs: HashSet<lounge_blobstore::BlobId> = written
+                .iter()
+                .flat_map(|(_, b, _)| b.atts.iter().map(|a| a.blob))
+                .collect();
+            for (rev, size) in leaf_sizes(&old.tree) {
+                if leaves_now.contains_key(&rev) || !still.contains(&rev) {
+                    continue;
+                }
+                stale += size;
+                // the attachments the new leaves do not use (of small bodies: a large one is
+                // not read for this)
+                if size < 1 << 16 {
+                    if let Some(b) = w.get(BODIES, &body_key(id, &rev))? {
+                        if let Ok(b) = StoredBody::decode(&b) {
+                            stale += b
+                                .atts
+                                .iter()
+                                .filter(|a| !kept_blobs.contains(&a.blob))
+                                .map(|a| if a.gzip { a.encoded_length } else { a.length })
+                                .sum::<u64>();
+                        }
+                    }
+                }
+            }
+            for gone in stored_revs(&old.tree).difference(&still) {
                 w.delete(BODIES, &body_key(id, gone))?;
             }
             // the count blocks are brought up to date once, after the batch
@@ -645,6 +681,10 @@ impl Database {
         counts.apply(&mut w)?;
         w.put(META, UPDATE_SEQ, &seq.to_be_bytes())?;
         w.put(META, DOC_COUNT, &docs_live.to_be_bytes())?;
+        if stale > 0 {
+            let was = u64_be(w.get(META, STALE)?);
+            w.put(META, STALE, &(was + stale).to_be_bytes())?;
+        }
         w.put(META, DOC_DEL_COUNT, &docs_deleted.to_be_bytes())?;
         drop(w);
         txn.commit()?;
@@ -1030,6 +1070,16 @@ pub(crate) fn load_info(r: &(impl Reader + ?Sized), id: &str) -> Result<Option<F
 }
 
 /// The revisions of a tree whose bodies are stored.
+/// The leaves with stored bodies, and their bodies' sizes.
+pub(crate) fn leaf_sizes(tree: &DocTree) -> HashMap<Rev, u64> {
+    keytree::fold(tree, HashMap::new(), |mut acc, pos, k, v, leaf| {
+        if let (true, Some(l)) = (leaf, v.leaf()) {
+            acc.insert(Rev::new(pos, k.clone()), l.size);
+        }
+        acc
+    })
+}
+
 pub(crate) fn stored_revs(tree: &DocTree) -> HashSet<Rev> {
     keytree::fold(tree, HashSet::new(), |mut acc, pos, k, v, _| {
         if v.leaf().is_some() {

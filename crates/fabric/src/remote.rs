@@ -44,6 +44,11 @@ pub struct Remote {
 }
 
 impl Remote {
+    /// Compacts the copy on its node.
+    pub fn compact(&self) -> R<()> {
+        self.call("compact", vec![]).map(|_| ())
+    }
+
     fn call(&self, op: &str, mut args: Vec<(&str, JValue)>) -> R<JValue> {
         args.push(("db", s(&self.db)));
         args.push(("range", s(&self.range)));

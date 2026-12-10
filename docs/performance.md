@@ -196,6 +196,22 @@ What this shows:
 
 ## Designs
 
+- **Compaction alongside reads and writes** (`Store::compact_log`, `Database::compact_with`):
+  the value log keeps a set of generations. Compaction moves writers to a new one, copies
+  the values of the older ones from a snapshot into another without a lock, and points
+  each entry at its copy in short transactions of 1000 entries, if it has not changed
+  since the snapshot (one that did refers to the writers' generation). A last commit drops
+  the older generations. Revisions are pruned in runs of 1000; data no revision uses is
+  found from a snapshot, the documents changed since added under the lock. Only giving the
+  B-tree's free pages back (now small: markers, not values) holds the database exclusively.
+- **Automatic compaction** (`crates/http/src/smoosh.rs`), after CouchDB's smoosh: an
+  updated database's shard files and index files are put in the first channel whose
+  priority for them is above 0 (`ratio` file / active > 2, `slack` file - active > 512 MiB,
+  `upgrade` a file from before the value log), and each channel compacts one at a time,
+  highest first, within its window. `sizes.active` counts the leaves' revisions only, as
+  CouchDB's does: an update adds the body it supersedes (and the attachments the new leaf
+  no longer uses) to a count of stale bytes, which compaction takes off again.
+
 - **Value log** (`lounge_storage`, the `log` module): tables made with `Table::spilled`
   (document bodies, blob chunks: attachments and JData tiles) keep values of 4000 bytes or
   more in an append-only file next to the database file (`<file>.log.<generation>`), byte

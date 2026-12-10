@@ -349,8 +349,17 @@ impl Database {
     /// 4. `"file"`: the B-tree's free pages given back, which waits for transactions under
     ///    way and holds new ones for as long as it takes.
     pub fn compact_with(&self, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), Error> {
+        // what was stale when this began is gone once the revisions are pruned and their data
+        // swept (what goes stale meanwhile waits for the next compaction)
+        let stale = u64_be(self.store().read()?.get(META, crate::db::STALE)?);
         self.prune_revisions(progress)?;
         self.sweep_blobs(progress)?;
+        if stale > 0 {
+            let mut w = self.store().write()?;
+            let now = u64_be(w.get(META, crate::db::STALE)?);
+            w.put(META, crate::db::STALE, &now.saturating_sub(stale).to_be_bytes())?;
+            w.commit()?;
+        }
         self.store()
             .compact_log(&[BODIES, lounge_blobstore::CHUNKS], &mut |d, t| progress("log", d, t))?;
         progress("file", 0, 1);

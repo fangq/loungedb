@@ -20,6 +20,7 @@ mod pwrules;
 mod replicate;
 mod reshard;
 mod shardmap;
+mod smoosh;
 mod stats;
 mod updates;
 mod util;
@@ -48,6 +49,11 @@ pub fn start_replications(couch: &Arc<Couch>) {
 /// (docs/clustering.md, step 3).
 pub fn start_cluster_sync(couch: &Arc<Couch>) {
     cluster::start_sync(couch);
+}
+
+/// Starts automatic compaction (`[smoosh]`, after CouchDB's smoosh).
+pub fn start_compaction(couch: &Arc<Couch>) {
+    smoosh::start(couch);
 }
 
 /// The axum router of a server.

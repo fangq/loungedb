@@ -119,6 +119,7 @@ impl DbHandle {
         self.notifier.notify(seq);
         if let Some(c) = self.couch.upgrade() {
             c.db_event("updated", &self.name);
+            c.smoosh.touch(&self.name);
         }
     }
 }
@@ -159,6 +160,8 @@ pub struct Couch {
     pub(crate) retired: Mutex<HashMap<std::path::PathBuf, (String, std::time::Instant)>>,
     /// Shard splits (`/_reshard`).
     pub(crate) reshard: crate::reshard::Reshard,
+    /// Automatic compaction, and the compactions under way.
+    pub(crate) smoosh: crate::smoosh::Smoosh,
     started: std::time::Instant,
 }
 
@@ -228,6 +231,7 @@ impl Couch {
             rpcs: Default::default(),
             retired: Default::default(),
             reshard: Default::default(),
+            smoosh: Default::default(),
             started: std::time::Instant::now(),
         };
         // kept in the data directory, so they survive restarts

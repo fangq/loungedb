@@ -190,6 +190,7 @@ pub fn node(couch: &Couch, rest: &[&str], req: &Req) -> ApiResult {
     access::check_server_admin(req)?;
     match rest {
         ["_config", path @ ..] => config(couch, path, req),
+        ["_smoosh", "status"] => Ok(json(200, &couch.smoosh.status(couch).into())),
         // couch_stats_httpd:extract_path/2: a path into the statistics, null past the end
         ["_stats", path @ ..] => {
             let mut v = crate::stats::to_json(couch);

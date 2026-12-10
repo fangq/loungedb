@@ -15,7 +15,8 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `/_session` (admins and `_users`, cookie + Basic) | 6 | done | chttpd_auth |
 | `POST /_replicate` (one-shot, continuous, cancel; doc_ids, selector, filter + query_params, create_target, since_seq) | 6 | done | couch_replicator_httpd |
 | `/_scheduler/jobs`, `/_scheduler/docs`, `_replicator` documents | 6 | done | couch_replicator_httpd, doc_processor |
-| `/_active_tasks` | 6 | done (replications) | chttpd_misc |
+| `/_active_tasks` | 6 | done (replications; database, view and cleanup compactions) | chttpd_misc |
+| Automatic compaction (`[smoosh]`: channels, `min_priority`, `min_size`, `concurrency`, `from`/`to`, `[smoosh.ignore]`, `staleness`), `/_node/{node}/_smoosh/status` | – | done (no persisted queues, no `strict_window`; `[smoosh] enabled = false` turns it off) | smoosh |
 | `/_db_updates` (from `_global_changes`, which an admin creates, as in CouchDB 3) | 6 | done | global_changes |
 | `/_node/{node}/_config` (GET/PUT/DELETE; startup settings apply on restart), `_stats`, `_prometheus`, `_system` (minimal), `/_membership` | 6 | done (`_stats`: requests, methods, status codes, request time, feeds, open dbs; `_prometheus` with the same) | chttpd_node |
 | `/_utils` (Fauxton, built by `scripts/build-fauxton.sh`), `/favicon.ico` | – | done | chttpd_misc; `compat/run-fauxton.sh` walks its pages |
@@ -43,7 +44,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `_security` | 3 | done | 1044-1059 |
 | `_revs_limit` | 3 | done | 1061-1070 |
 | `_purge`, `_purged_infos`, `_purged_infos_limit` | 3 | done | 912, 945, 1072 |
-| `_compact`, `_compact/{ddoc}` (each index in a file of its own), `_view_cleanup` (unused index files) | 3/5 | done | chttpd_httpd_handlers |
+| `_compact`, `_compact/{ddoc}` (each index in a file of its own), `_view_cleanup` (unused index files) | 3/5 | done (compaction runs alongside reads and writes) | chttpd_httpd_handlers |
 | `_find`, `_index`, `_explain` | 5 | done (json indexes) | mango_httpd |
 | `_time_seq`, `_auto_purge` | – | won't (yet) | 1089 |
 | `_partition/*`, `_temp_view` | – | won't (yet) | |
