@@ -272,6 +272,11 @@ async fn handle_inner(
             return changes::changes(couch, db, req).await;
         }
     }
+    // on a multi-thread runtime the request runs on this worker (its other tasks move to
+    // another), saving the hand-off to the blocking pool and back
+    if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        return tokio::task::block_in_place(|| api::dispatch(&couch, req));
+    }
     tokio::task::spawn_blocking(move || api::dispatch(&couch, req))
         .await
         .map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?

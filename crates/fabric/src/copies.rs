@@ -117,6 +117,10 @@ impl Range {
         self.read(|c| c.open_docs(list, o))
     }
 
+    pub fn open_doc_text(&self, id: &str, o: &OpenOptions) -> R<lounge_db::DocText> {
+        self.read(|c| c.open_doc_text(id, o))
+    }
+
     pub fn open_revs(&self, id: &str, which: &OpenRevs, latest: bool, o: &OpenOptions) -> R<Vec<Result<Object, Rev>>> {
         self.read(|c| c.open_revs(id, which, latest, o))
     }

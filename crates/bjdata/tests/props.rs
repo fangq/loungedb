@@ -1,6 +1,6 @@
 //! Property tests: exact round trips, and no panics on hostile input.
 
-use lounge_bjdata::{decode, decode_with, encode, ReadOptions, WriteOptions};
+use lounge_bjdata::{decode, decode_with, encode, write_json_members, ReadOptions, WriteOptions};
 use lounge_jvalue::{DType, JValue, NdArray, Object, Order};
 use proptest::prelude::*;
 
@@ -73,8 +73,59 @@ fn value() -> impl Strategy<Value = JValue> {
     })
 }
 
+/// Values JSON shows as they are: no N-D arrays, extensions or high-precision numbers.
+fn plain(v: &JValue) -> bool {
+    match v {
+        JValue::NdArray(_) | JValue::Ext { .. } | JValue::BigNum(_) => false,
+        JValue::Array(a) => a.iter().all(plain),
+        JValue::Object(o) => o.values().all(plain),
+        _ => true,
+    }
+}
+
+/// What [`write_json_members`] writes, as a whole object; None when it declines.
+fn members_json(bytes: &[u8]) -> Option<String> {
+    let mut out = b"junk".to_vec();
+    let r = write_json_members(bytes, &ReadOptions::default(), &mut out);
+    let Some(_) = r else {
+        assert_eq!(out, b"junk", "a declined transcoding leaves the output as it was");
+        return None;
+    };
+    Some(format!("{{{}}}", std::str::from_utf8(&out[4..]).unwrap()))
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1000))]
+
+    #[test]
+    fn objects_transcode_to_the_json_of_their_value(m in proptest::collection::vec((any::<String>(), value()), 0..8), jdai in any::<bool>()) {
+        let v = JValue::Object(m.into_iter().map(|(k, v)| (k.into(), v)).collect::<Object>());
+        let o = if jdai { WriteOptions::jdai_default() } else { WriteOptions::storage() };
+        let bytes = encode(&v, &o).unwrap();
+        let direct = members_json(&bytes);
+        if let Some(text) = &direct {
+            prop_assert_eq!(text, &decode(&bytes).unwrap().to_json_string());
+        }
+        // what is plain is never declined, as storage writes it
+        if plain(&v) && !jdai {
+            prop_assert!(direct.is_some());
+        }
+    }
+
+    #[test]
+    fn corrupted_objects_transcode_as_they_decode(m in proptest::collection::vec((any::<String>(), value()), 0..8), flips in proptest::collection::vec((any::<usize>(), any::<u8>()), 1..6)) {
+        let v = JValue::Object(m.into_iter().map(|(k, v)| (k.into(), v)).collect::<Object>());
+        let mut bytes = encode(&v, &WriteOptions::storage()).unwrap();
+        for (i, b) in flips {
+            let n = bytes.len();
+            bytes[i % n] = b;
+        }
+        if let Some(text) = members_json(&bytes) {
+            let back = decode(&bytes);
+            prop_assert!(back.is_ok(), "transcoded what does not decode");
+            prop_assert_eq!(text, back.unwrap().to_json_string());
+        }
+    }
 
     #[test]
     fn storage_round_trip_is_exact(v in value()) {
@@ -106,6 +157,24 @@ proptest! {
         let mut at = 0;
         let _ = lounge_bjdata::skip(&bytes, &mut at, &ReadOptions::default());
     }
+}
+
+#[test]
+fn transcoding_declines_repeated_keys_and_long_objects_work() {
+    // {"a":1,"a":2} decodes as {"a":2}: left to the decoder
+    assert_eq!(members_json(b"{U\x01aU\x01U\x01aU\x02}"), None);
+    let mut long = Object::new();
+    for i in 0..100 {
+        long.insert(format!("k{i}").into(), JValue::Int(i));
+    }
+    let v = JValue::Object(long);
+    let bytes = encode(&v, &WriteOptions::storage()).unwrap();
+    assert_eq!(members_json(&bytes), Some(v.to_json_string()));
+    let mut dup = bytes.clone();
+    // the last key renamed to the first one's name
+    let at = dup.windows(3).rposition(|w| w == b"k99").unwrap();
+    dup[at..at + 3].copy_from_slice(b"k1\x00");
+    let _ = members_json(&dup);
 }
 
 #[test]

@@ -380,6 +380,36 @@ impl StoredBody {
         Ok(out)
     }
 
+    /// The BJData of the fields, when the body has no attachments (else None).
+    pub fn fields_without_atts(b: &[u8]) -> Result<Option<std::borrow::Cow<'_, [u8]>>, Error> {
+        use std::borrow::Cow;
+        let after = |b: &[u8]| -> Result<Option<std::ops::Range<usize>>, Error> {
+            let mut r = ByteReader { b, at: 1 };
+            let n = r.varint()? as usize;
+            let at = r.at;
+            if n > b.len() - at {
+                return Err(Error::Corrupt("a short body".into()));
+            }
+            r.at += n;
+            Ok((r.varint()? == 0).then_some(at..at + n))
+        };
+        match b.first() {
+            Some(1) => Ok(Some(Cow::Borrowed(&b[1..]))),
+            Some(2 | 4) => Ok(after(b)?.map(|range| Cow::Borrowed(&b[range]))),
+            Some(3 | 5) => {
+                let mut r = ByteReader { b, at: 1 };
+                let n = r.varint()? as usize;
+                if n > crate::atts::MAX_BODY {
+                    return Err(Error::Corrupt("a compressed body too large".into()));
+                }
+                let mut plain = vec![2u8];
+                plain.extend(zstd::bulk::decompress(&b[r.at..], n).map_err(|e| Error::Corrupt(e.to_string()))?);
+                Ok(after(&plain)?.map(|range| Cow::Owned(plain[range].to_vec())))
+            }
+            _ => Err(Error::Corrupt("unknown body version".into())),
+        }
+    }
+
     /// The BJData of the fields alone, without decoding them (a compressed body is
     /// decompressed): for reading single members lazily.
     pub fn fields_bytes(b: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, Error> {

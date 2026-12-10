@@ -767,9 +767,16 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         let (ct, body) = related_doc(h, id, &d, &couch.new_uuid())?;
         return Ok(with_etag(raw(200, &ct, body), &rev));
     }
-    let mut d = h.db.open_doc(id, &o)?;
-    access::after_read(couch, h, req, &mut d)?;
-    let rev = d.get("_rev").and_then(JValue::as_str).unwrap_or_default().to_string();
+    // a JSON answer that reading leaves as stored: its text written straight from the store
+    let (d, rev) = if !req.wants_bjdata() && !couch.is_users_db(h.db.name()) {
+        let t = h.db.open_doc_text(id, &o)?;
+        (Err(t.json), t.rev.to_string())
+    } else {
+        let mut d = h.db.open_doc(id, &o)?;
+        access::after_read(couch, h, req, &mut d)?;
+        let rev = d.get("_rev").and_then(JValue::as_str).unwrap_or_default().to_string();
+        (Ok(d), rev)
+    };
     // the plain document's ETag is its revision (chttpd_db:db_doc_req/3, etag_respond)
     let plain = req.query.iter().all(|(k, _)| k == "rev");
     // a weak ETag (W/"...") matches too, as in couch_httpd:etag_match/2
@@ -785,7 +792,14 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
             .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         return Ok(with_etag(r, &rev));
     }
-    Ok(with_etag(req.reply(200, &JValue::Object(d)), &rev))
+    let r = match d {
+        Ok(d) => req.reply(200, &JValue::Object(d)),
+        Err(mut json) => {
+            json.push(b'\n');
+            crate::util::json_bytes(200, json)
+        }
+    };
+    Ok(with_etag(r, &rev))
 }
 
 fn to_bytes(v: &JValue) -> Vec<u8> {

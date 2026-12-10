@@ -4,7 +4,7 @@
 pub mod decode;
 pub mod encode;
 
-pub use decode::{decode, decode_all, decode_at, decode_with, get_path, skip, ReadOptions, Step};
+pub use decode::{decode, decode_all, decode_at, decode_with, get_path, skip, write_json_members, ReadOptions, Step};
 pub use encode::{encode, encode_into, WriteOptions};
 
 /// A malformed or unsupported document, with the byte offset where reading stopped.

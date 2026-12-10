@@ -746,3 +746,172 @@ impl Reader<'_> {
         }
     }
 }
+
+/// The members of the object `bytes` holds, written as JSON (`"k":v,...`, without the
+/// braces) just as [`decode`] then [`JValue::write_json`] would write them, without building
+/// the value; returns how many. None, with `out` as it was, when the bytes are not such an
+/// object, are malformed, or hold what JSON shows another way (typed arrays, extensions,
+/// high-precision numbers) or a repeated key: the caller decodes them instead.
+pub fn write_json_members(bytes: &[u8], o: &ReadOptions, out: &mut Vec<u8>) -> Option<usize> {
+    let mark = out.len();
+    let mut r = Reader::new(bytes, 0, o);
+    let done = (|| {
+        r.skip_noop();
+        if r.next().ok()? != b'{' {
+            return None;
+        }
+        r.depth = 1;
+        let n = r.json_members(out)?;
+        r.skip_noop();
+        (r.at == bytes.len()).then_some(n)
+    })();
+    if done.is_none() {
+        out.truncate(mark);
+    }
+    done
+}
+
+impl<'a> Reader<'a> {
+    fn json_value(&mut self, out: &mut Vec<u8>) -> Option<()> {
+        self.skip_noop();
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            return None;
+        }
+        let m = self.next().ok()?;
+        match m {
+            b'Z' => out.extend_from_slice(b"null"),
+            b'T' => out.extend_from_slice(b"true"),
+            b'F' => out.extend_from_slice(b"false"),
+            b'S' => lounge_jvalue::write_json_str(self.text().ok()?, out),
+            b'[' => self.json_array(out)?,
+            b'{' => {
+                out.push(b'{');
+                self.json_members(out)?;
+                out.push(b'}');
+            }
+            _ if fixed_size(m) != 0 => self.number_of(m).ok()?.write_json(out),
+            // H, E and the unknown
+            _ => return None,
+        }
+        self.depth -= 1;
+        Some(())
+    }
+
+    /// An array's items as JSON, '[' already read; typed arrays are not for this path.
+    fn json_array(&mut self, out: &mut Vec<u8>) -> Option<()> {
+        out.push(b'[');
+        match self.peek().ok()? {
+            b'$' => return None,
+            b'#' => {
+                self.at += 1;
+                let k = self.count().ok()?;
+                if k > self.remaining() as u64 {
+                    return None;
+                }
+                for i in 0..k {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    self.json_value(out)?;
+                }
+            }
+            _ => {
+                let mut first = true;
+                loop {
+                    self.skip_noop();
+                    if self.peek().ok()? == b']' {
+                        self.at += 1;
+                        break;
+                    }
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    self.json_value(out)?;
+                }
+            }
+        }
+        out.push(b']');
+        Some(())
+    }
+
+    /// An object's members as JSON, '{' already read; returns how many.
+    fn json_members(&mut self, out: &mut Vec<u8>) -> Option<usize> {
+        let mut t = 0u8;
+        if self.peek().ok()? == b'$' {
+            self.at += 1;
+            t = self.next().ok()?;
+            if fixed_size(t) == 0 || self.peek().ok()? != b'#' {
+                return None;
+            }
+        }
+        let mut keys = Keys::default();
+        let member = |r: &mut Self, out: &mut Vec<u8>, keys: &mut Keys<'a>| -> Option<()> {
+            let key = r.member_key(t != 0).ok()?;
+            // a repeated key: decode keeps its first place and last value
+            if !keys.insert(key) {
+                return None;
+            }
+            if keys.len > 1 {
+                out.push(b',');
+            }
+            lounge_jvalue::write_json_str(key, out);
+            out.push(b':');
+            if t != 0 {
+                r.number_of(t).ok()?.write_json(out);
+                Some(())
+            } else {
+                r.json_value(out)
+            }
+        };
+        if self.peek().ok()? == b'#' {
+            self.at += 1;
+            let k = self.count().ok()?;
+            if k > self.remaining() as u64 {
+                return None;
+            }
+            for _ in 0..k {
+                member(self, out, &mut keys)?;
+            }
+        } else {
+            loop {
+                self.skip_noop();
+                if self.peek().ok()? == b'}' {
+                    self.at += 1;
+                    break;
+                }
+                member(self, out, &mut keys)?;
+            }
+        }
+        Some(keys.len)
+    }
+}
+
+/// The keys of an object seen so far: a list while short, a set once long.
+#[derive(Default)]
+struct Keys<'a> {
+    len: usize,
+    few: Vec<&'a str>,
+    many: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> Keys<'a> {
+    /// False when the key was seen before.
+    fn insert(&mut self, k: &'a str) -> bool {
+        const FEW: usize = 32;
+        let new = if self.len < FEW {
+            !self.few.contains(&k) && {
+                self.few.push(k);
+                true
+            }
+        } else {
+            if self.many.is_empty() {
+                self.many.extend(self.few.drain(..));
+            }
+            self.many.insert(k)
+        };
+        self.len += new as usize;
+        new
+    }
+}

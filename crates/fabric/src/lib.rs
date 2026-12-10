@@ -194,6 +194,11 @@ impl Db {
         self.shard(id).open_doc(id, o)
     }
 
+    /// [`Db::open_doc`] as JSON text.
+    pub fn open_doc_text(&self, id: &str, o: &OpenOptions) -> Result<lounge_db::DocText, Error> {
+        self.shard(id).open_doc_text(id, o)
+    }
+
     /// Documents (each at its revision, else its winner): one call per shard, the answers in
     /// the list's order.
     pub fn open_docs(

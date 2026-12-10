@@ -11,7 +11,7 @@ mod maint;
 mod reads;
 
 pub use atts::{Att, AttCompression, AttData, StoredAtt};
-pub use db::{Database, DbInfo, NoValidation, OpenOptions, UpdateOptions, Validator, DEFAULT_REVS_LIMIT};
+pub use db::{Database, DbInfo, DocText, NoValidation, OpenOptions, UpdateOptions, Validator, DEFAULT_REVS_LIMIT};
 pub use doc::{validate_doc_id, Doc, Revs};
 pub use info::{FullDocInfo, Leaf, RevValue};
 pub use maint::PurgeInfo;

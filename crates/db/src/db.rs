@@ -605,6 +605,12 @@ impl Database {
         open_doc_in(&r, id, o)
     }
 
+    /// [`Database::open_doc`] as JSON text.
+    pub fn open_doc_text(&self, id: &str, o: &OpenOptions) -> Result<DocText, Error> {
+        let r = self.store().read()?;
+        open_doc_text_in(&r, id, o)
+    }
+
     /// Documents (each at the revision given, else its winner), in one snapshot: what a feed
     /// with `include_docs` reads for a page of rows.
     pub fn open_docs(
@@ -625,22 +631,89 @@ impl Database {
 }
 
 fn open_doc_in(r: &(impl Reader + ?Sized), id: &str, o: &OpenOptions) -> Result<Object, Error> {
-    {
-        let info = load_info(r, id)?.ok_or(Error::NotFound("missing"))?;
-        let leaves = info.leaves();
-        let rev = match &o.rev {
-            Some(rev) => rev.clone(),
-            None => {
-                let w = leaves.first().ok_or(Error::NotFound("missing"))?;
-                if w.deleted {
-                    return Err(Error::NotFound("deleted"));
-                }
-                w.rev.clone()
-            }
-        };
-        let (doc, path) = read_rev(r, &info, &rev)?.ok_or(Error::NotFound("missing"))?;
-        doc_json(r, doc, &path, &info, o)
+    let info = load_info(r, id)?.ok_or(Error::NotFound("missing"))?;
+    let rev = chosen_rev(&info, o)?;
+    let (doc, path) = read_rev(r, &info, &rev)?.ok_or(Error::NotFound("missing"))?;
+    doc_json(r, doc, &path, &info, o)
+}
+
+/// The revision `o` asks for, else the winner (not found when it is deleted).
+fn chosen_rev(info: &FullDocInfo, o: &OpenOptions) -> Result<Rev, Error> {
+    match &o.rev {
+        Some(rev) => Ok(rev.clone()),
+        None => match info.winner() {
+            None => Err(Error::NotFound("missing")),
+            Some((_, true)) => Err(Error::NotFound("deleted")),
+            Some((w, false)) => Ok(w),
+        },
     }
+}
+
+/// A document as JSON text, with its revision.
+#[derive(Clone, Debug)]
+pub struct DocText {
+    pub json: Vec<u8>,
+    pub rev: Rev,
+}
+
+/// [`open_doc_in`] as JSON text. A body with nothing JSON shows another way (attachments,
+/// N-D arrays, array data stored apart), opened with none of the members that need its
+/// history, is written straight from its stored bytes.
+pub(crate) fn open_doc_text_in(r: &(impl Reader + ?Sized), id: &str, o: &OpenOptions) -> Result<DocText, Error> {
+    let info = load_info(r, id)?.ok_or(Error::NotFound("missing"))?;
+    let rev = chosen_rev(&info, o)?;
+    let simple = !o.revs
+        && !o.revs_info
+        && !o.local_seq
+        && !o.binary
+        && (!(o.conflicts || o.deleted_conflicts) || keytree::count_leafs(&info.tree) == 1);
+    if simple {
+        if let Some(json) = doc_text(r, &info, &rev)? {
+            return Ok(DocText { json, rev });
+        }
+    }
+    let (doc, path) = read_rev(r, &info, &rev)?.ok_or(Error::NotFound("missing"))?;
+    let mut json = Vec::with_capacity(256);
+    JValue::Object(doc_json(r, doc, &path, &info, o)?).write_json(&mut json);
+    Ok(DocText { json, rev })
+}
+
+/// A stored revision's JSON as [`doc_json`] writes it with no options, from the stored
+/// bytes; None when that takes decoding (or the revision is not stored).
+fn doc_text(r: &(impl Reader + ?Sized), info: &FullDocInfo, rev: &Rev) -> Result<Option<Vec<u8>>, Error> {
+    let (found, _) = keytree::get_full_key_paths(&info.tree, &[(rev.pos, rev.id.clone())]);
+    let Some((_, path)) = found.into_iter().next() else {
+        return Ok(None);
+    };
+    let RevValue::Leaf(leaf) = &path[0].1 else {
+        return Ok(None);
+    };
+    let Some(bytes) = r.get(BODIES, &body_key(&info.id, rev))? else {
+        return Ok(None);
+    };
+    let Some(fields) = StoredBody::fields_without_atts(&bytes)? else {
+        return Ok(None);
+    };
+    use std::fmt::Write as _;
+    let mut out = Vec::with_capacity(fields.len() * 2 + 64);
+    out.extend_from_slice(b"{\"_id\":");
+    lounge_jvalue::write_json_str(&info.id, &mut out);
+    out.extend_from_slice(b",\"_rev\":");
+    let mut text = String::new();
+    let _ = write!(text, "{rev}");
+    lounge_jvalue::write_json_str(&text, &mut out);
+    let at = out.len();
+    out.push(b',');
+    match lounge_bjdata::write_json_members(&fields, &lounge_bjdata::ReadOptions::default(), &mut out) {
+        None => return Ok(None),
+        Some(0) => out.truncate(at),
+        Some(_) => {}
+    }
+    if leaf.deleted {
+        out.extend_from_slice(b",\"_deleted\":true");
+    }
+    out.push(b'}');
+    Ok(Some(out))
 }
 
 /// A stored revision as JSON, with the members `o` asks for, in CouchDB's order.

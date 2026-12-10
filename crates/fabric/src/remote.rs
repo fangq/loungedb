@@ -113,6 +113,23 @@ impl Shard {
         }
     }
 
+    pub fn open_doc_text(&self, id: &str, o: &OpenOptions) -> R<lounge_db::DocText> {
+        match self {
+            Shard::Local(d) => d.open_doc_text(id, o),
+            Shard::Remote(_) => {
+                let d = self.open_doc(id, o)?;
+                let rev = d
+                    .get("_rev")
+                    .and_then(JValue::as_str)
+                    .and_then(|r| Rev::parse(r).ok())
+                    .ok_or_else(|| Error::Corrupt("a document without its revision".into()))?;
+                let mut json = Vec::new();
+                JValue::Object(d).write_json(&mut json);
+                Ok(lounge_db::DocText { json, rev })
+            }
+        }
+    }
+
     pub fn open_docs(&self, list: &[(String, Option<Rev>)], o: &OpenOptions) -> R<Vec<Result<Object, Error>>> {
         match self {
             Shard::Local(d) => d.open_docs(list, o),
