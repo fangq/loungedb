@@ -499,6 +499,8 @@ fn respond(body: Body, eventsource: bool) -> Response {
 
 /// Streams a longpoll, continuous or eventsource feed until it is done or the client leaves.
 async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
+    let server = h.server();
+    let _counted = server.as_ref().map(|c| c.stats.feed());
     let send = |t: String| {
         let tx = tx.clone();
         async move { tx.send(Bytes::from(t)).await.is_ok() }

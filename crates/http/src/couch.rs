@@ -69,6 +69,11 @@ pub struct DbHandle {
 }
 
 impl DbHandle {
+    /// The server this database belongs to, while it runs.
+    pub(crate) fn server(&self) -> Option<Arc<Couch>> {
+        self.couch.upgrade()
+    }
+
     /// Announces a new update sequence to the database's feeds, and records the update for
     /// `/_db_updates`.
     pub fn notify(&self, seq: u64) {
@@ -103,6 +108,8 @@ pub struct Couch {
     pub(crate) node_config: crate::node::NodeConfig,
     /// Database events for `/_db_updates`, not yet written.
     pub(crate) db_events: Arc<crate::db_updates::Events>,
+    /// `_stats` and `_prometheus`.
+    pub(crate) stats: crate::stats::Stats,
     started: std::time::Instant,
 }
 
@@ -167,6 +174,7 @@ impl Couch {
             me: std::sync::Weak::new(),
             node_config: crate::node::NodeConfig::new(),
             db_events: Default::default(),
+            stats: Default::default(),
             started: std::time::Instant::now(),
         };
         // kept in the data directory, so they survive restarts

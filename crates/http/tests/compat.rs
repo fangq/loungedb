@@ -1029,3 +1029,47 @@ async fn db_updates_feed() {
     assert_eq!(t.call("GET", "/_db_updates?limit=-1", None).await.0, 400);
     assert_eq!(t.call("POST", "/_db_updates", Some(json!({}))).await.0, 405);
 }
+
+/// `_stats` counts requests by method and status; `_prometheus` gives the same in text form.
+#[tokio::test]
+async fn stats_and_prometheus() {
+    let t = T::new();
+    t.ok("PUT", "/s", None).await;
+    t.call("GET", "/s/missing", None).await;
+    let v = t.ok("GET", "/_node/_local/_stats", None).await;
+    let c = &v["couchdb"];
+    assert!(c["httpd"]["requests"]["value"].as_u64().unwrap() >= 2);
+    assert_eq!(c["httpd"]["requests"]["type"], "counter");
+    assert_eq!(c["httpd_request_methods"]["PUT"]["value"], 1);
+    assert_eq!(c["httpd_status_codes"]["404"]["value"], 1);
+    assert_eq!(c["request_time"]["type"], "histogram");
+    assert_eq!(c["request_time"]["value"]["percentile"].as_array().unwrap().len(), 6);
+    // a path into them, null past the end
+    let v = t
+        .ok("GET", "/_node/_local/_stats/couchdb/httpd_status_codes/201", None)
+        .await;
+    assert_eq!(v["value"], 1);
+    assert_eq!(
+        t.ok("GET", "/_node/_local/_stats/couchdb/nope", None).await,
+        Value::Null
+    );
+    let (s, h, b) = t.req("GET", "/_node/_local/_prometheus", &[], Vec::new()).await;
+    assert_eq!(s, 200);
+    assert_eq!(h["content-type"], "text/plain; version=2.0");
+    let text = String::from_utf8(b).unwrap();
+    for line in [
+        "# TYPE couchdb_httpd_requests_total counter",
+        "couchdb_httpd_request_methods{method=\"PUT\"} 1",
+        "couchdb_httpd_status_codes{code=\"404\"} 1",
+        "# TYPE couchdb_request_time_seconds summary",
+        "couchdb_open_databases 1",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
+    }
+    assert!(text.contains("couchdb_request_time_seconds{quantile=\"0.99\"} "));
+    // admins only
+    let (s, _) = t
+        .with("GET", "/_node/_local/_prometheus", None, &[("authorization", "")])
+        .await;
+    assert_eq!(s, 401);
+}

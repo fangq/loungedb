@@ -185,20 +185,22 @@ pub fn node(couch: &Couch, rest: &[&str], req: &Req) -> ApiResult {
     access::check_server_admin(req)?;
     match rest {
         ["_config", path @ ..] => config(couch, path, req),
-        ["_stats", ..] => Ok(json(
-            200,
-            &obj(vec![(
-                "couchdb",
-                obj(vec![(
-                    "open_databases",
-                    obj(vec![
-                        ("value", JValue::Int(couch.open_count() as i64)),
-                        ("type", s("counter")),
-                        ("desc", s("number of open databases")),
-                    ]),
-                )]),
-            )]),
-        )),
+        // couch_stats_httpd:extract_path/2: a path into the statistics, null past the end
+        ["_stats", path @ ..] => {
+            let mut v = crate::stats::to_json(couch);
+            for k in path {
+                v = v.get(k).cloned().unwrap_or(JValue::Null);
+            }
+            Ok(json(200, &v))
+        }
+        ["_prometheus"] => {
+            let mut r = axum::response::Response::new(axum::body::Body::from(crate::stats::to_prometheus(couch)));
+            r.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/plain; version=2.0"),
+            );
+            Ok(r)
+        }
         ["_system"] => Ok(json(
             200,
             &obj(vec![

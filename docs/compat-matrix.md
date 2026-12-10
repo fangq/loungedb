@@ -17,7 +17,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `/_scheduler/jobs`, `/_scheduler/docs`, `_replicator` documents | 6 | done | couch_replicator_httpd, doc_processor |
 | `/_active_tasks` | 6 | done (replications) | chttpd_misc |
 | `/_db_updates` (from `_global_changes`, which an admin creates, as in CouchDB 3) | 6 | done | global_changes |
-| `/_node/{node}/_config` (GET/PUT/DELETE; startup settings apply on restart), `_stats`, `_system` (minimal), `/_membership` | 6 | partial (no `_prometheus`) | chttpd_node |
+| `/_node/{node}/_config` (GET/PUT/DELETE; startup settings apply on restart), `_stats`, `_prometheus`, `_system` (minimal), `/_membership` | 6 | done (`_stats`: requests, methods, status codes, request time, feeds, open dbs; `_prometheus` with the same) | chttpd_node |
 | `/_utils` (Fauxton) | – | won't (yet) | |
 | `/_membership`, `/_cluster_setup`, `/_reshard` | 8 | won't (yet) | mem3, setup |
 | `/_search_analyze`, `/_nouveau_analyze` | – | won't (yet) | |

@@ -17,6 +17,7 @@ mod ndarray;
 mod node;
 mod pwrules;
 mod replicate;
+mod stats;
 mod util;
 mod uuids;
 mod views;
@@ -44,19 +45,15 @@ pub fn router(couch: Arc<Couch>) -> Router {
 }
 
 async fn handle(State(couch): State<Arc<Couch>>, request: Request) -> Response {
-    let log = couch.config.log_requests.then(|| {
-        (
-            request.method().clone(),
-            request.uri().clone(),
-            std::time::Instant::now(),
-        )
-    });
+    let t0 = std::time::Instant::now();
+    let method = request.method().clone();
+    let log = couch.config.log_requests.then(|| request.uri().clone());
     let rid = request_id(request.headers());
     let jsonp = jsonp_callback(&couch, &request);
     let mut resp = match jsonp {
         Some(Err(e)) => e.into_response(),
         cb => {
-            let r = match handle_inner(couch, request, None).await {
+            let r = match handle_inner(couch.clone(), request, None).await {
                 Ok(r) => r,
                 Err(e) => e.into_response(),
             };
@@ -70,7 +67,10 @@ async fn handle(State(couch): State<Arc<Couch>>, request: Request) -> Response {
     // the time spent reading the request body, in ms (chttpd's X-CouchDB-Body-Time)
     resp.headers_mut()
         .insert("x-couchdb-body-time", axum::http::HeaderValue::from_static("0"));
-    if let Some((method, uri, t0)) = log {
+    couch
+        .stats
+        .request(method.as_str(), resp.status().as_u16(), t0.elapsed());
+    if let Some(uri) = log {
         eprintln!(
             "{method} {uri} {} {}ms",
             resp.status().as_u16(),
