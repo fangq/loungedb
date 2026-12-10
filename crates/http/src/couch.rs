@@ -362,7 +362,12 @@ impl Couch {
 
     fn delete_db_inner(&self, name: &str) -> Result<(), ApiError> {
         let mut dbs = self.lock();
-        let was_open = dbs.remove(name).is_some();
+        let open = dbs.remove(name);
+        let was_open = open.is_some();
+        // its feeds end with it
+        if let Some(h) = &open {
+            h.notifier.close();
+        }
         match self.path_of(name) {
             Some(p) if p.exists() => {
                 std::fs::remove_file(&p).map_err(|e| ApiError::new(500, "internal_server_error", e.to_string()))?;

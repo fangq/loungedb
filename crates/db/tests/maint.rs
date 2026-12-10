@@ -224,3 +224,33 @@ fn compaction_drops_old_revisions() {
     drop(db);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Found by the Elixir suite (a filtered continuous feed losing a change): what `changes`
+/// returns as the update sequence is the one of the snapshot it read, so a write that lands
+/// during the scan is left for the next call instead of being skipped.
+#[test]
+fn changes_report_their_own_snapshot() {
+    let db = Database::in_memory("snap").unwrap();
+    put(&db, r#"{"_id":"a"}"#);
+    put(&db, r#"{"_id":"b"}"#);
+    let mut seen = Vec::new();
+    let last = db
+        .changes(0, false, ChangesStyle::MainOnly, &mut |c| {
+            if seen.is_empty() {
+                // committed while the scan is under way
+                put(&db, r#"{"_id":"c"}"#);
+            }
+            seen.push(c.id);
+            true
+        })
+        .unwrap();
+    assert_eq!(seen, ["a", "b"]);
+    assert_eq!(last, 2);
+    let mut next = Vec::new();
+    db.changes(last, false, ChangesStyle::MainOnly, &mut |c| {
+        next.push(c.id);
+        true
+    })
+    .unwrap();
+    assert_eq!(next, ["c"]);
+}

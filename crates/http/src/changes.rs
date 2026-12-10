@@ -544,9 +544,11 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
         loop {
             let beat = a.heartbeat.map(tokio::time::sleep);
             let until = deadline.map(tokio::time::sleep_until);
+            // biased: an update already waiting is sent before the timeout ends the feed
             tokio::select! {
+                biased;
                 r = updates.changed() => {
-                    if r.is_err() {
+                    if r.is_err() || h.notifier.is_closed() {
                         break 'outer;
                     }
                     continue 'outer;

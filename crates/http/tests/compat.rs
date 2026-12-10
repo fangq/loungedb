@@ -1202,3 +1202,133 @@ async fn ini_settings_reach_the_runtime_config() {
     assert_eq!(v["info"]["authentication_handlers"], json!(["proxy", "default"]));
     assert_eq!(v["info"]["authentication_db"], "people");
 }
+
+/// Update functions, as UpdateDocumentsTest uses them.
+#[tokio::test]
+async fn update_functions() {
+    let t = T::new();
+    t.ok("PUT", "/u", None).await;
+    let ddoc = json!({
+        "_id": "_design/up",
+        "updates": {
+            "hello": "function(doc, req) { if (!doc) { if (req.id) return [{_id: req.id, reqs: [req]}, '<p>New World</p>']; return [null, '<p>Empty World</p>']; } doc.world = 'hello'; doc.edited_by = req.userCtx; return [doc, '<p>hello doc</p>']; }",
+            "in-place": "function(doc, req) { doc[req.query.field] = req.query.value; return [doc, 'set ' + req.query.field + ' to ' + req.query.value]; }",
+            "form": "function(doc, req) { for (var f in req.form) doc[f] = req.form[f]; return [doc, 'updated doc from form']; }",
+            "bump": "function(doc, req) { doc.counter = (doc.counter || 0) + 1; return [doc, '<h1>bumped it!</h1>']; }",
+            "error": "function(doc, req) { superFail.badCrash; }",
+            "uuid": "function(doc, req) { return [null, req.uuid]; }",
+            "code": "function(doc, req) { return [null, {code: 302}]; }",
+            "code-json": "function(doc, req) { return [{_id: req.uuid}, {code: 302, json: {ok: true}}]; }",
+            "binary": "function(doc, req) { return [doc, {headers: {'Content-Type': 'application/octet-stream'}, base64: 'aGVsbG8gd29ybGQh'}]; }",
+            "empty": "function(doc, req) { return [{}, 'oops']; }",
+            "this": "function(doc, req) { return [null, {json: {me: this._id}}]; }"
+        }
+    });
+    t.ok("PUT", "/u/_design/up", Some(ddoc)).await;
+    t.ok("PUT", "/u/d", Some(json!({"word": "plankton"}))).await;
+    // an existing document
+    let (s, h, b) = t.req("PUT", "/u/_design/up/_update/hello/d", &[], Vec::new()).await;
+    assert_eq!((s, b.as_slice()), (201, &b"<p>hello doc</p>"[..]));
+    assert_eq!(h["content-type"], "text/html; charset=utf-8");
+    assert_eq!(h["x-couch-id"], "d");
+    assert!(h["server"].to_str().unwrap().starts_with("CouchDB/"));
+    let newrev = h["x-couch-update-newrev"].to_str().unwrap().to_string();
+    let d = t.ok("GET", "/u/d", None).await;
+    assert_eq!(
+        (d["world"].as_str(), d["_rev"].as_str()),
+        (Some("hello"), Some(newrev.as_str()))
+    );
+    assert_eq!(d["edited_by"]["name"], ADM);
+    // no document; a new one; GET refused; a bad path
+    let (s, _, b) = t.req("POST", "/u/_design/up/_update/hello", &[], Vec::new()).await;
+    assert_eq!((s, b.as_slice()), (200, &b"<p>Empty World</p>"[..]));
+    let (s, _, _) = t.req("PUT", "/u/_design/up/_update/hello/new", &[], Vec::new()).await;
+    assert_eq!(s, 201);
+    assert_eq!(t.ok("GET", "/u/new", None).await["reqs"][0]["id"], "new");
+    let (s, v) = t.call("GET", "/u/_design/up/_update/hello", None).await;
+    assert_eq!((s, v["error"].as_str()), (405, Some("method_not_allowed")));
+    let (s, v) = t.call("POST", "/u/_design/up/_update/", None).await;
+    assert_eq!((s, v["reason"].as_str()), (404, Some("Invalid path.")));
+    assert_eq!(t.call("POST", "/u/_design/up/_update/nope", None).await.0, 404);
+    // query, form
+    let (s, _, b) = t
+        .req(
+            "PUT",
+            "/u/_design/up/_update/in-place/d?field=title&value=test",
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!((s, b.as_slice()), (201, &b"set title to test"[..]));
+    let (s, _, _) = t
+        .req(
+            "PUT",
+            "/u/_design/up/_update/form/d",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            b"formfoo=bar&formbar=foo".to_vec(),
+        )
+        .await;
+    assert_eq!(s, 201);
+    let d = t.ok("GET", "/u/d", None).await;
+    assert_eq!(
+        (d["title"].as_str(), d["formfoo"].as_str()),
+        (Some("test"), Some("bar"))
+    );
+    // ids with slashes; the response code honored; json and base64 bodies
+    t.ok("PUT", "/u/with%2Fslash", Some(json!({"counter": 1}))).await;
+    let (s, _, _) = t
+        .req("PUT", "/u/_design/up/_update/bump/with/slash", &[], Vec::new())
+        .await;
+    assert_eq!(s, 201);
+    assert_eq!(t.ok("GET", "/u/with%2Fslash", None).await["counter"], 2);
+    assert_eq!(t.req("PUT", "/u/_design/up/_update/code", &[], Vec::new()).await.0, 302);
+    let (s, h, b) = t.req("PUT", "/u/_design/up/_update/code-json", &[], Vec::new()).await;
+    assert_eq!((s, h["content-type"].to_str().unwrap()), (302, "application/json"));
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap(), json!({"ok": true}));
+    let (s, h, b) = t
+        .req("PUT", "/u/_design/up/_update/binary/d", &[], b"rubbish".to_vec())
+        .await;
+    assert_eq!((s, b.as_slice()), (201, &b"hello world!"[..]));
+    assert_eq!(h["content-type"], "application/octet-stream");
+    let (_, _, b) = t.req("PUT", "/u/_design/up/_update/uuid/", &[], Vec::new()).await;
+    assert_eq!(b.len(), 32);
+    let (_, _, b) = t.req("POST", "/u/_design/up/_update/this", &[], Vec::new()).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b).unwrap(),
+        json!({"me": "_design/up"})
+    );
+    // errors
+    let (s, v) = t.call("PUT", "/u/_design/up/_update/empty/foo", None).await;
+    assert_eq!((s, v["reason"].as_str()), (400, Some("Document id must not be empty")));
+    let (s, v) = t.call("PUT", "/u/_design/up/_update/error/d", None).await;
+    assert_eq!((s, v["error"].as_str()), (500, Some("render_error")));
+}
+
+/// An endless feed (a heartbeat, no timeout) ends when its database is deleted, as in
+/// CouchDB; until then it beats.
+#[tokio::test]
+async fn feeds_end_with_their_database() {
+    let t = T::new();
+    t.ok("PUT", "/gone", None).await;
+    let r = Request::builder()
+        .uri("/gone/_changes?feed=continuous&heartbeat=10")
+        .header("authorization", basic(ADM, "pass"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = t.app.clone().oneshot(r).await.unwrap();
+    let mut body = resp.into_body();
+    // a heartbeat arrives, then the database goes
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.into_data().unwrap().as_ref(), b"\n");
+    t.ok("DELETE", "/gone", None).await;
+    let rest = tokio::time::timeout(std::time::Duration::from_secs(5), body.collect())
+        .await
+        .expect("the feed ends")
+        .unwrap()
+        .to_bytes();
+    assert!(String::from_utf8_lossy(&rest).contains("\"last_seq\""));
+}

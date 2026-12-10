@@ -12,6 +12,7 @@ use crate::couch::{validate_db_name, Couch, DbHandle};
 use crate::multipart;
 use crate::util::{json, obj, ok_with, s, with_etag, ApiError, ApiResult, Req};
 
+/// The CouchDB version loungedb answers as (also in the `Server` header, lib.rs).
 const VERSION: &str = "3.5.0";
 
 /// `couch_util:url_encode`: all but letters, digits and `_.-:` as `%XX`.
@@ -155,6 +156,9 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 [id] => doc_req(couch, &h, id, &req),
                 [id, "_jpath", p @ ..] if !id.starts_with('_') => crate::ndarray::jpath(&h, id, &p.join("/"), &req),
                 [id, "_region", p @ ..] if !id.starts_with('_') => crate::ndarray::region(couch, &h, id, &p.join("/"), &req),
+                ["_design", name, "_update", rest @ ..] => {
+                    crate::updates::update(couch, &h, &format!("_design/{name}"), rest, &req)
+                }
                 ["_design", name, "_jpath", p @ ..] => crate::ndarray::jpath(&h, &format!("_design/{name}"), &p.join("/"), &req),
                 ["_design", name, att @ ..] if !att[0].starts_with('_') => {
                     att_req(couch, &h, &format!("_design/{name}"), &att.join("/"), &req)

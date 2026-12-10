@@ -18,6 +18,7 @@ mod node;
 mod pwrules;
 mod replicate;
 mod stats;
+mod updates;
 mod util;
 mod uuids;
 mod views;
@@ -64,6 +65,17 @@ async fn handle(State(couch): State<Arc<Couch>>, request: Request) -> Response {
         }
     };
     resp.headers_mut().insert("x-couch-request-id", rid);
+    // as CouchDB's "CouchDB/3.x (Erlang OTP/..)": clients and tests look for the prefix
+    resp.headers_mut().insert(
+        axum::http::header::SERVER,
+        axum::http::HeaderValue::from_static(concat!(
+            "CouchDB/",
+            "3.5.0",
+            " (loungedb/",
+            env!("CARGO_PKG_VERSION"),
+            ")"
+        )),
+    );
     // the time spent reading the request body, in ms (chttpd's X-CouchDB-Body-Time)
     resp.headers_mut()
         .insert("x-couchdb-body-time", axum::http::HeaderValue::from_static("0"));

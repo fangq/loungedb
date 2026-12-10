@@ -9,7 +9,7 @@ use lounge_revtree::Rev;
 use lounge_storage::Reader;
 
 use crate::atts::{AttData, StoredAtt, StoredBody};
-use crate::db::{body_key, doc_json, load_info, read_rev, BODIES, BY_ID, BY_SEQ};
+use crate::db::{body_key, doc_json, load_info, read_rev, u64_be, BODIES, BY_ID, BY_SEQ, DOC_COUNT, META, UPDATE_SEQ};
 use crate::info::{FullDocInfo, RevValue};
 use crate::{Database, Doc, Error, OpenOptions};
 
@@ -106,7 +106,8 @@ impl Database {
     /// `_all_docs` over a range of ids. Deleted documents are skipped.
     pub fn all_docs(&self, q: &AllDocsQuery) -> Result<AllDocs, Error> {
         let r = self.store().read()?;
-        let total_rows = self.info()?.doc_count;
+        // from the same snapshot as the rows
+        let total_rows = u64_be(r.get(META, DOC_COUNT)?);
         let start = q.start.as_deref().map(str::as_bytes);
         let end = q.end.as_deref().map(str::as_bytes);
         let end_bound = |k| {
@@ -268,7 +269,8 @@ impl Database {
         binary: bool,
     ) -> Result<AllDocs, Error> {
         let r = self.store().read()?;
-        let total_rows = self.info()?.doc_count;
+        // from the same snapshot as the rows
+        let total_rows = u64_be(r.get(META, DOC_COUNT)?);
         let mut rows = Vec::with_capacity(keys.len());
         for id in keys {
             match load_info(&r, id)? {
@@ -359,8 +361,9 @@ impl Database {
         if let Some(e) = err {
             return Err(e);
         }
-        let info = self.info()?;
-        Ok(info.update_seq.max(last))
+        // the update sequence of the same snapshot: a later read could include a change the
+        // scan did not see, and a feed continuing from it would skip that change
+        Ok(u64_be(r.get(META, UPDATE_SEQ)?).max(last))
     }
 
     /// A stored revision as a [`Doc`] (attachments as stored): the winner (not found when

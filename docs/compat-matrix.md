@@ -56,7 +56,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `/{db}/_design/{ddoc}` | 5 | done | 1113 |
 | `_design/{ddoc}/_view/{view}` (GET, POST, `/queries`) | 5 | done | couch_mrview_http |
 | `_design/{ddoc}/_info` | 5 | done | |
-| `_design/{ddoc}/_update/{fn}` | 5 | todo | |
+| `_design/{ddoc}/_update/{fn}[/{docid}]` (the request object, code, headers, body/json/base64) | 5 | done | chttpd_show |
 | `_design/{ddoc}/_show`, `_list`, `_rewrite` | 5 | won't (yet) | deprecated in CouchDB |
 
 ## Known differences
@@ -82,12 +82,12 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 ## Elixir suite (test/elixir/test) pass rate
 
 `compat/run-elixir.sh` runs CouchDB's own suite (from a CouchDB checkout, `main` as of
-2026-12) against loungedb in Docker. Last run: **504 of 512 tests pass (98.4%)**; 6 more
+2026-12) against loungedb in Docker. Last run: **516 of 524 tests pass (98.5%)**; 6 more
 are excluded by the suite itself. Replication with CouchDB 3.5.3 both ways, by either
 side's replicator: passing (`compat/run-interop.sh`).
 
 Left out on purpose (`compat/skip-loungedb.elixir`): clustering, resharding and partitions;
-CoffeeScript and Erlang views and filters; show, list, update and rewrite functions;
+CoffeeScript and Erlang views and filters; show, list and rewrite functions;
 `_index_info`; tests that read CouchDB internals (Erlang-encoded sequences,
 its own revision hashes, a dev cluster's `local.ini`).
 

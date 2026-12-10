@@ -98,6 +98,25 @@ function __validate(id, n, o, u, s) {
     return JSON.stringify({ error: String(e && e.message || e) });
   }
 }
+// render.js runUpdate: [doc, response]; a string response is {body: string}
+function __update(id, d, r) {
+  var req = JSON.parse(r);
+  try {
+    if (req.method == "GET") throw ["error", "method_not_allowed", "Update functions do not allow GET"];
+    var out = __fns[id].call(__ddoc, JSON.parse(d), req);
+    var resp = out && out[1];
+    if (typeof resp === "string") resp = { body: resp };
+    else if (resp === null || typeof resp !== "object" || Array.isArray(resp))
+      throw ["error", "render_error", "undefined response from update function"];
+    return JSON.stringify({ up: [out[0] === undefined ? null : out[0], resp] });
+  } catch (e) {
+    if (Array.isArray(e) && (e[0] == "error" || e[0] == "fatal")) return JSON.stringify({ thrown: [String(e[1]), String(e[2])] });
+    if (e && e.error && e.reason) return JSON.stringify({ thrown: [String(e.error), String(e.reason)] });
+    var msg = "function raised error: " + (e && e.message ? e.toString() : JSON.stringify(e)) + " \nstacktrace: " + (e && e.stack);
+    log(msg);
+    return JSON.stringify({ thrown: ["render_error", msg] });
+  }
+}
 function __filter(id, d, r) { return __fns[id](JSON.parse(d), JSON.parse(r)) ? true : false; }
 function __logs_take() { var l = __logs; __logs = []; return JSON.stringify(l); }
 "#;
@@ -115,6 +134,10 @@ pub enum Error {
     /// `validate_doc_update` threw `{unauthorized: ...}`.
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+    /// A render function threw `["error", name, reason]` (or `{error, reason}`), or failed:
+    /// `render_error`.
+    #[error("{0}: {1}")]
+    Thrown(String, String),
 }
 
 /// What one map function emitted for a document (`[key, value]` pairs), or why it failed.
@@ -274,6 +297,22 @@ impl Js {
             return Err(Error::Script(m));
         }
         Ok(())
+    }
+
+    /// Runs an update function (`updates.<name>`, with the design document as `this`) on a
+    /// document (`null` for none) and a request object: the document to save (`null` for
+    /// none) and the response object (`{body}` for a string).
+    pub fn update(&self, f: FnId, doc: &str, req: &str) -> Result<(serde_json::Value, serde_json::Value), Error> {
+        let out: String = self.call("__update", (f.0, doc.to_string(), req.to_string()))?;
+        let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| Error::Script(e.to_string()))?;
+        if let Some(serde_json::Value::Array(t)) = v.get("thrown") {
+            let text = |i: usize| t.get(i).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            return Err(Error::Thrown(text(0), text(1)));
+        }
+        match v.get("up") {
+            Some(serde_json::Value::Array(p)) if p.len() == 2 => Ok((p[0].clone(), p[1].clone())),
+            _ => Err(Error::Script("bad update output".into())),
+        }
     }
 
     /// Runs a filter function on a document and a request object.

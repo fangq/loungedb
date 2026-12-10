@@ -64,13 +64,27 @@ pub fn parse_since(text: &str) -> Since {
 #[derive(Debug)]
 pub struct Notifier {
     tx: watch::Sender<u64>,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl Notifier {
     pub fn new(seq: u64) -> Notifier {
         Notifier {
             tx: watch::channel(seq).0,
+            closed: Default::default(),
         }
+    }
+
+    /// The database is gone: wakes every feed, which then ends (as CouchDB's feeds end when
+    /// their database is deleted).
+    pub fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.tx.send_modify(|_| {});
+    }
+
+    /// Whether [`Notifier::close`] was called.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Records a new update sequence and wakes the waiting feeds.
