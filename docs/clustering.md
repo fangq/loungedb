@@ -5,17 +5,17 @@ nodes, with copies of each shard kept the same by internal replication (`lounge-
 `PUT /db?q=N&n=M`, `[cluster] q`, `n`, `nodes`), copies moved by editing the shard map, and
 ranges split by `/_reshard` jobs. This note picks up where plan.md's Phase 8 leaves
 off and ties each part to what exists in the code now. CouchDB's own modules are named
-where loungedb follows them (`mem3`, `fabric`, `rexi`).
+where LoungeDB follows them (`mem3`, `fabric`, `rexi`).
 
 ## Goals and limits
 
-- Several loungedb nodes serve one set of databases. Each database is split into `q`
+- Several LoungeDB nodes serve one set of databases. Each database is split into `q`
   shards, and each shard is kept on `n` nodes. A client can talk to any node and sees the
   same HTTP API as on one node, including `_changes`, views, `_find` and replication.
 - A node that is down, or a partition, does not stop reads and writes while a quorum of
   copies is reachable. Copies converge afterwards.
 - **Not a goal: joining a CouchDB cluster.** CouchDB nodes talk Erlang distribution to each
-  other. loungedb and CouchDB clusters still replicate with each other over HTTP, as they
+  other. LoungeDB and CouchDB clusters still replicate with each other over HTTP, as they
   already do (`compat/run-interop.sh`).
 - Single-node behaviour stays exactly as it is. A database with `q=1` on one node is the
   database of today.

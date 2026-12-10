@@ -204,7 +204,7 @@ impl Req {
         if self.header("content-type").is_some_and(is_bjdata) {
             let v = lounge_bjdata::decode(&self.body).map_err(|e| ApiError::bad_request(e.to_string()))?;
             if lounge_db::jdata::has_blob_refs(&v) {
-                return Err(ApiError::bad_request("BJData extension type reserved by loungedb"));
+                return Err(ApiError::bad_request("BJData extension type reserved by LoungeDB"));
             }
             return Ok(v);
         }

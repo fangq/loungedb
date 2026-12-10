@@ -113,7 +113,7 @@ README's Performance section. The tables below are the first run, kept with the 
 led to (group commit, the value log).
 
 `compat/run-h2h.sh` runs the same HTTP requests (`crates/http/examples/h2h.rs`) against CouchDB
-3.5.3 (the `couchdb:3` image) and loungedb. Both servers run in that image, on the same 8
+3.5.3 (the `couchdb:3` image) and LoungeDB. Both servers run in that image, on the same 8
 CPUs (4 cores), with the same settings (`compat/h2h.ini`: one shard, warnings-only logs,
 limits raised for a 16 MB JSON document), and only the one under test runs. The client runs
 in a third container on the other 8 CPUs, on one private Docker network. The numbers are the
@@ -125,7 +125,7 @@ sizes reported before and after.
 
 Small documents (20,000 of about 300 bytes; a JS view with `_stats`; a Mango index):
 
-| test | conc | CouchDB | loungedb | ratio |
+| test | conc | CouchDB | LoungeDB | ratio |
 |---|---|---|---|---|
 | GET one document | 1 | 4,214 | 51,679 | 12× |
 | GET one document | 16 | 21,078 | 336,356 | 16× |
@@ -143,11 +143,11 @@ Small documents (20,000 of about 300 bytes; a JS view with `_stats`; a Mango ind
 | load: JS view build, Mango index build | | 42k, 54k docs/s | 74k, 217k docs/s | 1.8×, 4× |
 
 An 8 MiB volume (128³ float32), stored as CouchDB users store one: a JSON list (16 MB of
-text), one binary attachment, or 64 attachments of 32³ tiles. loungedb also takes a chunked
+text), one binary attachment, or 64 attachments of 32³ tiles. LoungeDB also takes a chunked
 JData array (zstd, byte-shuffled, 32³ tiles), sent as BJData or JSON, and a plain BJData
 typed array. One connection; ms per request:
 
-| test | CouchDB | loungedb |
+| test | CouchDB | LoungeDB |
 |---|---|---|
 | upload: JSON list | 580 | 607 → 442 |
 | upload: one attachment | 38 | 63 (each 1 MiB chunk zstd-compressed at rest) → 27.5 (in parallel) |
@@ -175,24 +175,24 @@ typed array. One connection; ms per request:
 What this shows:
 
 - The server, not the format, makes most of the difference: on the same representation
-  (JSON documents, attachments) loungedb answers 10-100× faster for reads and queries, and
+  (JSON documents, attachments) LoungeDB answers 10-100× faster for reads and queries, and
   2-3× for large transfers. Concurrent single-document writes are the exception: CouchDB
-  gathers them into one disk sync, and loungedb now does too (group commit, `WriteTxn::commit`),
+  gathers them into one disk sync, and LoungeDB now does too (group commit, `WriteTxn::commit`),
   which brought 16 writers from 0.45× to roughly even.
 - BJData and JData matter for array data: a volume read as BJData (2 ms) or raw through
   `_region` (1.6 ms) instead of as a JSON list (89 ms here, 236 ms on CouchDB), uploads of
   15 ms instead of 440-600 ms, and partial reads and writes without the rest of the volume.
   A CouchDB client that keeps its arrays in binary attachments, or tiles them itself, gets
-  partial reads too; loungedb's `_region` is then 2-9× faster than the same tiles fetched
+  partial reads too; LoungeDB's `_region` is then 2-9× faster than the same tiles fetched
   from CouchDB, and does the tiling on the server.
 - For small documents BJData is no faster than JSON: GET with `Accept: application/bjdata`
   was 311k/s against 336k/s for JSON (the JSON path transcodes the stored bytes; the BJData
   one builds the document first).
-- Disk: loungedb stores less (zstd at rest), and since the value log (below) its files are
+- Disk: LoungeDB stores less (zstd at rest), and since the value log (below) its files are
   that size too: 1.00-1.03× their live data, before compaction and after, against CouchDB's
   1.00× of more data. 3 volumes take 15.6-16.8 MiB against CouchDB's 24-25 MiB (0.64-0.70×);
   after the update rounds, 45 MiB against 170 MiB, and both compact back to their live
-  data. Before the value log, loungedb's files were 1.3-2× their live data even compacted
+  data. Before the value log, LoungeDB's files were 1.3-2× their live data even compacted
   (redb rounds each large value up to a power of two), which cancelled the compression.
 - `PUT _region` (5 ms) is slower than re-sending one tile attachment (1.9 ms): it decodes and
   re-encodes the tile with zstd and rewrites the document's 64 tile references. Its tile
@@ -225,7 +225,7 @@ Against CouchDB over HTTP (`ROUNDS=1 compat/run-h2h.sh`), PUT with 16 clients we
 ### Large attachments hashed and compressed in parallel
 
 Uploading one 8 MiB attachment took 57-63 ms against CouchDB's 37-40: CouchDB writes the bytes,
-where loungedb hashed the blob (SHA-256), each 1 MiB chunk (SHA-256), compressed each chunk
+where LoungeDB hashed the blob (SHA-256), each 1 MiB chunk (SHA-256), compressed each chunk
 (zstd) and took the MD5 digest, all on one thread. `examples/atttime` timed the blob store at
 40 ms and the MD5 at 10. Now the chunks are hashed beside the whole blob, the new ones are
 compressed on as many threads as there are cores, and the MD5 is taken while the blob is

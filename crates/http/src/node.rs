@@ -233,7 +233,7 @@ pub fn node(couch: &Couch, rest: &[&str], req: &Req) -> ApiResult {
         ["_restart"] => Err(ApiError::new(
             501,
             "not_implemented",
-            "loungedb restarts by its process manager",
+            "LoungeDB restarts by its process manager",
         )),
         _ => Err(ApiError::not_found("unknown node endpoint")),
     }
@@ -370,7 +370,7 @@ pub fn cluster_setup(couch: &Couch, req: &Req) -> ApiResult {
                     }
                     make_dbs(&dbs)?;
                 }
-                "add_node" => return bad("loungedb's nodes are those of `[cluster] nodes` on every node"),
+                "add_node" => return bad("LoungeDB's nodes are those of `[cluster] nodes` on every node"),
                 "receive_cookie" => {}
                 other => return bad(&format!("Invalid Action'{other}'")),
             }

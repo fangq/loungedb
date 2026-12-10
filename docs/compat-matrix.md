@@ -68,7 +68,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 ## Known differences
 
 - Attachments of compressible types are stored gzip-encoded as CouchDB stores them. Their
-  digests are md5s of loungedb's own gzip output, so a revision stored independently on both
+  digests are md5s of LoungeDB's own gzip output, so a revision stored independently on both
   sides can carry different digests (CouchDB's differ across zlib versions in the same way);
   replicated revisions keep the digest they came with. Multi-range requests are answered with
   the whole attachment.
@@ -82,7 +82,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 - `_find`, views and `_jpath` are otherwise as CouchDB; replication ids are computed from
   CouchDB's inputs but are not byte-identical to CouchDB's.
 
-## loungedb extensions (Phase 4)
+## LoungeDB extensions (Phase 4)
 
 | Endpoint | Status |
 |---|---|
@@ -93,12 +93,12 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 ## Elixir suite (test/elixir/test) pass rate
 
 `compat/run-elixir.sh` runs CouchDB's own suite (from a CouchDB checkout, `main` as of
-2026-12) against loungedb in Docker. Last run (2026-12-10): **all 572 tests pass**; 6 more
+2026-12) against LoungeDB in Docker. Last run (2026-12-10): **all 572 tests pass**; 6 more
 are excluded by the suite itself. Replication with CouchDB 3.5.3 both ways, by either
 side's replicator: passing (`compat/run-interop.sh`).
 
 `compat/run-pouchdb.sh` runs PouchDB's own suites (from its master branch, 2026-12) against
-loungedb as PouchDB's CI runs them against CouchDB (`SERVER=couchdb-master`, Node): all pass,
+LoungeDB as PouchDB's CI runs them against CouchDB (`SERVER=couchdb-master`, Node): all pass,
 integration 1933 tests, find 340, mapreduce 209 (the pending ones are pending upstream).
 
 Both suites also run on databases of 4 shards (`Q=4`, docs/clustering.md step 1): the same
@@ -109,7 +109,7 @@ Left out on purpose (`compat/skip-loungedb.elixir`): partitions; CoffeeScript an
 views, filters and lists; rewrite functions; `_index_info`; the disk monitor; tests that read
 CouchDB internals (Erlang-encoded sequences, its own revision hashes, a dev cluster's
 `local.ini`). CouchDB's quorum and reshard modules are skipped too: they expect a CouchDB dev
-cluster and have not been tried against loungedb. loungedb's own tests cover the same ground
+cluster and have not been tried against LoungeDB. LoungeDB's own tests cover the same ground
 (`crates/http/tests/cluster.rs`, `crates/http/tests/reshard.rs`, `compat/run-cluster-faults.sh`).
 
 The seven that failed before (2026-12-09) and what fixed them: a 304 now carries
