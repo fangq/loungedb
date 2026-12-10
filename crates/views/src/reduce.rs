@@ -191,38 +191,61 @@ fn check_sum(v: &JValue) -> Result<(), Error> {
     }
 }
 
-fn stats_of(v: &JValue) -> Result<[f64; 5], Error> {
-    // [sum, count, min, max, sumsqr]
-    if let Some(x) = num(v) {
-        return Ok([x, 1.0, x, x, x * x]);
-    }
-    if let JValue::Object(o) = v {
-        let get = |k: &str| o.get(k).and_then(num);
-        if let (Some(s), Some(c), Some(mi), Some(ma), Some(sq)) =
-            (get("sum"), get("count"), get("min"), get("max"), get("sumsqr"))
-        {
-            return Ok([s, c, mi, ma, sq]);
-        }
-    }
-    if let JValue::Array(a) = v {
-        // a list of numbers counts as its elements
-        let mut acc: Option<[f64; 5]> = None;
-        for x in a {
-            let s = stats_of(x)?;
-            acc = Some(match acc {
-                None => s,
-                Some(t) => merge_stats(t, s),
-            });
-        }
-        if let Some(s) = acc {
-            return Ok(s);
-        }
-    }
-    Err(Error::Reduce(
+fn stat_error(v: &JValue) -> Error {
+    Error::Reduce(
         "The _stats function requires that map values be numbers or arrays of numbers, not '".to_string()
             + &serde_json::Value::from(v).to_string()
             + "'",
-    ))
+    )
+}
+
+/// A `_stats` accumulator: one `[sum, count, min, max, sumsqr]`, or one per position of
+/// arrays of numbers (`couch_query_servers:stat_values/2`).
+#[derive(Clone, Debug)]
+enum StatAcc {
+    One([f64; 5]),
+    List(Vec<StatAcc>),
+}
+
+/// A value as an accumulator (`build_initial_accumulator/1`): a number, an earlier
+/// reduction, or an array of those.
+fn stat_acc(v: &JValue) -> Result<StatAcc, Error> {
+    if let Some(x) = num(v) {
+        return Ok(StatAcc::One([x, 1.0, x, x, x * x]));
+    }
+    match v {
+        JValue::Object(o) => {
+            let get = |k: &str| o.get(k).and_then(num);
+            match (get("sum"), get("count"), get("min"), get("max"), get("sumsqr")) {
+                (Some(s), Some(c), Some(mi), Some(ma), Some(sq)) => Ok(StatAcc::One([s, c, mi, ma, sq])),
+                _ => Err(stat_error(v)),
+            }
+        }
+        JValue::Array(a) => Ok(StatAcc::List(a.iter().map(stat_acc).collect::<Result<_, _>>()?)),
+        _ => Err(stat_error(v)),
+    }
+}
+
+/// Two accumulators of the same shape combined; numbers with arrays, or arrays of other
+/// lengths, are an error, as in CouchDB.
+fn stat_merge(a: StatAcc, b: StatAcc, v: &JValue) -> Result<StatAcc, Error> {
+    match (a, b) {
+        (StatAcc::One(x), StatAcc::One(y)) => Ok(StatAcc::One(merge_stats(x, y))),
+        (StatAcc::List(x), StatAcc::List(y)) if x.len() == y.len() => Ok(StatAcc::List(
+            x.into_iter()
+                .zip(y)
+                .map(|(p, q)| stat_merge(p, q, v))
+                .collect::<Result<_, _>>()?,
+        )),
+        _ => Err(stat_error(v)),
+    }
+}
+
+fn stat_json(a: &StatAcc) -> JValue {
+    match a {
+        StatAcc::One(s) => stats_json(*s),
+        StatAcc::List(l) => JValue::Array(l.iter().map(stat_json).collect()),
+    }
 }
 
 fn merge_stats(a: [f64; 5], b: [f64; 5]) -> [f64; 5] {
@@ -260,15 +283,15 @@ pub fn builtin(r: &Reduce, keys: &[JValue], values: &[JValue], rereduce: bool) -
             Ok(acc.unwrap_or(JValue::Int(0)))
         }
         Reduce::Stats => {
-            let mut acc: Option<[f64; 5]> = None;
+            let mut acc: Option<StatAcc> = None;
             for v in values {
-                let s = stats_of(v)?;
+                let s = stat_acc(v)?;
                 acc = Some(match acc {
                     None => s,
-                    Some(a) => merge_stats(a, s),
+                    Some(a) => stat_merge(a, s, v)?,
                 });
             }
-            Ok(acc.map(stats_json).unwrap_or(JValue::Null))
+            Ok(acc.as_ref().map(stat_json).unwrap_or(JValue::Null))
         }
         Reduce::ApproxCountDistinct => {
             // exact while it fits (an approximation is allowed, exactness is better)

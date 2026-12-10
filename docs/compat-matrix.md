@@ -86,6 +86,10 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 are excluded by the suite itself. Replication with CouchDB 3.5.3 both ways, by either
 side's replicator: passing (`compat/run-interop.sh`).
 
+`compat/run-pouchdb.sh` runs PouchDB's own suites (from its master branch, 2026-12) against
+loungedb as PouchDB's CI runs them against CouchDB (`SERVER=couchdb-master`, Node): all pass,
+integration 1933 tests, find 340, mapreduce 209 (the pending ones are pending upstream).
+
 Left out on purpose (`compat/skip-loungedb.elixir`): clustering, resharding and partitions;
 CoffeeScript and Erlang views and filters; show, list and rewrite functions;
 `_index_info`; tests that read CouchDB internals (Erlang-encoded sequences,

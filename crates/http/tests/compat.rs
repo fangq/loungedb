@@ -1650,3 +1650,82 @@ async fn pouchdb_integration_behaviours() {
         assert_eq!((s, v["error"].as_str()), (400, Some("bad_request")), "{v}");
     }
 }
+
+/// Behaviours PouchDB's find and mapreduce suites rely on.
+#[tokio::test]
+async fn pouchdb_find_and_mapreduce_behaviours() {
+    let t = T::new();
+    t.ok("PUT", "/m", None).await;
+    for id in ["a", "b"] {
+        t.ok("PUT", &format!("/m/{id}"), Some(json!({"foo": "foo", "bar": "bar"})))
+            .await;
+    }
+    // _id compares in Erlang term order: strings after everything else
+    for (sel, n) in [
+        (json!({"$lt": {}}), 0),
+        (json!({"$lte": []}), 0),
+        (json!({"$gt": {}}), 2),
+        (json!({"$gte": 0}), 2),
+        (json!({"$gt": null}), 2),
+    ] {
+        let v = t
+            .ok("POST", "/m/_find", Some(json!({"selector": {"_id": sel.clone()}})))
+            .await;
+        assert_eq!(v["docs"].as_array().unwrap().len(), n, "{sel}");
+    }
+    // same fields, different names: different design documents; partial filters normalized
+    let a = t
+        .ok(
+            "POST",
+            "/m/_index",
+            Some(json!({"index": {"fields": ["foo"]}, "name": "one"})),
+        )
+        .await;
+    let b = t
+        .ok(
+            "POST",
+            "/m/_index",
+            Some(json!({"index": {"fields": ["foo"], "partial_filter_selector": {"type": "x"}}, "name": "two"})),
+        )
+        .await;
+    assert_ne!(a["id"], b["id"]);
+    let ddoc = t.ok("GET", &format!("/m/{}", b["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        ddoc["views"]["two"]["options"]["def"]["partial_filter_selector"],
+        json!({"type": {"$eq": "x"}})
+    );
+    // one document's rows of one key come in value order; JS reduces get [key, id] pairs;
+    // a reduce that throws gives null
+    t.ok(
+        "PUT",
+        "/m/_design/v",
+        Some(json!({"views": {
+            "multi": {"map": "function(d){ emit(d.bar); emit(d.bar, 'multiple values!'); emit(d.bar, 'crayon!'); }"},
+            "pairs": {"map": "function(d){ emit(d.foo); }", "reduce": "function(keys, values, re) { return re ? null : keys.map(function (k) { return k[1]; }); }"},
+            "throws": {"map": "function(d){ emit(d.foo); }", "reduce": "function(keys) { return keys[0].x.y; }"}
+        }})),
+    )
+    .await;
+    let v = t.ok("GET", "/m/_design/v/_view/multi?key=%22bar%22", None).await;
+    let values: Vec<Value> = v["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["value"].clone())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            json!(null),
+            json!("crayon!"),
+            json!("multiple values!"),
+            json!(null),
+            json!("crayon!"),
+            json!("multiple values!")
+        ]
+    );
+    let v = t.ok("GET", "/m/_design/v/_view/pairs", None).await;
+    assert_eq!(v["rows"][0]["value"], json!(["a", "b"]));
+    let v = t.ok("GET", "/m/_design/v/_view/throws?group=true", None).await;
+    assert_eq!(v["rows"][0]["value"], Value::Null);
+}

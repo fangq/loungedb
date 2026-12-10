@@ -330,8 +330,8 @@ async fn view_definitions_and_reduces() {
         "/db/_bulk_docs",
         Some(json!({"docs": [
             {"_id": "1", "v": [1, 2], "s": {"sum": 3, "count": 2, "min": 1, "max": 2, "sumsqr": 5}, "a.b": 1, "big": 18446744073709551615u64},
-            {"_id": "2", "v": 3, "s": [4, 5], "a.b": 2, "big": 1},
-            {"_id": "3", "v": [], "s": 6, "a.b": 3, "big": 1},
+            {"_id": "2", "v": 3, "s": 7, "a.b": 2, "big": 1, "arr": [1, 2]},
+            {"_id": "3", "v": [], "s": 6, "a.b": 3, "big": 1, "arr": [3, 4]},
         ]})),
     )
     .await;
@@ -341,6 +341,8 @@ async fn view_definitions_and_reduces() {
         Some(json!({"views": {
             "sum": {"map": "function(d){ emit(null, d.v); }", "reduce": "_sum"},
             "stats": {"map": "function(d){ emit(null, d.s); }", "reduce": "_stats"},
+            "astats": {"map": "function(d){ if (d.arr) emit(null, d.arr); }", "reduce": "_stats"},
+            "mixed": {"map": "function(d){ emit(null, d.arr || 1); }", "reduce": "_stats"},
             "bad": {"map": "function(d){ emit(null, 'x'); }", "reduce": "_sum"},
             "ubig": {"map": "function(d){ emit(null, d.big); }", "reduce": "_sum"}
         }})),
@@ -350,8 +352,18 @@ async fn view_definitions_and_reduces() {
     // a number adds to an array's first element (couch_query_servers sum)
     assert_eq!(v["rows"][0]["value"], json!([4, 2]));
     let v = t.ok("GET", "/db/_design/r/_view/stats", None).await;
-    assert_eq!(v["rows"][0]["value"]["count"], 5);
-    assert_eq!(v["rows"][0]["value"]["sum"], 18);
+    assert_eq!(v["rows"][0]["value"]["count"], 4);
+    assert_eq!(v["rows"][0]["value"]["sum"], 16);
+    // arrays of numbers: stats per position; arrays with numbers: an error, as in CouchDB
+    let v = t.ok("GET", "/db/_design/r/_view/astats", None).await;
+    assert_eq!(
+        v["rows"][0]["value"],
+        json!([
+            {"sum": 4, "count": 2, "min": 1, "max": 3, "sumsqr": 10},
+            {"sum": 6, "count": 2, "min": 2, "max": 4, "sumsqr": 20}
+        ])
+    );
+    assert_eq!(t.call("GET", "/db/_design/r/_view/mixed", None).await.0, 500);
     let (s, _) = t.call("GET", "/db/_design/r/_view/bad", None).await;
     assert!(s >= 400);
     t.ok("GET", "/db/_design/r/_view/ubig", None).await;

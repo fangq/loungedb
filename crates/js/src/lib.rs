@@ -86,8 +86,19 @@ function __map(ids, docjson) {
   __emits = null;
   return JSON.stringify(out);
 }
+// views.js runReduce/handleViewError: a reduce that throws gives null (and a log line),
+// unless the error is fatal_error, ["fatal", ...] or the engine's own (memory, time)
 function __reduce(id, keysjson, valuesjson, rereduce) {
-  var r = __fns[id](JSON.parse(keysjson), JSON.parse(valuesjson), rereduce);
+  var r;
+  try {
+    r = __fns[id](JSON.parse(keysjson), JSON.parse(valuesjson), rereduce);
+  } catch (err) {
+    if (err == "fatal_error") throw new Error("map_runtime_error: function raised 'fatal_error'");
+    if (Array.isArray(err) && err[0] == "fatal") throw new Error(String(err[1]) + ": " + String(err[2]));
+    if (err && err.name == "InternalError") throw err;
+    log("function raised exception " + (err && err.message ? err.toString() : JSON.stringify(err)));
+    r = null;
+  }
   return JSON.stringify(r === undefined ? null : r);
 }
 function __validate(id, n, o, u, s) {

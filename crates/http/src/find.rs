@@ -324,16 +324,29 @@ fn create_index(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
             "Sorts currently only support a single direction for all fields.",
         ));
     }
-    if let Some(p) = index.get("partial_filter_selector") {
-        Selector::parse(p).map_err(|e| mango_error(400, e.kind(), e.0))?;
-    }
+    // kept normalized, as CouchDB stores it
+    let partial = match index.get("partial_filter_selector") {
+        Some(p) => Some(
+            Selector::parse(p)
+                .map_err(|e| mango_error(400, e.kind(), e.0))?
+                .to_json(),
+        ),
+        None => None,
+    };
     let mut ix = Index {
         ddoc: String::new(),
         name: String::new(),
         fields,
-        partial: index.get("partial_filter_selector").cloned(),
+        partial,
     };
-    let digest = hex(&Md5::digest(serde_json::Value::from(&ix.def_json()).to_string()));
+    // mango_idx:gen_name/2 hashes the definition with its options, the name included: two
+    // indexes of the same fields but different names go to different design documents
+    let options = serde_json::json!([
+        serde_json::Value::from(&ix.def_json()),
+        body.get("name").map(serde_json::Value::from),
+        "json"
+    ]);
+    let digest = hex(&Md5::digest(options.to_string()));
     let ddoc = body
         .get("ddoc")
         .and_then(JValue::as_str)

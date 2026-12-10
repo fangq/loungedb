@@ -357,18 +357,20 @@ impl ViewIndex {
                 for rq in &ranges {
                     // groups never span two keys of `keys`
                     let range_start = groups.len();
-                    self.scan(&r, &prefix, rq, &mut 0, &mut |key, _id, value| {
+                    self.scan(&r, &prefix, rq, &mut 0, &mut |key, id, value| {
                         let gk = group_key(&key, level);
+                        // a JavaScript reduce gets [key, doc id] pairs, as from CouchDB
+                        let pair = JValue::Array(vec![key, JValue::Str(id.into())]);
                         let same = groups.len() > range_start
                             && groups
                                 .last()
                                 .is_some_and(|(k, _, _)| compare_with(k, &gk, collation).is_eq());
                         if same {
                             let (_, ks, vs) = groups.last_mut().expect("non-empty");
-                            ks.push(key);
+                            ks.push(pair);
                             vs.push(value);
                         } else {
-                            groups.push((gk, vec![key], vec![value]));
+                            groups.push((gk, vec![pair], vec![value]));
                         }
                         true
                     })?;

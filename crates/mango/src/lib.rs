@@ -92,7 +92,75 @@ fn is_operator_object(o: &Object) -> bool {
     !o.is_empty() && o.keys().all(|k| k.starts_with('$'))
 }
 
+/// A field path as a field name: steps joined by dots, a dot within a step as `\.`.
+fn join_field(path: &[String]) -> String {
+    path.iter().map(|p| p.replace('.', "\\.")).collect::<Vec<_>>().join(".")
+}
+
+impl Cond {
+    /// The condition as an operator object (`{"$eq": 1}`), as `mango_selector:normalize/1`
+    /// writes it.
+    pub fn to_json(&self) -> JValue {
+        let op = |k: &str, v: JValue| {
+            let mut o = Object::new();
+            o.insert(k.into(), v);
+            JValue::Object(o)
+        };
+        let list = |l: &[JValue]| JValue::Array(l.to_vec());
+        match self {
+            Cond::Eq(v) => op("$eq", v.clone()),
+            Cond::Ne(v) => op("$ne", v.clone()),
+            Cond::Gt(v) => op("$gt", v.clone()),
+            Cond::Gte(v) => op("$gte", v.clone()),
+            Cond::Lt(v) => op("$lt", v.clone()),
+            Cond::Lte(v) => op("$lte", v.clone()),
+            Cond::Exists(b) => op("$exists", JValue::Bool(*b)),
+            Cond::Type(t) => op("$type", JValue::Str(t.as_str().into())),
+            Cond::In(l) => op("$in", list(l)),
+            Cond::Nin(l) => op("$nin", list(l)),
+            Cond::Size(n) => op("$size", JValue::UInt(*n)),
+            Cond::Mod(d, r) => op("$mod", JValue::Array(vec![JValue::Int(*d), JValue::Int(*r)])),
+            Cond::Regex(re) => op("$regex", JValue::Str(re.as_str().into())),
+            Cond::All(l) => op("$all", list(l)),
+            Cond::ElemMatch(sel) => op("$elemMatch", sel.to_json()),
+            Cond::AllMatch(sel) => op("$allMatch", sel.to_json()),
+            Cond::KeyMapMatch(sel) => op("$keyMapMatch", sel.to_json()),
+            Cond::BeginsWith(p) => op("$beginsWith", JValue::Str(p.as_str().into())),
+            Cond::And(cs) => {
+                let mut o = Object::new();
+                for c in cs {
+                    if let JValue::Object(co) = c.to_json() {
+                        o.extend(co);
+                    }
+                }
+                JValue::Object(o)
+            }
+        }
+    }
+}
+
 impl Selector {
+    /// The selector in its normalized form (`mango_selector:normalize/1`): every field an
+    /// operator object (`{"type": "x"}` is `{"type": {"$eq": "x"}}`), nested fields joined
+    /// (`a.b`), several conditions under one `$and`.
+    pub fn to_json(&self) -> JValue {
+        let one = |k: &str, v: JValue| {
+            let mut o = Object::new();
+            o.insert(k.into(), v);
+            JValue::Object(o)
+        };
+        let many = |l: &[Selector]| JValue::Array(l.iter().map(Selector::to_json).collect());
+        match self {
+            Selector::And(l) if l.len() == 1 => l[0].to_json(),
+            Selector::And(l) => one("$and", many(l)),
+            Selector::Or(l) => one("$or", many(l)),
+            Selector::Nor(l) => one("$nor", many(l)),
+            Selector::Not(s) => one("$not", s.to_json()),
+            Selector::Field(path, c) if path.is_empty() => c.to_json(),
+            Selector::Field(path, c) => one(&join_field(path), c.to_json()),
+        }
+    }
+
     /// Parses a selector (`{"selector": ...}`'s value).
     pub fn parse(v: &JValue) -> Result<Selector, Error> {
         match v {
@@ -312,8 +380,9 @@ impl Cond {
         self.matches_in(v, false)
     }
 
-    /// [`Cond::matches`] for a document's own `_id`: strings compare by their bytes, as
-    /// `_all_docs` orders them (CouchDB 3.5's mango does the same).
+    /// [`Cond::matches`] for a document's own `_id`: values compare as `_all_docs` orders
+    /// its keys, in Erlang term order (strings by their bytes, and after every other type:
+    /// `{"_id": {"$gt": {}}}` matches every document, `{"$lt": []}` none), as CouchDB answers.
     pub fn matches_id(&self, v: Option<&JValue>) -> bool {
         self.matches_in(v, true)
     }
@@ -326,9 +395,12 @@ impl Cond {
             return cs.iter().all(|c| c.matches_in(v, raw));
         }
         let Some(v) = v else { return false };
-        let compare = |a: &JValue, b: &JValue| match (raw, a, b) {
-            (true, JValue::Str(x), JValue::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
-            _ => compare(a, b),
+        let compare = |a: &JValue, b: &JValue| {
+            if raw {
+                lounge_collate::compare_with(a, b, lounge_collate::Collation::Raw)
+            } else {
+                compare(a, b)
+            }
         };
         match self {
             Cond::Eq(a) => eq(v, a),

@@ -4,7 +4,9 @@
 //! Tables, keyed by the index signature (16 bytes; databases written before indexes had files
 //! of their own kept every index in these tables of the database's file):
 //! - `view_rows`: signature, view number (2 bytes), the key's collation sort key, the document
-//!   id (escaped, terminated), an emit counter (4 bytes) -> BJData `[key, doc id, value]`;
+//!   id (escaped, terminated), the value's sort key, an emit counter (4 bytes) -> BJData
+//!   `[key, doc id, value]` (one document's rows of one key come in value order, as CouchDB
+//!   sorts them);
 //! - `view_ids`: signature, document id -> the row keys that document emitted;
 //! - `view_meta`: signature -> the update and purge sequences indexed, the collator, and the
 //!   row count of each view.
@@ -34,7 +36,7 @@ pub const BLOCKS: Table = Table("view_blocks");
 const BLOCK_MAX: u64 = 512;
 
 /// Stored with the collator version: indexes made before count blocks are rebuilt.
-const LAYOUT: &str = "+blocks1";
+const LAYOUT: &str = "+blocks2";
 
 /// Documents mapped per write transaction while indexing.
 const BATCH: usize = 500;
@@ -410,6 +412,7 @@ impl ViewIndex {
                 let mut key = self.prefix(vi);
                 write_sort_key(k, self.views[vi].collation, &mut key);
                 push_doc_id(&mut key, id);
+                write_sort_key(v, self.views[vi].collation, &mut key);
                 key.extend_from_slice(&n.to_be_bytes());
                 n += 1;
                 let row = JValue::Array(vec![k.clone(), JValue::Str(id.into()), v.clone()]);
@@ -781,6 +784,14 @@ pub(crate) fn reduce_with(
             }
         }
         b => {
+            // the built-ins see the keys alone
+            let keys: Vec<JValue> = keys
+                .iter()
+                .map(|k| match k {
+                    JValue::Array(p) if p.len() == 2 => p[0].clone(),
+                    k => k.clone(),
+                })
+                .collect();
             let mut partial = Vec::new();
             for (kc, vc) in keys.chunks(CHUNK).zip(values.chunks(CHUNK)) {
                 partial.push(reduce::builtin(b, kc, vc, false)?);
