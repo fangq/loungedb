@@ -1397,7 +1397,7 @@ fn key_param(req: &Req, body: &Object, names: &[&str]) -> Result<Option<String>,
 }
 
 fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
-    let listed = all_docs_listed(h, req, listing)?;
+    let listed = all_docs_listed(h, req, listing, !req.wants_bjdata())?;
     if req.wants_bjdata() {
         return Ok(req.reply(200, &listed.value(h)?));
     }
@@ -1434,7 +1434,7 @@ fn all_docs_queries(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
 }
 
 fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, ApiError> {
-    all_docs_listed(h, req, listing)?.value(h)
+    all_docs_listed(h, req, listing, false)?.value(h)
 }
 
 /// The rows of a listing, and how they are shown.
@@ -1442,12 +1442,18 @@ struct Listed {
     res: AllDocs,
     /// The keys asked for, one per row.
     keys: Option<Vec<JValue>>,
+    /// The documents as JSON text, one per row (None for a row without one), when they
+    /// were read so.
+    texts: Option<Vec<Option<Vec<u8>>>>,
     include_docs: bool,
     listing: Listing,
     with_seq: bool,
 }
 
-fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing) -> Result<Listed, ApiError> {
+/// With `as_text`, the documents (of `_all_docs` and `_design_docs`) are read as JSON text,
+/// for [`Listed::write_json`].
+fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing, as_text: bool) -> Result<Listed, ApiError> {
+    let as_text = as_text && listing != Listing::Local;
     let body = match req.method {
         Method::GET | Method::HEAD => Object::new(),
         Method::POST => {
@@ -1520,7 +1526,8 @@ fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing) -> Result<Listed, 
             keys.truncate(l as usize);
         }
         let ids: Vec<String> = keys.iter().map(|k| k.as_str().unwrap_or("").to_string()).collect();
-        let mut res = if listing == Listing::Local {
+        let mut texts = None;
+        let res = if listing == Listing::Local {
             let mut rows = Vec::new();
             for id in &ids {
                 let d = h.db.get_local(id).ok();
@@ -1548,14 +1555,17 @@ fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing) -> Result<Listed, 
                 att_encoding_info: bool_of("att_encoding_info", false)?,
                 ..Default::default()
             };
-            h.db.all_docs_keys_with(&ids, include_docs, &o)?
-        };
-        if listing != Listing::Local {
+            let mut res = h.db.all_docs_keys_with(&ids, include_docs && !as_text, &o)?;
+            if include_docs && as_text {
+                texts = Some(doc_texts(h, &res, &o)?);
+            }
             res.offset = 0;
-        }
+            res
+        };
         return Ok(Listed {
             res,
             keys: Some(keys),
+            texts,
             include_docs,
             listing,
             with_seq: bool_of("update_seq", false)?,
@@ -1588,8 +1598,22 @@ fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing) -> Result<Listed, 
             q.end = clamp_hi(q.end);
         }
     }
+    let mut texts = None;
     let mut res = if listing == Listing::Local {
         h.db.local_docs(&q)?
+    } else if include_docs && as_text {
+        let res = h.db.all_docs(&AllDocsQuery {
+            include_docs: false,
+            ..q.clone()
+        })?;
+        let o = lounge_db::OpenOptions {
+            conflicts: q.conflicts,
+            attachments: q.attachments,
+            att_encoding_info: q.att_encoding_info,
+            ..Default::default()
+        };
+        texts = Some(doc_texts(h, &res, &o)?);
+        res
     } else {
         h.db.all_docs(&q)?
     };
@@ -1609,10 +1633,36 @@ fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing) -> Result<Listed, 
     Ok(Listed {
         res,
         keys: None,
+        texts,
         include_docs,
         listing,
         with_seq: bool_of("update_seq", false)?,
     })
+}
+
+/// The rows' documents (each at the row's revision) as JSON text, in one call per shard;
+/// none for a row without a revision, a deleted one, or one gone since.
+fn doc_texts(h: &DbHandle, res: &AllDocs, o: &lounge_db::OpenOptions) -> Result<Vec<Option<Vec<u8>>>, ApiError> {
+    let mut list = Vec::new();
+    let mut at = Vec::with_capacity(res.rows.len());
+    for r in &res.rows {
+        match &r.rev {
+            Some(rev) if !r.deleted => {
+                at.push(Some(list.len()));
+                list.push((r.id.clone(), Some(rev.clone())));
+            }
+            _ => at.push(None),
+        }
+    }
+    let mut found: Vec<Option<Vec<u8>>> = Vec::with_capacity(list.len());
+    for t in h.db.open_docs_text(&list, o)? {
+        match t {
+            Ok(t) => found.push(Some(t)),
+            Err(lounge_db::Error::NotFound(_)) => found.push(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(at.into_iter().map(|i| i.and_then(|i| found[i].take())).collect())
 }
 
 impl Listed {
@@ -1623,6 +1673,7 @@ impl Listed {
         let Listed {
             res,
             keys,
+            mut texts,
             include_docs,
             listing,
             with_seq,
@@ -1666,9 +1717,10 @@ impl Listed {
             out.push(b'}');
             if include_docs {
                 out.extend_from_slice(b",\"doc\":");
-                match r.doc {
-                    Some(d) => JValue::Object(d).write_json(out),
-                    None => out.extend_from_slice(b"null"),
+                match (texts.as_mut().and_then(|t| t[i].take()), r.doc) {
+                    (Some(t), _) => out.extend_from_slice(&t),
+                    (None, Some(d)) => JValue::Object(d).write_json(out),
+                    (None, None) => out.extend_from_slice(b"null"),
                 }
             }
             out.push(b'}');

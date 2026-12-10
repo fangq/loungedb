@@ -206,8 +206,26 @@ impl Db {
         list: &[(String, Option<Rev>)],
         o: &OpenOptions,
     ) -> Result<Vec<Result<Object, Error>>, Error> {
+        self.by_shard(list, |r, items| r.open_docs(items, o))
+    }
+
+    /// [`Db::open_docs`] as JSON text.
+    pub fn open_docs_text(
+        &self,
+        list: &[(String, Option<Rev>)],
+        o: &OpenOptions,
+    ) -> Result<Vec<Result<Vec<u8>, Error>>, Error> {
+        self.by_shard(list, |r, items| r.open_docs_text(items, o))
+    }
+
+    /// One call per shard for the documents of a list, the answers in the list's order.
+    fn by_shard<T>(
+        &self,
+        list: &[(String, Option<Rev>)],
+        f: impl Fn(&Range, &[(String, Option<Rev>)]) -> Result<Vec<T>, Error>,
+    ) -> Result<Vec<T>, Error> {
         if let Some(d) = self.single_shard() {
-            return d.open_docs(list, o);
+            return f(d, list);
         }
         let mut groups: Vec<(Vec<usize>, Vec<(String, Option<Rev>)>)> =
             (0..self.q()).map(|_| (Vec::new(), Vec::new())).collect();
@@ -216,12 +234,12 @@ impl Db {
             g.0.push(i);
             g.1.push(item.clone());
         }
-        let mut out: Vec<Option<Result<Object, Error>>> = (0..list.len()).map(|_| None).collect();
+        let mut out: Vec<Option<T>> = (0..list.len()).map(|_| None).collect();
         for (s, (idx, items)) in groups.into_iter().enumerate() {
             if items.is_empty() {
                 continue;
             }
-            for (i, r) in idx.into_iter().zip(self.shards[s].open_docs(&items, o)?) {
+            for (i, r) in idx.into_iter().zip(f(&self.shards[s], &items)?) {
                 out[i] = Some(r);
             }
         }

@@ -221,7 +221,7 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
 /// One batch of change rows after `since`.
 struct Batch {
     /// Each row with its sequence (as clients see it).
-    rows: Vec<(String, JValue)>,
+    rows: Vec<(String, String)>,
     /// The sequence to report or continue from.
     last_seq: SeqVec,
     pending: u64,
@@ -323,7 +323,7 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
             let (db, kind) = crate::db_updates::event_of(&c.id).expect("filtered");
             let seq = seq.format();
             let row = obj(vec![("db_name", s(db)), ("type", s(kind)), ("seq", s(&seq))]);
-            rows.push((seq, row));
+            rows.push((seq, to_json(&row)));
         }
         return Ok(Batch {
             rows,
@@ -343,7 +343,7 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
             .iter()
             .map(|(_, c)| (c.id.clone(), c.revs.first().cloned()))
             .collect();
-        h.db.open_docs(&list, &o)?.into_iter()
+        h.db.open_docs_text(&list, &o)?.into_iter()
     } else {
         Vec::new().into_iter()
     };
@@ -360,11 +360,19 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
         if c.deleted {
             row.push(("deleted", JValue::Bool(true)));
         }
+        let mut text = Vec::with_capacity(128);
+        obj(row).write_json(&mut text);
         if a.include_docs {
-            let doc = docs.next().and_then(Result::ok).map_or(JValue::Null, JValue::Object);
-            row.push(("doc", doc));
+            // the document's text goes in as it was read
+            text.pop();
+            text.extend_from_slice(b",\"doc\":");
+            match docs.next().and_then(Result::ok) {
+                Some(d) => text.extend_from_slice(&d),
+                None => text.extend_from_slice(b"null"),
+            }
+            text.push(b'}');
         }
-        rows.push((seq, obj(row)));
+        rows.push((seq, String::from_utf8(text).expect("JSON text is UTF-8")));
     }
     let pending = if a.descending {
         0
@@ -411,7 +419,7 @@ async fn stream_or_normal(h: Arc<DbHandle>, args: Args) -> Result<Response, ApiE
     if args.feed == Feed::Normal {
         let (h2, a2) = (h.clone(), args.clone());
         let b = blocking(move || collect(&h2, &a2, &a2.since, a2.limit.unwrap_or(u64::MAX))).await?;
-        let rows: Vec<String> = b.rows.iter().map(|(_, r)| to_json(r)).collect();
+        let rows: Vec<&str> = b.rows.iter().map(|(_, r)| r.as_str()).collect();
         let text = format!(
             "{{\"results\":[\n{}\n],\n\"last_seq\":{}{}}}\n",
             rows.join(",\n"),
@@ -549,9 +557,9 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
         };
         for (seq, row) in &batch.rows {
             let line = match a.feed {
-                Feed::Continuous => format!("{}\n", to_json(row)),
-                Feed::EventSource => format!("data: {}\nid: {}\n\n", to_json(row), to_json(&s(seq))),
-                _ => format!("{}{}", if sent > 0 { ",\n" } else { "" }, to_json(row)),
+                Feed::Continuous => format!("{row}\n"),
+                Feed::EventSource => format!("data: {}\nid: {}\n\n", row, to_json(&s(seq))),
+                _ => format!("{}{}", if sent > 0 { ",\n" } else { "" }, row),
             };
             if !send(line).await {
                 return;

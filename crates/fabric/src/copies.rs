@@ -117,6 +117,10 @@ impl Range {
         self.read(|c| c.open_docs(list, o))
     }
 
+    pub fn open_docs_text(&self, list: &[(String, Option<Rev>)], o: &OpenOptions) -> R<Vec<Result<Vec<u8>, Error>>> {
+        self.read(|c| c.open_docs_text(list, o))
+    }
+
     pub fn open_doc_text(&self, id: &str, o: &OpenOptions) -> R<lounge_db::DocText> {
         self.read(|c| c.open_doc_text(id, o))
     }

@@ -605,6 +605,23 @@ impl Database {
         open_doc_in(&r, id, o)
     }
 
+    /// [`Database::open_docs`] as JSON text.
+    pub fn open_docs_text(
+        &self,
+        list: &[(String, Option<Rev>)],
+        o: &OpenOptions,
+    ) -> Result<Vec<Result<Vec<u8>, Error>>, Error> {
+        let r = self.store().read()?;
+        let mut o = o.clone();
+        Ok(list
+            .iter()
+            .map(|(id, rev)| {
+                o.rev = rev.clone();
+                open_doc_text_in(&r, id, &o).map(|t| t.json)
+            })
+            .collect())
+    }
+
     /// [`Database::open_doc`] as JSON text.
     pub fn open_doc_text(&self, id: &str, o: &OpenOptions) -> Result<DocText, Error> {
         let r = self.store().read()?;

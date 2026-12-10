@@ -558,7 +558,11 @@ async fn listings_written_directly_match_their_values() {
         ),
         ("_all_docs", json!({"descending": true, "skip": 1, "limit": 2})),
         ("_all_docs", json!({"keys": ["d0", "d1", "nope", "d2"]})),
-        ("_all_docs", json!({"keys": ["d3", "nope"], "include_docs": true})),
+        (
+            "_all_docs",
+            json!({"keys": ["d3", "nope", "d1", "d2"], "include_docs": true, "conflicts": true}),
+        ),
+        ("_design_docs", json!({"include_docs": true})),
         ("_design_docs", json!({})),
         ("_local_docs", json!({"include_docs": true})),
     ];

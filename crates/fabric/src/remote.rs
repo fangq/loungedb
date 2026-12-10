@@ -113,6 +113,23 @@ impl Shard {
         }
     }
 
+    pub fn open_docs_text(&self, list: &[(String, Option<Rev>)], o: &OpenOptions) -> R<Vec<Result<Vec<u8>, Error>>> {
+        match self {
+            Shard::Local(d) => d.open_docs_text(list, o),
+            Shard::Remote(_) => Ok(self
+                .open_docs(list, o)?
+                .into_iter()
+                .map(|r| {
+                    r.map(|d| {
+                        let mut json = Vec::new();
+                        JValue::Object(d).write_json(&mut json);
+                        json
+                    })
+                })
+                .collect()),
+        }
+    }
+
     pub fn open_doc_text(&self, id: &str, o: &OpenOptions) -> R<lounge_db::DocText> {
         match self {
             Shard::Local(d) => d.open_doc_text(id, o),
