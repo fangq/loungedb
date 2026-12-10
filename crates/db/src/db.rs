@@ -709,25 +709,40 @@ pub struct DocText {
 pub(crate) fn open_doc_text_in(r: &(impl Reader + ?Sized), id: &str, o: &OpenOptions) -> Result<DocText, Error> {
     let info = load_info(r, id)?.ok_or(Error::NotFound("missing"))?;
     let rev = chosen_rev(&info, o)?;
-    let simple = !o.revs
-        && !o.revs_info
+    let json = rev_text(r, &info, &rev, o)?.ok_or(Error::NotFound("missing"))?;
+    Ok(DocText { json, rev })
+}
+
+/// A stored revision's JSON (as [`doc_json`] makes it) as text; None when it is not stored.
+/// A body with nothing JSON shows another way (attachments, N-D arrays, array data stored
+/// apart), opened with none of the members that need more than its path, is written
+/// straight from its stored bytes.
+pub(crate) fn rev_text(
+    r: &(impl Reader + ?Sized),
+    info: &FullDocInfo,
+    rev: &Rev,
+    o: &OpenOptions,
+) -> Result<Option<Vec<u8>>, Error> {
+    let simple = !o.revs_info
         && !o.local_seq
         && !o.binary
         && (!(o.conflicts || o.deleted_conflicts) || keytree::count_leafs(&info.tree) == 1);
     if simple {
-        if let Some(json) = doc_text(r, &info, &rev)? {
-            return Ok(DocText { json, rev });
+        if let Some(json) = doc_text(r, info, rev, o.revs)? {
+            return Ok(Some(json));
         }
     }
-    let (doc, path) = read_rev(r, &info, &rev)?.ok_or(Error::NotFound("missing"))?;
+    let Some((doc, path)) = read_rev(r, info, rev)? else {
+        return Ok(None);
+    };
     let mut json = Vec::with_capacity(256);
-    JValue::Object(doc_json(r, doc, &path, &info, o)?).write_json(&mut json);
-    Ok(DocText { json, rev })
+    JValue::Object(doc_json(r, doc, &path, info, o)?).write_json(&mut json);
+    Ok(Some(json))
 }
 
-/// A stored revision's JSON as [`doc_json`] writes it with no options, from the stored
-/// bytes; None when that takes decoding (or the revision is not stored).
-fn doc_text(r: &(impl Reader + ?Sized), info: &FullDocInfo, rev: &Rev) -> Result<Option<Vec<u8>>, Error> {
+/// A stored revision's JSON as [`doc_json`] writes it with no options but `revs`, from
+/// the stored bytes; None when that takes decoding (or the revision is not stored).
+fn doc_text(r: &(impl Reader + ?Sized), info: &FullDocInfo, rev: &Rev, revs: bool) -> Result<Option<Vec<u8>>, Error> {
     let (found, _) = keytree::get_full_key_paths(&info.tree, &[(rev.pos, rev.id.clone())]);
     let Some((_, path)) = found.into_iter().next() else {
         return Ok(None);
@@ -759,8 +774,30 @@ fn doc_text(r: &(impl Reader + ?Sized), info: &FullDocInfo, rev: &Rev) -> Result
     if leaf.deleted {
         out.extend_from_slice(b",\"_deleted\":true");
     }
+    if revs {
+        // as doc_json lists them: no more than revs_limit
+        let limit = r.get(META, REVS_LIMIT)?.map_or(DEFAULT_REVS_LIMIT, |v| u64_be(Some(v))) as usize;
+        let _ = write!(Utf8Out(&mut out), ",\"_revisions\":{{\"start\":{},\"ids\":[", rev.pos);
+        for (i, (rid, _)) in path.iter().take(limit).enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            lounge_jvalue::write_json_str(&lounge_revtree::rev::id_to_str(rev.pos, rid), &mut out);
+        }
+        out.extend_from_slice(b"]}");
+    }
     out.push(b'}');
     Ok(Some(out))
+}
+
+/// `write!` into a byte buffer.
+struct Utf8Out<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for Utf8Out<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
 }
 
 /// A stored revision as JSON, with the members `o` asks for, in CouchDB's order.

@@ -129,6 +129,16 @@ impl Range {
         self.read(|c| c.open_revs(id, which, latest, o))
     }
 
+    pub fn open_revs_text(
+        &self,
+        id: &str,
+        which: &OpenRevs,
+        latest: bool,
+        o: &OpenOptions,
+    ) -> R<Vec<Result<Vec<u8>, Rev>>> {
+        self.read(|c| c.open_revs_text(id, which, latest, o))
+    }
+
     pub fn revs_diff(&self, id: &str, revs: &[Rev]) -> R<RevsDiff> {
         self.read(|c| c.revs_diff(id, revs))
     }

@@ -160,6 +160,22 @@ async fn main() {
                     .collect();
                 drop(call(&app, "POST", "/db/_bulk_docs", Some(json!({ "docs": docs }))).await)
             }
+            "bulk_get" => {
+                let docs: Vec<Value> = (0..100)
+                    .map(|j| json!({"id": format!("doc{:08}", (k + j) % n)}))
+                    .collect();
+                drop(call(&app, "POST", "/db/_bulk_get?revs=true", Some(json!({ "docs": docs }))).await)
+            }
+            "revs_diff" => {
+                let mut body = serde_json::Map::new();
+                for j in 0..100 {
+                    body.insert(
+                        format!("doc{:08}", (k + j) % n),
+                        json!(["1-0123456789abcdef0123456789abcdef"]),
+                    );
+                }
+                drop(call(&app, "POST", "/db/_revs_diff", Some(Value::Object(body))).await)
+            }
             other => panic!("unknown op {other}"),
         }
     }

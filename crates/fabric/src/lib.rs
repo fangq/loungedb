@@ -246,6 +246,17 @@ impl Db {
         Ok(out.into_iter().map(|r| r.expect("every document answered")).collect())
     }
 
+    /// [`Db::open_revs`] as JSON text.
+    pub fn open_revs_text(
+        &self,
+        id: &str,
+        which: &OpenRevs,
+        latest: bool,
+        o: &OpenOptions,
+    ) -> Result<Vec<Result<Vec<u8>, Rev>>, Error> {
+        self.shard(id).open_revs_text(id, which, latest, o)
+    }
+
     pub fn open_revs(
         &self,
         id: &str,

@@ -171,6 +171,29 @@ impl Shard {
         }
     }
 
+    pub fn open_revs_text(
+        &self,
+        id: &str,
+        which: &OpenRevs,
+        latest: bool,
+        o: &OpenOptions,
+    ) -> R<Vec<Result<Vec<u8>, Rev>>> {
+        match self {
+            Shard::Local(d) => d.open_revs_text(id, which, latest, o),
+            Shard::Remote(_) => Ok(self
+                .open_revs(id, which, latest, o)?
+                .into_iter()
+                .map(|r| {
+                    r.map(|d| {
+                        let mut json = Vec::new();
+                        JValue::Object(d).write_json(&mut json);
+                        json
+                    })
+                })
+                .collect()),
+        }
+    }
+
     pub fn open_revs(&self, id: &str, which: &OpenRevs, latest: bool, o: &OpenOptions) -> R<Vec<Result<Object, Rev>>> {
         match self {
             Shard::Local(d) => d.open_revs(id, which, latest, o),

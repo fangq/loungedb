@@ -205,3 +205,68 @@ async fn bad_bjdata_is_refused() {
     let bytes = lounge_bjdata::encode(&JValue::Object(o), &lounge_bjdata::WriteOptions::storage()).unwrap();
     assert_eq!(call(&app, "PUT", "/db/x", &[("content-type", BJ)], bytes).await.0, 400);
 }
+
+/// `_bulk_get` writes JSON from the documents' text; BJData builds the values: the same
+/// answer either way.
+#[tokio::test]
+async fn bulk_get_text_matches_its_values() {
+    let app = setup().await;
+    let put = |path: &'static str, body: Value| {
+        let app = app.clone();
+        async move {
+            let (_, _, b) = call(
+                &app,
+                "PUT",
+                path,
+                &[("content-type", "application/json")],
+                body.to_string().into_bytes(),
+            )
+            .await;
+            serde_json::from_slice::<Value>(&b).unwrap()
+        }
+    };
+    let r = put("/db/a", json!({"n": 1, "s": "x\"y", "o": {"l": [1, 2.5, null]}})).await;
+    let r1 = r["rev"].as_str().unwrap().to_string();
+    put("/db/e", json!({})).await;
+    let bulk = json!({"new_edits": false, "docs": [
+        {"_id": "c", "_rev": "1-aaaa", "v": 1},
+        {"_id": "c", "_rev": "1-bbbb", "v": 2},
+        {"_id": "d", "_rev": "2-cccc", "_deleted": true, "_revisions": {"start": 2, "ids": ["cccc", "dddd"]}}
+    ]});
+    call(
+        &app,
+        "POST",
+        "/db/_bulk_docs",
+        &[("content-type", "application/json")],
+        bulk.to_string().into_bytes(),
+    )
+    .await;
+    let body = json!({"docs": [
+        {"id": "a"}, {"id": "a", "rev": r1}, {"id": "nope"}, {"rev": "1-x"}, {"id": "a", "rev": "bad"},
+        {"id": "c", "rev": "1-aaaa"}, {"id": "c", "rev": "1-zzzz"}, {"id": "d", "rev": "2-cccc"}, {"id": "e"}
+    ]})
+    .to_string()
+    .into_bytes();
+    for q in ["", "?revs=true", "?revs=true&latest=true", "?attachments=true"] {
+        let path = format!("/db/_bulk_get{q}");
+        let (s, _, j) = call(
+            &app,
+            "POST",
+            &path,
+            &[("content-type", "application/json")],
+            body.clone(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (_, _, b) = call(
+            &app,
+            "POST",
+            &path,
+            &[("content-type", "application/json"), ("accept", BJ)],
+            body.clone(),
+        )
+        .await;
+        let text = std::str::from_utf8(&j).unwrap().trim_end().to_string();
+        assert_eq!(text, lounge_bjdata::decode(&b).unwrap().to_json_string(), "{q}");
+    }
+}

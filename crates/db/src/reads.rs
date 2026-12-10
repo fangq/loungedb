@@ -555,6 +555,47 @@ impl Database {
         Ok(out)
     }
 
+    /// [`Database::open_revs`] as JSON text.
+    pub fn open_revs_text(
+        &self,
+        id: &str,
+        which: &OpenRevs,
+        latest: bool,
+        o: &OpenOptions,
+    ) -> Result<Vec<Result<Vec<u8>, Rev>>, Error> {
+        let r = self.store().read()?;
+        let Some(info) = load_info(&r, id)? else {
+            return Ok(match which {
+                OpenRevs::All => Vec::new(),
+                OpenRevs::Revs(revs) => revs.iter().cloned().map(Err).collect(),
+            });
+        };
+        let (found, missing) = match which {
+            OpenRevs::All => (keytree::get_all_leafs(&info.tree), Vec::new()),
+            OpenRevs::Revs(revs) => {
+                let keys: Vec<_> = revs.iter().map(|r| (r.pos, r.id.clone())).collect();
+                if latest {
+                    keytree::get_key_leafs(&info.tree, &keys)
+                } else {
+                    keytree::get(&info.tree, &keys)
+                }
+            }
+        };
+        let mut out = Vec::new();
+        for (value, (pos, path)) in found {
+            let rev = Rev::new(pos, path[0].clone());
+            match value {
+                RevValue::Missing => out.push(Err(rev)),
+                RevValue::Leaf(_) => match crate::db::rev_text(&r, &info, &rev, o)? {
+                    Some(t) => out.push(Ok(t)),
+                    None => out.push(Err(rev)),
+                },
+            }
+        }
+        out.extend(missing.into_iter().map(|(pos, id)| Err(Rev::new(pos, id))));
+        Ok(out)
+    }
+
     /// `_revs_diff` for one document: which of `revs` are not in its tree, and its leaves
     /// that sort before the deepest missing one (`possible_ancestors/2`).
     pub fn revs_diff(&self, id: &str, revs: &[Rev]) -> Result<RevsDiff, Error> {

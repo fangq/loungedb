@@ -1310,6 +1310,7 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
     };
     let latest = req.flag_or("latest", false)?;
     let mut results = Vec::with_capacity(docs.len());
+    let mut texts: Vec<(Option<String>, Vec<Found>)> = Vec::with_capacity(docs.len());
     for d in docs {
         let id = d.get("id").and_then(JValue::as_str);
         let rev = d.get("rev").and_then(JValue::as_str);
@@ -1335,36 +1336,101 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
             )])
         };
         let Some(id) = id else {
-            results.push(obj(vec![
-                ("id", JValue::Null),
-                (
-                    "docs",
-                    JValue::Array(vec![err("", rev, "bad_request", "document id missed")]),
-                ),
-            ]));
+            texts.push((
+                None,
+                vec![Found::Value(err("", rev, "bad_request", "document id missed"))],
+            ));
             continue;
         };
-        let found = match rev {
+        // JSON: each document's text as read; BJData: the values
+        let as_text = !o.binary;
+        let found: Vec<Found> = match rev {
+            None if as_text => match h.db.open_doc_text(id, o) {
+                Ok(t) => vec![Found::Text(t.json)],
+                Err(e) => vec![Found::Value(err(id, None, e.error(), &e.reason()))],
+            },
             None => match h.db.open_doc(id, o) {
-                Ok(doc) => vec![obj(vec![("ok", JValue::Object(doc))])],
-                Err(e) => vec![err(id, None, e.error(), &e.reason())],
+                Ok(doc) => vec![Found::Value(obj(vec![("ok", JValue::Object(doc))]))],
+                Err(e) => vec![Found::Value(err(id, None, e.error(), &e.reason()))],
             },
             Some(r) => match Rev::parse(r) {
-                Err(_) => vec![err(id, Some(r), "bad_request", "Invalid rev format")],
+                Err(_) => vec![Found::Value(err(id, Some(r), "bad_request", "Invalid rev format"))],
+                Ok(rev) if as_text => {
+                    h.db.open_revs_text(id, &OpenRevs::Revs(vec![rev]), latest, o)?
+                        .into_iter()
+                        .map(|x| match x {
+                            Ok(t) => Found::Text(t),
+                            Err(missing) => Found::Value(err(id, Some(&missing.to_string()), "not_found", "missing")),
+                        })
+                        .collect()
+                }
                 Ok(rev) => {
                     h.db.open_revs(id, &OpenRevs::Revs(vec![rev]), latest, o)?
                         .into_iter()
-                        .map(|x| match x {
-                            Ok(doc) => obj(vec![("ok", JValue::Object(doc))]),
-                            Err(missing) => err(id, Some(&missing.to_string()), "not_found", "missing"),
+                        .map(|x| {
+                            Found::Value(match x {
+                                Ok(doc) => obj(vec![("ok", JValue::Object(doc))]),
+                                Err(missing) => err(id, Some(&missing.to_string()), "not_found", "missing"),
+                            })
                         })
                         .collect()
                 }
             },
         };
-        results.push(obj(vec![("id", s(id)), ("docs", JValue::Array(found))]));
+        texts.push((Some(id.to_string()), found));
     }
-    Ok(req.reply(200, &obj(vec![("results", JValue::Array(results))])))
+    if req.wants_bjdata() {
+        for (id, found) in texts {
+            let docs = found
+                .into_iter()
+                .map(|f| match f {
+                    Found::Value(v) => v,
+                    Found::Text(_) => unreachable!("BJData answers are read as values"),
+                })
+                .collect();
+            results.push(obj(vec![
+                ("id", id.map_or(JValue::Null, s)),
+                ("docs", JValue::Array(docs)),
+            ]));
+        }
+        return Ok(req.reply(200, &obj(vec![("results", JValue::Array(results))])));
+    }
+    // {"results":[...]} as the values would write it, the documents' text put in place
+    let mut out = b"{\"results\":[".to_vec();
+    for (n, (id, found)) in texts.into_iter().enumerate() {
+        if n > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"id\":");
+        match id {
+            Some(id) => lounge_jvalue::write_json_str(&id, &mut out),
+            None => out.extend_from_slice(b"null"),
+        }
+        out.extend_from_slice(b",\"docs\":[");
+        for (i, f) in found.into_iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            match f {
+                Found::Value(v) => v.write_json(&mut out),
+                Found::Text(t) => {
+                    out.extend_from_slice(b"{\"ok\":");
+                    out.extend_from_slice(&t);
+                    out.push(b'}');
+                }
+            }
+        }
+        out.extend_from_slice(b"]}");
+    }
+    out.extend_from_slice(b"]}\n");
+    Ok(crate::util::json_bytes(200, out))
+}
+
+/// One answer of `_bulk_get` for a document: its text, or a value (an error, or a
+/// document read as a value).
+enum Found {
+    Text(Vec<u8>),
+    Value(JValue),
 }
 
 // ---- _all_docs --------------------------------------------------------------------------------
