@@ -628,32 +628,46 @@ impl Database {
             // leaves that are leaves no more, their bodies kept until compaction: stale
             let still = stored_revs(&info.tree);
             let leaves_now = leaf_sizes(&info.tree);
-            let kept_blobs: HashSet<lounge_blobstore::BlobId> = written
-                .iter()
-                .flat_map(|(_, b, _)| b.atts.iter().map(|a| a.blob))
-                .collect();
+            // the data the new leaves use (attachments, array tiles), and its chunks: made
+            // when a leaf is superseded
+            let mut kept: Option<(HashSet<lounge_blobstore::BlobId>, HashSet<[u8; 32]>)> = None;
             for (rev, size) in leaf_sizes(&old.tree) {
                 if leaves_now.contains_key(&rev) || !still.contains(&rev) {
                     continue;
                 }
                 stale += size;
-                // the attachments the new leaves do not use (of small bodies: a large one is
+                // the data it uses that the new leaves do not (of small bodies: a large one is
                 // not read for this)
-                if size < 1 << 16 {
-                    if let Some(b) = w.get(BODIES, &body_key(id, &rev))? {
-                        if let Ok(b) = StoredBody::decode(&b) {
-                            // as stored (compressed at rest, or not), as the store counts it, and
-                            // only the chunks the new leaves' attachments do not share (an
-                            // attachment changed in part keeps its other chunks)
-                            let mut kept_chunks = HashSet::new();
-                            for blob in &kept_blobs {
-                                kept_chunks.extend(lounge_blobstore::chunk_ids(&w, blob)?);
-                            }
-                            for a in b.atts.iter().filter(|a| !kept_blobs.contains(&a.blob)) {
-                                stale += lounge_blobstore::stored_size(&w, &a.blob, &kept_chunks)?;
-                            }
-                        }
+                if size >= 1 << 16 {
+                    continue;
+                }
+                let Some(b) = w.get(BODIES, &body_key(id, &rev))? else {
+                    continue;
+                };
+                let Ok(b) = StoredBody::decode(&b) else { continue };
+                let mut used: HashSet<lounge_blobstore::BlobId> = b.atts.iter().map(|a| a.blob).collect();
+                crate::jdata::blob_refs(&JValue::Object(b.fields), &mut used);
+                if used.is_empty() {
+                    continue;
+                }
+                if kept.is_none() {
+                    let mut blobs = HashSet::new();
+                    for (_, nb, _) in &written {
+                        blobs.extend(nb.atts.iter().map(|a| a.blob));
+                        crate::jdata::blob_refs(&JValue::Object(nb.fields.clone()), &mut blobs);
                     }
+                    let mut chunks = HashSet::new();
+                    for blob in &blobs {
+                        chunks.extend(lounge_blobstore::chunk_ids(&w, blob)?);
+                    }
+                    kept = Some((blobs, chunks));
+                }
+                let (blobs, chunks) = kept.as_ref().expect("made");
+                // as stored (compressed at rest, or not), as the store counts it, and only the
+                // chunks the new leaves' data does not share (an attachment changed in part
+                // keeps its other chunks)
+                for blob in used.iter().filter(|b| !blobs.contains(*b)) {
+                    stale += lounge_blobstore::stored_size(&w, blob, chunks)?;
                 }
             }
             for gone in stored_revs(&old.tree).difference(&still) {

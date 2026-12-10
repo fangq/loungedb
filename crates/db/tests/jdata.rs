@@ -198,3 +198,26 @@ fn typed_arrays_render_as_jdai_writes_jdata_json() {
     got.as_object_mut().unwrap().shift_remove("_id");
     same(&got, &want);
 }
+
+#[test]
+fn active_counts_the_leaves_when_tiles_change() {
+    // an array of 8 tiles of 100 KB, one tile replaced in each of ten revisions: what is
+    // active stays one revision's data, as CouchDB counts its leaves
+    let db = Database::in_memory("t").unwrap();
+    let mut tiles: Vec<String> = (0..8).map(|t| STANDARD.encode(noise(100_000, t + 1))).collect();
+    let mut rev: Option<String> = None;
+    for i in 0..10u64 {
+        tiles[0] = STANDARD.encode(noise(100_000, 100 + i));
+        let mut d = json!({"_id": "vol", "vol": {"_ArrayType_": "uint8", "_ArraySize_": [800_000],
+            "_ArrayChunks_": [100_000], "_ArrayZipType_": "zlib", "_ArrayZipData_": tiles}});
+        if let Some(r) = &rev {
+            d["_rev"] = json!(r);
+        }
+        rev = Some(put(&db, &d).to_string());
+    }
+    let (_, active) = db.sizes().unwrap();
+    assert!((800_000..1_000_000).contains(&active), "active {active}");
+    db.compact().unwrap();
+    let (_, after) = db.sizes().unwrap();
+    assert!((800_000..1_000_000).contains(&after), "after compaction {after}");
+}
