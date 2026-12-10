@@ -131,12 +131,22 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                     let ix = crate::views::index_of(&h, &format!("_design/{ddoc}"))?;
                     let files = h
                         .db
-                        .shards()
-                        .iter()
+                        .local_shards()
                         .map(|d| ix.file(d))
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(crate::views::view_error)?;
                     std::thread::spawn(move || files.iter().try_for_each(|f| f.compact()));
+                    // the shards of other nodes compact there
+                    let remotes: Vec<lounge_fabric::Remote> =
+                        h.db.shards().iter().filter_map(|s| s.remote().cloned()).collect();
+                    if !remotes.is_empty() {
+                        let ix = ix.clone();
+                        std::thread::spawn(move || {
+                            for r in remotes {
+                                let _ = lounge_views::remote::remote_compact(&r, &ix);
+                            }
+                        });
+                    }
                     Ok(json(202, &ok_with(vec![])))
                 }),
                 ["_view_cleanup"] => crate::views::cleanup(&h, &req),

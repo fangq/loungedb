@@ -14,7 +14,8 @@
 use std::cmp::Ordering;
 
 use lounge_collate::{compare_with, Collation};
-use lounge_db::{Database, OpenOptions};
+use lounge_db::OpenOptions;
+use lounge_fabric::Shard;
 use lounge_jvalue::{JValue, Object};
 use lounge_revtree::Rev;
 
@@ -36,12 +37,12 @@ impl ViewIndex {
     /// [`ViewIndex::query`] over the shards of a database.
     pub fn query_shards(
         &self,
-        shards: &[Database],
+        shards: &[Shard],
         open: OpenDoc<'_>,
         view: &str,
         q: &ViewQuery,
     ) -> Result<ViewResult, Error> {
-        if let [one] = shards {
+        if let [Shard::Local(one)] = shards {
             return self.query(one, view, q);
         }
         let (_, def) = self
@@ -87,7 +88,7 @@ impl ViewIndex {
                         offset,
                         rows: r,
                         update_seq: s,
-                    } = self.query(d, view, &sq)?
+                    } = self.query_on(d, view, &sq)?
                     else {
                         return Err(Error::Corrupt("a map query answered with reductions".into()));
                     };
@@ -112,7 +113,7 @@ impl ViewIndex {
                         total_rows: t,
                         update_seq: s,
                         ..
-                    } = self.query(
+                    } = self.query_on(
                         d,
                         view,
                         &ViewQuery {
@@ -160,7 +161,7 @@ impl ViewIndex {
                     unfinalized: true,
                     ..rq.clone()
                 };
-                let ViewResult::Reduce { rows, update_seq: s } = self.query(d, view, &sq)? else {
+                let ViewResult::Reduce { rows, update_seq: s } = self.query_on(d, view, &sq)? else {
                     return Err(Error::Corrupt("a reduce query answered with rows".into()));
                 };
                 if n == 0 {
@@ -188,6 +189,14 @@ impl ViewIndex {
             .take(q.limit.map_or(usize::MAX, |l| l as usize))
             .collect();
         Ok(ViewResult::Reduce { rows, update_seq })
+    }
+
+    /// A query on one shard, here or on its node.
+    fn query_on(&self, d: &Shard, view: &str, q: &ViewQuery) -> Result<ViewResult, Error> {
+        match d {
+            Shard::Local(d) => self.query(d, view, q),
+            Shard::Remote(r) => crate::remote::remote_query(r, self, view, q),
+        }
     }
 
     /// The shards' reductions of one group as one, finalized.

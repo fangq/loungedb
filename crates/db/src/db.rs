@@ -99,6 +99,12 @@ impl Default for UpdateOptions {
 /// error rejects that document alone.
 pub trait Validator {
     fn validate(&self, new: &Doc, old: Option<&Doc>) -> Result<(), Error>;
+
+    /// The validator as data, for a shard on another node to rebuild and run inside its own
+    /// write (`None`: it cannot be sent; `Null`: no validation).
+    fn wire(&self) -> Option<lounge_jvalue::JValue> {
+        None
+    }
 }
 
 /// The validator that accepts everything.
@@ -107,6 +113,10 @@ pub struct NoValidation;
 impl Validator for NoValidation {
     fn validate(&self, _: &Doc, _: Option<&Doc>) -> Result<(), Error> {
         Ok(())
+    }
+
+    fn wire(&self) -> Option<lounge_jvalue::JValue> {
+        Some(lounge_jvalue::JValue::Null)
     }
 }
 

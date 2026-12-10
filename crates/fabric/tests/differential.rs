@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 
 use lounge_changes::SeqVec;
 use lounge_db::{AllDocsQuery, ChangesStyle, Doc, OpenOptions, UpdateOptions};
-use lounge_fabric::Db;
+use lounge_fabric::{Db, Loopback, Remote, Shard};
 use lounge_jvalue::JValue;
 use proptest::prelude::*;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -91,6 +92,32 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (0u8..30).prop_map(Op::Purge),
         2 => proptest::collection::vec((0u8..30, -5i64..5), 1..8).prop_map(Op::Batch),
     ]
+}
+
+/// `q` shards, every other one "remote": called through a loopback that sends each call and
+/// answer through bytes.
+fn mixed(q: usize) -> Db {
+    let rpc = Arc::new(Loopback::default());
+    let shards = lounge_fabric::ranges(q)
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let d = lounge_db::Database::in_memory("d").unwrap();
+            if i % 2 == 1 {
+                let range = lounge_fabric::range_name(r);
+                rpc.hold("d", &range, Arc::new(d));
+                Shard::Remote(Remote {
+                    db: "d".into(),
+                    range,
+                    node: "other".into(),
+                    rpc: rpc.clone(),
+                })
+            } else {
+                Shard::Local(d)
+            }
+        })
+        .collect();
+    Db::with_shards("d", shards).unwrap()
 }
 
 fn rows(db: &Db, q: &AllDocsQuery) -> serde_json::Value {
@@ -222,13 +249,16 @@ proptest! {
         let one = Db::in_memory("d", 1).unwrap();
         let four = Db::in_memory("d", 4).unwrap();
         let three = Db::in_memory("d", 3).unwrap();
+        let remote = mixed(4);
         for o in &ops {
             apply(&one, o);
             apply(&four, o);
             apply(&three, o);
+            apply(&remote, o);
         }
         compare(&one, &four);
         compare(&one, &three);
+        compare(&one, &remote);
     }
 }
 

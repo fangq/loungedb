@@ -7,6 +7,7 @@ pub mod files;
 pub mod index;
 pub mod query;
 pub mod reduce;
+pub mod remote;
 pub mod shards;
 
 mod ddoc;

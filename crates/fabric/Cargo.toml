@@ -9,6 +9,7 @@ description = "A database of several shards, as CouchDB's mem3 and fabric split 
 
 [dependencies]
 lounge-db.workspace = true
+lounge-blobstore.workspace = true
 lounge-jvalue.workspace = true
 lounge-revtree.workspace = true
 lounge-changes.workspace = true
@@ -17,6 +18,7 @@ crc32fast = "1"
 
 [dev-dependencies]
 serde_json.workspace = true
+base64 = "0.22"
 proptest.workspace = true
 crc32fast = "1"
 

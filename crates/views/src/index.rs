@@ -205,6 +205,14 @@ impl ViewIndex {
     }
 
     /// The JS context for this design document's functions.
+    /// The design document the index is made from.
+    pub fn ddoc_body(&self) -> Object {
+        match serde_json::from_str::<serde_json::Value>(&self.ddoc_json).map(JValue::from) {
+            Ok(JValue::Object(o)) => o,
+            _ => Object::new(),
+        }
+    }
+
     pub fn js(&self) -> Result<Js, Error> {
         let js = Js::with_defaults()?;
         js.set_ddoc(&self.ddoc_json)?;
@@ -704,10 +712,14 @@ pub(crate) fn decode_row(b: &[u8]) -> Result<(JValue, String, JValue), Error> {
 }
 
 /// `_info` for an index over shards: sizes and sequences summed, compacting if any is.
-pub fn info_shards(ix: &ViewIndex, shards: &[Database]) -> Result<JValue, Error> {
-    let mut out = info(ix, &shards[0])?;
+pub fn info_shards(ix: &ViewIndex, shards: &[lounge_fabric::Shard]) -> Result<JValue, Error> {
+    let one = |d: &lounge_fabric::Shard| match d {
+        lounge_fabric::Shard::Local(d) => info(ix, d),
+        lounge_fabric::Shard::Remote(r) => crate::remote::remote_info(r, ix),
+    };
+    let mut out = one(&shards[0])?;
     for d in &shards[1..] {
-        let more = info(ix, d)?;
+        let more = one(d)?;
         let (JValue::Object(o), JValue::Object(m)) = (&mut out, more) else {
             continue;
         };

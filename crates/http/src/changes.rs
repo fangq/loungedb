@@ -65,6 +65,8 @@ struct Args {
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a feed of a database with shards on other nodes reads again.
+const REMOTE_POLL: Duration = Duration::from_millis(500);
 
 fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
     let feed = match req.param("feed").unwrap_or("normal") {
@@ -586,6 +588,8 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
                     }
                 }
                 _ = async { until.expect("guarded").await }, if deadline.is_some() => break 'outer,
+                // shards on other nodes change with no notification here: look again
+                _ = tokio::time::sleep(REMOTE_POLL), if h.db.has_remote() => continue 'outer,
                 _ = tx.closed() => return,
             }
         }

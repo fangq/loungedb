@@ -8,6 +8,7 @@ mod access;
 mod api;
 mod auth;
 mod changes;
+mod cluster;
 pub mod couch;
 mod db_updates;
 mod find;
@@ -180,6 +181,17 @@ async fn handle_inner(
     as_user: Option<lounge_auth::UserCtx>,
 ) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
+    // a call from another node of the cluster: signed, not authenticated as a user
+    if let Some(op) = parts.uri.path().strip_prefix("/_cluster/rpc/") {
+        if parts.method != axum::http::Method::POST {
+            return Err(ApiError::method_not_allowed("POST"));
+        }
+        let op = op.to_string();
+        let body = axum::body::to_bytes(Body::new(body), usize::MAX)
+            .await
+            .map_err(|_| ApiError::bad_request("an unreadable body"))?;
+        return Ok(cluster::rpc(couch, op, &parts.headers, body).await);
+    }
     let hot = node::hot(&couch);
     let limit = hot.max_request.unwrap_or(couch.config.max_http_request_size);
     let body = axum::body::to_bytes(Body::new(body), limit)

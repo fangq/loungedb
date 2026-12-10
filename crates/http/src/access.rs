@@ -135,6 +135,75 @@ impl lounge_db::Validator for Checked {
         }
         self.0.validate(new, old)
     }
+
+    /// Its parts, for the node of a shard to rebuild ([`validator_of`]).
+    fn wire(&self) -> Option<JValue> {
+        let v = &self.0;
+        let pair = |a: &str, b: JValue| JValue::Array(vec![s(a), b]);
+        Some(obj(vec![
+            ("kind", s("checked")),
+            ("db", s(&v.db)),
+            ("user", v.user.to_json(None)),
+            ("sec", v.sec_json.clone()),
+            (
+                "funcs",
+                JValue::Array(v.funcs.iter().map(|(id, src)| pair(id, s(src))).collect()),
+            ),
+            (
+                "selectors",
+                JValue::Array(v.selectors.iter().map(|(id, sel)| pair(id, sel.to_json())).collect()),
+            ),
+        ]))
+    }
+}
+
+/// A validator a write came with from another node ([`lounge_db::Validator::wire`]).
+pub fn validator_of(v: &JValue) -> Result<Box<dyn lounge_db::Validator>, lounge_db::Error> {
+    if matches!(v, JValue::Null) {
+        return Ok(Box::new(lounge_db::NoValidation));
+    }
+    let bad = || lounge_db::Error::Corrupt("a validator this node cannot rebuild".into());
+    if v.get("kind").and_then(JValue::as_str) != Some("checked") {
+        return Err(bad());
+    }
+    let pairs = |k: &str| -> Vec<(String, JValue)> {
+        v.get(k)
+            .and_then(JValue::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| match p.as_array() {
+                Some([id, x]) => Some((id.as_str()?.to_string(), x.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let user = v.get("user").ok_or_else(bad)?;
+    let user = lounge_auth::UserCtx {
+        name: user.get("name").and_then(JValue::as_str).map(String::from),
+        roles: user
+            .get("roles")
+            .and_then(JValue::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.as_str().map(String::from))
+            .collect(),
+    };
+    let sec_json = v.get("sec").cloned().unwrap_or(JValue::Null);
+    let selectors = pairs("selectors")
+        .into_iter()
+        .map(|(id, sel)| lounge_mango::Selector::parse(&sel).map(|s| (id, s)).map_err(|_| bad()))
+        .collect::<Result<_, _>>()?;
+    Ok(Box::new(Checked(DdocValidator {
+        funcs: pairs("funcs")
+            .into_iter()
+            .filter_map(|(id, src)| src.as_str().map(|t| (id, t.to_string())))
+            .collect(),
+        user,
+        security: Security::from_json(&sec_json),
+        sec_json,
+        db: v.get("db").and_then(JValue::as_str).unwrap_or_default().to_string(),
+        selectors,
+    })))
 }
 
 /// `update_docs` as this request: the `_users` rules first, then every validation function.

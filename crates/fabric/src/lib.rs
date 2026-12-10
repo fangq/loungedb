@@ -12,6 +12,12 @@
 //! - writes database settings (security, revs_limit, attachment compression) to every shard.
 //!
 //! With one shard it adds nothing: every call goes to that database as it is.
+//!
+//! A shard may be on another node ([`remote`]): it is called through an [`remote::Rpc`] with
+//! the same operations.
+
+pub mod remote;
+pub mod wire;
 
 use std::cmp::Ordering;
 
@@ -22,6 +28,8 @@ use lounge_db::{
 };
 use lounge_jvalue::{JValue, Object};
 use lounge_revtree::Rev;
+
+pub use remote::{Loopback, Remote, Rpc, Shard};
 
 /// The hash ranges of `q` shards, `[lo, hi]` inclusive, as `mem3_util:make_key_ranges/1`
 /// makes them: equal widths, the last one ending at `ffffffff`.
@@ -46,7 +54,7 @@ pub fn range_name((lo, hi): (u32, u32)) -> String {
 /// A database of one or more shards.
 pub struct Db {
     name: String,
-    shards: Vec<Database>,
+    shards: Vec<Shard>,
     ranges: Vec<(u32, u32)>,
 }
 
@@ -59,13 +67,18 @@ impl Db {
     pub fn single(db: Database) -> Db {
         Db {
             name: db.name().to_string(),
-            shards: vec![db],
+            shards: vec![Shard::Local(db)],
             ranges: ranges(1),
         }
     }
 
     /// A database of the given shards, in range order ([`ranges`] of their number).
     pub fn sharded(name: &str, shards: Vec<Database>) -> Result<Db, Error> {
+        Db::with_shards(name, shards.into_iter().map(Shard::Local).collect())
+    }
+
+    /// A database of the given shards (here or on other nodes), in range order.
+    pub fn with_shards(name: &str, shards: Vec<Shard>) -> Result<Db, Error> {
         if shards.is_empty() {
             return Err(invalid("a database needs at least one shard"));
         }
@@ -94,8 +107,18 @@ impl Db {
     }
 
     /// The shards, in range order.
-    pub fn shards(&self) -> &[Database] {
+    pub fn shards(&self) -> &[Shard] {
         &self.shards
+    }
+
+    /// The shards on this node.
+    pub fn local_shards(&self) -> impl Iterator<Item = &Database> {
+        self.shards.iter().filter_map(Shard::local)
+    }
+
+    /// Whether a shard is on another node (its changes come with no local notification).
+    pub fn has_remote(&self) -> bool {
+        self.shards.iter().any(|s| s.remote().is_some())
     }
 
     /// The hash ranges of the shards.
@@ -116,12 +139,12 @@ impl Db {
     }
 
     /// The shard of a document.
-    pub fn shard(&self, id: &str) -> &Database {
+    pub fn shard(&self, id: &str) -> &Shard {
         &self.shards[self.shard_index(id)]
     }
 
     /// The only shard, when there is one.
-    pub fn single_shard(&self) -> Option<&Database> {
+    pub fn single_shard(&self) -> Option<&Shard> {
         match self.shards.as_slice() {
             [d] => Some(d),
             _ => None,
@@ -281,14 +304,16 @@ impl Db {
         self.shards.iter().try_for_each(|d| d.set_revs_limit(limit))
     }
 
+    /// Which attachments this node's shards store gzip-encoded (each node applies its own
+    /// `[attachments]` settings to the shards it holds).
     pub fn set_att_compression(&self, c: AttCompression) {
-        for d in &self.shards {
+        for d in self.local_shards() {
             d.set_att_compression(c.clone());
         }
     }
 
     pub fn compact(&self) -> Result<(), Error> {
-        self.shards.iter().try_for_each(Database::compact)
+        self.shards.iter().try_for_each(Shard::compact)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -333,7 +358,7 @@ impl Db {
     }
 
     pub fn purge_seq(&self) -> Result<u64, Error> {
-        self.shards.iter().map(Database::purge_seq).sum()
+        self.shards.iter().map(Shard::purge_seq).sum()
     }
 
     /// Every shard's purges since `since` (of each), the shards' in turn.

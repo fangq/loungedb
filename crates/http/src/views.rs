@@ -247,7 +247,13 @@ pub fn cleanup(h: &DbHandle, req: &Req) -> ApiResult {
         }
     }
     for d in h.db.shards() {
-        lounge_views::cleanup_with(d, &live).map_err(view_error)?;
+        match d {
+            lounge_fabric::Shard::Local(d) => lounge_views::cleanup_with(d, &live).map_err(view_error)?,
+            lounge_fabric::Shard::Remote(r) => {
+                lounge_views::remote::remote_cleanup(r, &live).map_err(view_error)?;
+                0
+            }
+        };
     }
     Ok(json(202, &ok_with(vec![])))
 }

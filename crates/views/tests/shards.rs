@@ -3,10 +3,11 @@
 //! built-ins and JavaScript, grouped at every level).
 
 use lounge_db::{Doc, OpenOptions, UpdateOptions};
-use lounge_fabric::Db;
+use lounge_fabric::{Db, Loopback, Remote, Shard};
 use lounge_jvalue::JValue;
 use lounge_views::{result_json, ViewIndex, ViewQuery, ViewResult};
 use proptest::prelude::*;
+use std::sync::Arc;
 
 fn j(t: &str) -> JValue {
     serde_json::from_str::<serde_json::Value>(t).unwrap().into()
@@ -28,6 +29,36 @@ fn ddoc() -> ViewIndex {
     }"#);
     let JValue::Object(o) = d else { panic!() };
     ViewIndex::from_ddoc("_design/t", &o).unwrap().unwrap()
+}
+
+/// Four shards, the odd ones "remote": their documents and indexes reached through a
+/// loopback that sends every call and answer through bytes.
+fn mixed() -> Db {
+    let rpc = Arc::new(Loopback::default());
+    rpc.extra.lock().unwrap().push((
+        "view_".into(),
+        Arc::new(|d: &lounge_db::Database, op: &str, a: &JValue| lounge_views::remote::serve(d, op, a)),
+    ));
+    let shards = lounge_fabric::ranges(4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let d = lounge_db::Database::in_memory("v").unwrap();
+            if i % 2 == 1 {
+                let range = lounge_fabric::range_name(r);
+                rpc.hold("v", &range, Arc::new(d));
+                Shard::Remote(Remote {
+                    db: "v".into(),
+                    range,
+                    node: "n2".into(),
+                    rpc: rpc.clone(),
+                })
+            } else {
+                Shard::Local(d)
+            }
+        })
+        .collect();
+    Db::with_shards("v", shards).unwrap()
 }
 
 fn put(db: &Db, docs: &[(String, i64, i64, i64)]) {
@@ -237,19 +268,24 @@ proptest! {
         let docs: Vec<(String, i64, i64, i64)> = docs.into_iter().map(|(n, k, v, g)| (format!("d{n}"), k, v, g)).collect();
         let one = Db::in_memory("v", 1).unwrap();
         let four = Db::in_memory("v", 4).unwrap();
+        let remote = mixed();
         // in a few batches, the later ones updating documents
         for chunk in docs.chunks(15) {
             let mut seen = std::collections::HashSet::new();
             let chunk: Vec<_> = chunk.iter().filter(|d| seen.insert(d.0.clone())).cloned().collect();
             put(&one, &chunk);
             put(&four, &chunk);
+            put(&remote, &chunk);
         }
         // documents a view links to
         put(&one, &[("k1".into(), 0, 7, 9)]);
         put(&four, &[("k1".into(), 0, 7, 9)]);
+        put(&remote, &[("k1".into(), 0, 7, 9)]);
         let ix = ddoc();
         for (view, q) in queries() {
-            prop_assert_eq!(run(&ix, &one, view, &q), run(&ix, &four, view, &q), "{} {:?}", view, q);
+            let want = run(&ix, &one, view, &q);
+            prop_assert_eq!(&want, &run(&ix, &four, view, &q), "{} {:?}", view, q);
+            prop_assert_eq!(&want, &run(&ix, &remote, view, &q), "remote: {} {:?}", view, q);
         }
     }
 }

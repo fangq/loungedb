@@ -14,6 +14,7 @@ lounge-db.workspace = true
 lounge-js.workspace = true
 lounge-mango.workspace = true
 lounge-storage.workspace = true
+lounge-fabric.workspace = true
 lounge-revtree.workspace = true
 serde_json.workspace = true
 md-5 = "0.10"
@@ -21,7 +22,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-lounge-fabric.workspace = true
 
 [lints]
 workspace = true

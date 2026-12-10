@@ -154,6 +154,12 @@ impl Notifier {
         self.tx.send_modify(|_| {});
     }
 
+    /// Wakes the feeds without a new sequence (a write that came from another node: the
+    /// feeds read again).
+    pub fn poke(&self) {
+        self.tx.send_modify(|_| {});
+    }
+
     /// Whether [`Notifier::close`] was called.
     pub fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::Acquire)

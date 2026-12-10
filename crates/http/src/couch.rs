@@ -119,6 +119,8 @@ pub struct Couch {
     pub(crate) stats: crate::stats::Stats,
     /// The shard map (`_dbs`), opened on first use.
     pub(crate) shard_dbs: std::sync::OnceLock<Database>,
+    /// The clients of the other nodes of the cluster.
+    pub(crate) rpcs: Mutex<HashMap<String, Arc<dyn lounge_fabric::Rpc>>>,
     started: std::time::Instant,
 }
 
@@ -185,6 +187,7 @@ impl Couch {
             db_events: Default::default(),
             stats: Default::default(),
             shard_dbs: Default::default(),
+            rpcs: Default::default(),
             started: std::time::Instant::now(),
         };
         // kept in the data directory, so they survive restarts
@@ -286,7 +289,12 @@ impl Couch {
     }
 
     fn handle(&self, name: &str, db: lounge_fabric::Db) -> Result<Arc<DbHandle>, ApiError> {
-        let seq = db.info()?.update_seq;
+        // the feeds' starting point, from this node's shards: opening a database asks no other
+        // node (one might be waiting on this node: it is announcing the database)
+        let mut seq = 0;
+        for d in db.local_shards() {
+            seq += d.info()?.update_seq;
+        }
         Ok(Arc::new(DbHandle {
             db,
             notifier: Notifier::new(seq),
@@ -359,9 +367,19 @@ impl Couch {
             let map = crate::shardmap::ShardMap {
                 q,
                 suffix: format!(".{secs}"),
+                // over the cluster's nodes, in turn (all here on a node of its own)
+                placement: self.placement(q),
             };
             let db = self.open_shards(name, &map)?;
             self.put_shard_map(name, &map)?;
+            // the other nodes make their shards before anything is written to them
+            if let Err(e) = self.announce_db(name, &map) {
+                let _ = self.announce_delete(name);
+                drop(db);
+                let _ = self.remove_shards(name, &map);
+                let _ = self.remove_shard_map(name);
+                return Err(e);
+            }
             db
         } else {
             lounge_fabric::Db::single(match self.path_of(name) {
@@ -396,7 +414,14 @@ impl Couch {
     }
 
     pub fn delete_db(&self, name: &str) -> Result<(), ApiError> {
+        // a database over several nodes goes on every node
+        let spread = self
+            .shard_map(name)?
+            .is_some_and(|m| m.placement.iter().any(|n| n != &self.config.node_name));
         let r = self.delete_db_inner(name);
+        if r.is_ok() && spread {
+            self.announce_delete(name)?;
+        }
         // the authentication database's watcher starts over when the db it watched goes
         // (chttpd_auth_cache), making sure the current one has _design/_auth
         if r.is_ok() && self.is_users_db(name) && name != self.users_db() {
@@ -407,6 +432,27 @@ impl Couch {
         r
     }
 
+    /// A database made on another node of the cluster: its map recorded, this node's shards
+    /// made and opened.
+    pub(crate) fn adopt_db(&self, name: &str, map: &crate::shardmap::ShardMap) -> Result<(), ApiError> {
+        let mut dbs = self.lock();
+        if dbs.contains_key(name) {
+            return Ok(());
+        }
+        let db = self.open_shards(name, map)?;
+        self.put_shard_map(name, map)?;
+        let h = self.handle(name, db)?;
+        dbs.insert(name.into(), h);
+        drop(dbs);
+        self.db_event("created", name);
+        Ok(())
+    }
+
+    /// Deletes a database on this node only (another node of the cluster asks).
+    pub(crate) fn delete_db_here(&self, name: &str) -> Result<(), ApiError> {
+        self.delete_db_inner(name)
+    }
+
     fn delete_db_inner(&self, name: &str) -> Result<(), ApiError> {
         let mut dbs = self.lock();
         let open = dbs.remove(name);
@@ -414,7 +460,7 @@ impl Couch {
         // its feeds end with it, and its indexes
         if let Some(h) = &open {
             h.notifier.close();
-            for d in h.db.shards() {
+            for d in h.db.local_shards() {
                 lounge_views::files::forget(d.instance(), None, false);
             }
         }
@@ -484,7 +530,7 @@ impl Couch {
                 .shard_paths(name, &map)
                 .unwrap_or_default()
                 .iter()
-                .map(|p| size(p))
+                .map(|(_, p)| size(p))
                 .sum(),
             _ => 0,
         }

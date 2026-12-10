@@ -25,10 +25,22 @@ pub struct ShardMap {
     pub q: usize,
     /// Ends the shard file names: `.<creation seconds>`.
     pub suffix: String,
+    /// The node holding each range, in range order (all this node's on one node).
+    pub placement: Vec<String>,
 }
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(500, "internal_server_error", e.to_string())
+}
+
+impl ShardMap {
+    /// The node of range `i` (this one when the map names none).
+    pub fn node_of<'a>(&'a self, i: usize, me: &'a str) -> &'a str {
+        match self.placement.get(i).map(String::as_str) {
+            Some(n) if !n.is_empty() => n,
+            _ => me,
+        }
+    }
 }
 
 impl Couch {
@@ -52,33 +64,52 @@ impl Couch {
             Err(lounge_db::Error::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let q = doc
+        // by_range in range order: each range's node (the first: one copy each)
+        let mut by_range: Vec<(String, String)> = doc
             .body
             .get("by_range")
             .and_then(JValue::as_object)
-            .map_or(0, |o| o.len());
+            .map(|o| {
+                o.iter()
+                    .map(|(r, nodes)| {
+                        let node = nodes
+                            .as_array()
+                            .and_then(|n| n.first())
+                            .and_then(JValue::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        (r.to_string(), node)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        by_range.sort();
+        let q = by_range.len();
         let suffix = doc
             .body
             .get("shard_suffix")
             .and_then(JValue::as_str)
             .unwrap_or_default()
             .to_string();
-        Ok((q > 0).then_some(ShardMap { q, suffix }))
+        let placement = by_range.into_iter().map(|(_, n)| n).collect();
+        Ok((q > 0).then_some(ShardMap { q, suffix, placement }))
     }
 
     /// Records a new database of several shards.
     pub(crate) fn put_shard_map(&self, name: &str, map: &ShardMap) -> Result<(), ApiError> {
         let Some(d) = self.dbs_db()? else { return Ok(()) };
-        let node = JValue::Str(self.config.node_name.as_str().into());
         let mut by_range = Object::new();
-        let mut ranges = Vec::new();
-        for r in lounge_fabric::ranges(map.q) {
+        let mut by_node: std::collections::BTreeMap<String, Vec<JValue>> = Default::default();
+        for (i, r) in lounge_fabric::ranges(map.q).into_iter().enumerate() {
             let n = lounge_fabric::range_name(r);
-            by_range.insert(n.as_str().into(), JValue::Array(vec![node.clone()]));
-            ranges.push(JValue::Str(n.into()));
+            let node = map.node_of(i, &self.config.node_name).to_string();
+            by_range.insert(
+                n.as_str().into(),
+                JValue::Array(vec![JValue::Str(node.as_str().into())]),
+            );
+            by_node.entry(node).or_default().push(JValue::Str(n.into()));
         }
-        let mut by_node = Object::new();
-        by_node.insert(self.config.node_name.as_str().into(), JValue::Array(ranges));
+        let by_node: Object = by_node.into_iter().map(|(k, v)| (k.into(), JValue::Array(v))).collect();
         let mut body = Object::new();
         body.insert("shard_suffix".into(), JValue::Str(map.suffix.as_str().into()));
         body.insert("by_range".into(), JValue::Object(by_range));
@@ -132,45 +163,70 @@ impl Couch {
             .collect())
     }
 
-    /// The files of a database's shards, in range order.
-    pub(crate) fn shard_paths(&self, name: &str, map: &ShardMap) -> Option<Vec<PathBuf>> {
+    /// The files of this node's shards of a database, with their range numbers.
+    pub(crate) fn shard_paths(&self, name: &str, map: &ShardMap) -> Option<Vec<(usize, PathBuf)>> {
         let dir = self.config.data_dir.as_ref()?;
         let file = crate::couch::file_name(name);
         let stem = file.strip_suffix(".redb").unwrap_or(&file);
         Some(
             lounge_fabric::ranges(map.q)
                 .into_iter()
-                .map(|r| {
-                    dir.join("shards")
-                        .join(lounge_fabric::range_name(r))
-                        .join(format!("{stem}{}.redb", map.suffix))
+                .enumerate()
+                .filter(|(i, _)| map.node_of(*i, &self.config.node_name) == self.config.node_name)
+                .map(|(i, r)| {
+                    (
+                        i,
+                        dir.join("shards")
+                            .join(lounge_fabric::range_name(r))
+                            .join(format!("{stem}{}.redb", map.suffix)),
+                    )
                 })
                 .collect(),
         )
     }
 
-    /// Opens (or creates) the shards of a database.
+    /// Opens (or creates) the shards of a database: this node's files, and the others'
+    /// shards through their nodes.
     pub(crate) fn open_shards(&self, name: &str, map: &ShardMap) -> Result<lounge_fabric::Db, ApiError> {
-        let shards = match self.shard_paths(name, map) {
-            Some(paths) => paths
-                .iter()
-                .map(|p| {
+        let mut local: std::collections::HashMap<usize, Database> = Default::default();
+        match self.shard_paths(name, map) {
+            Some(paths) => {
+                for (i, p) in paths {
                     if let Some(dir) = p.parent() {
                         std::fs::create_dir_all(dir).map_err(internal)?;
                     }
-                    Database::open(name, p).map_err(ApiError::from)
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            None => (0..map.q)
-                .map(|_| Database::in_memory(name).map_err(ApiError::from))
-                .collect::<Result<Vec<_>, _>>()?,
-        };
-        Ok(lounge_fabric::Db::sharded(name, shards)?)
+                    local.insert(i, Database::open(name, &p)?);
+                }
+            }
+            None => {
+                for i in 0..map.q {
+                    if map.node_of(i, &self.config.node_name) == self.config.node_name {
+                        local.insert(i, Database::in_memory(name)?);
+                    }
+                }
+            }
+        }
+        let mut shards = Vec::with_capacity(map.q);
+        for (i, r) in lounge_fabric::ranges(map.q).into_iter().enumerate() {
+            shards.push(match local.remove(&i) {
+                Some(d) => lounge_fabric::Shard::Local(d),
+                None => {
+                    let node = map.node_of(i, &self.config.node_name).to_string();
+                    lounge_fabric::Shard::Remote(lounge_fabric::Remote {
+                        db: name.into(),
+                        range: lounge_fabric::range_name(r),
+                        rpc: self.rpc_for(&node)?,
+                        node,
+                    })
+                }
+            });
+        }
+        Ok(lounge_fabric::Db::with_shards(name, shards)?)
     }
 
     /// Removes a database's shard files (and their indexes).
     pub(crate) fn remove_shards(&self, name: &str, map: &ShardMap) -> Result<(), ApiError> {
-        for p in self.shard_paths(name, map).unwrap_or_default() {
+        for (_, p) in self.shard_paths(name, map).unwrap_or_default() {
             lounge_views::files::forget(0, Some(&p), true);
             match std::fs::remove_file(&p) {
                 Ok(()) => {}

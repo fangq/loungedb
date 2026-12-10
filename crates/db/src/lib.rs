@@ -52,6 +52,9 @@ pub enum Error {
     Corrupt(String),
     #[error("{0}")]
     Storage(std::sync::Arc<lounge_storage::Error>),
+    /// The node holding a shard did not answer (a database of shards on several nodes).
+    #[error("unavailable: {0}")]
+    Unavailable(String),
 }
 
 impl From<lounge_storage::Error> for Error {
@@ -84,6 +87,28 @@ impl Error {
             Error::NotFound(_) => "not_found",
             Error::Aborted => "aborted",
             Error::Corrupt(_) | Error::Storage(_) => "internal_server_error",
+            Error::Unavailable(_) => "unavailable",
+        }
+    }
+
+    /// The error of a name and a reason, as [`Error::error`] and [`Error::reason`] give them
+    /// (an error sent by another node).
+    pub fn from_parts(error: &str, reason: &str) -> Error {
+        let r = reason.to_string();
+        match error {
+            "bad_request" if reason == "Invalid rev format" => Error::InvalidRev,
+            "bad_request" => Error::BadRequest(r),
+            "illegal_docid" => Error::IllegalDocId(r),
+            "doc_validation" => Error::DocValidation(r),
+            "invalid_design_doc" => Error::InvalidDesignDoc(r),
+            "conflict" => Error::Conflict,
+            "forbidden" => Error::Forbidden(r),
+            "unauthorized" => Error::Unauthorized(r),
+            "missing_stub" => Error::MissingStub(r),
+            "not_found" => Error::NotFound(if reason == "deleted" { "deleted" } else { "missing" }),
+            "aborted" => Error::Aborted,
+            "unavailable" => Error::Unavailable(r),
+            _ => Error::Corrupt(r),
         }
     }
 
@@ -103,12 +128,13 @@ impl Error {
             Error::NotFound(r) => (*r).into(),
             Error::Aborted => "Aborted".into(),
             Error::Storage(e) => e.to_string(),
+            Error::Unavailable(m) => m.clone(),
         }
     }
 
     /// An error about one document (reported in its result), not one of the database.
     pub fn is_document_error(&self) -> bool {
-        !matches!(self, Error::Corrupt(_) | Error::Storage(_))
+        !matches!(self, Error::Corrupt(_) | Error::Storage(_) | Error::Unavailable(_))
     }
 
     /// The HTTP status.
@@ -126,6 +152,7 @@ impl Error {
             Error::NotFound(_) => 404,
             Error::Aborted => 417,
             Error::Corrupt(_) | Error::Storage(_) => 500,
+            Error::Unavailable(_) => 503,
         }
     }
 }
