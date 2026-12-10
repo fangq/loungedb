@@ -3,6 +3,7 @@
 //! update sequences, and reads of any stored revision.
 
 pub mod atts;
+mod batch;
 mod db;
 pub mod doc;
 pub mod info;

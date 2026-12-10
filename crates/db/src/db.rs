@@ -248,6 +248,8 @@ pub struct Database {
     /// Blobs stored ahead of the document that will refer to them (a region write stores its
     /// tiles, then the new revision), and when: compaction leaves them alone for a while.
     pub(crate) fresh_blobs: std::sync::Mutex<HashMap<lounge_blobstore::BlobId, std::time::Instant>>,
+    /// Concurrent updates, grouped into one commit.
+    batch: crate::batch::Batcher,
 }
 
 pub(crate) fn u64_be(b: Option<Vec<u8>>) -> u64 {
@@ -351,6 +353,7 @@ impl Database {
             att_compression: RwLock::new(Default::default()),
             design_gen: std::sync::atomic::AtomicU64::new(0),
             fresh_blobs: Default::default(),
+            batch: Default::default(),
         })
     }
 
@@ -482,9 +485,27 @@ impl Database {
         opts: UpdateOptions,
         v: &dyn Validator,
     ) -> Result<Vec<Result<Rev, Error>>, Error> {
+        // concurrent calls share a transaction and its commit
+        let (results, design) = self
+            .batch
+            .run(|| Ok(self.store().write()?), |txn| self.apply_docs(txn, docs, opts, v))?;
+        if design {
+            self.design_changed();
+        }
+        Ok(results)
+    }
+
+    /// Applies documents to a write transaction (not committing it): the results, and whether
+    /// a design document changed.
+    fn apply_docs(
+        &self,
+        txn: &lounge_storage::WriteTxn,
+        docs: Vec<Doc>,
+        opts: UpdateOptions,
+        v: &dyn Validator,
+    ) -> Result<(Vec<Result<Rev, Error>>, bool), Error> {
         let n = docs.len();
         let mut results: Vec<Option<Result<Rev, Error>>> = vec![None; n];
-        let txn = self.store().write()?;
         // the tables opened once for the whole batch
         let mut w = txn.writer();
         let revs_limit = w
@@ -543,9 +564,11 @@ impl Database {
             old_infos.insert(id.clone(), old.unwrap_or_else(|| FullDocInfo::new(id)));
         }
         if opts.all_or_nothing && results.iter().any(|r| matches!(r, Some(Err(_)))) {
-            drop(w);
-            drop(txn);
-            return Ok(results.into_iter().map(|r| r.unwrap_or(Err(Error::Aborted))).collect());
+            // nothing written but attachments no document refers to (compaction removes them)
+            return Ok((
+                results.into_iter().map(|r| r.unwrap_or(Err(Error::Aborted))).collect(),
+                false,
+            ));
         }
 
         // merge, in order, each id once
@@ -704,15 +727,13 @@ impl Database {
             w.put(META, STALE, &(was + stale).to_be_bytes())?;
         }
         w.put(META, DOC_DEL_COUNT, &docs_deleted.to_be_bytes())?;
-        drop(w);
-        txn.commit()?;
-        if design {
-            self.design_changed();
-        }
-        Ok(results
-            .into_iter()
-            .map(|r| r.expect("every document has a result"))
-            .collect())
+        Ok((
+            results
+                .into_iter()
+                .map(|r| r.expect("every document has a result"))
+                .collect(),
+            design,
+        ))
     }
 
     // ---- reads ------------------------------------------------------------------------------
