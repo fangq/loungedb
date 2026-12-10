@@ -53,6 +53,7 @@ fn texts_match_values() {
     );
     update(&db, r#"{"_id":"empty"}"#, true);
     let mut r = update(&db, r#"{"_id":"long","v":0}"#, true);
+    let long_first = r.clone();
     for v in 1..6 {
         r = update(&db, &format!(r#"{{"_id":"long","_rev":"{r}","v":{v}}}"#), true);
     }
@@ -81,8 +82,19 @@ fn texts_match_values() {
     );
     update(&db, &zip, true);
     let ids = ["plain", "empty", "long", "gone", "c", "att", "nd", "zip", "nope"];
+    // each document's last revision (deleted or not), read alone: the path read without the tree
+    let lasts: Vec<Option<Rev>> = ids
+        .iter()
+        .map(|id| match *id {
+            "gone" => Some(del.clone()),
+            _ => db
+                .open_doc(id, &OpenOptions::default())
+                .ok()
+                .and_then(|d| d.get("_rev").and_then(JValue::as_str).map(|r| Rev::parse(r).unwrap())),
+        })
+        .collect();
     for o in options() {
-        for id in ids {
+        for (n, id) in ids.into_iter().enumerate() {
             let mut revs = vec![None];
             if id == "gone" {
                 revs.push(Some(del.clone()));
@@ -104,7 +116,16 @@ fn texts_match_values() {
                     false,
                 ),
                 (OpenRevs::Revs(vec![Rev::parse("1-bbbb").unwrap()]), true),
-            ] {
+            ]
+            .into_iter()
+            .chain(lasts[n].iter().flat_map(|l| {
+                [
+                    (OpenRevs::Revs(vec![l.clone()]), false),
+                    (OpenRevs::Revs(vec![l.clone()]), true),
+                ]
+            }))
+            .chain((id == "long").then(|| (OpenRevs::Revs(vec![long_first.clone()]), true)))
+            {
                 let by_value: Vec<Result<String, Rev>> = db
                     .open_revs(id, &which, latest, &o)
                     .unwrap()
@@ -117,7 +138,17 @@ fn texts_match_values() {
                     .into_iter()
                     .map(|r| r.map(|t| String::from_utf8(t).unwrap()))
                     .collect();
-                assert_eq!(by_text, by_value, "{id} {o:?}");
+                assert_eq!(by_text, by_value, "{id} {which:?} {o:?}");
+                // and in a batch
+                let batch = db
+                    .open_revs_texts(&[(id.to_string(), which.clone())], latest, &o)
+                    .unwrap()
+                    .remove(0);
+                let batch: Vec<Result<String, Rev>> = batch
+                    .into_iter()
+                    .map(|r| r.map(|t| String::from_utf8(t).unwrap()))
+                    .collect();
+                assert_eq!(batch, by_value, "{id} {which:?} {o:?} batch");
             }
         }
     }

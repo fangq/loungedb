@@ -272,6 +272,17 @@ impl Db {
     }
 
     /// [`Db::revs_diff`] for many documents: one call per shard.
+    /// [`Db::open_revs_text`] for many documents: one call per shard, the answers in the
+    /// list's order.
+    pub fn open_revs_texts(
+        &self,
+        list: &[(String, OpenRevs)],
+        latest: bool,
+        o: &OpenOptions,
+    ) -> Result<Vec<Vec<Result<Vec<u8>, Rev>>>, Error> {
+        self.by_shard(list, |i| &i.0, |r, items| r.open_revs_texts(items, latest, o))
+    }
+
     pub fn revs_diffs(&self, list: &[(String, Vec<Rev>)]) -> Result<Vec<RevsDiff>, Error> {
         self.by_shard(list, |i| &i.0, |r, items| r.revs_diffs(items))
     }

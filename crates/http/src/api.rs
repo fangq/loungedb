@@ -1312,6 +1312,11 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
     let latest = req.flag_or("latest", false)?;
     let mut results = Vec::with_capacity(docs.len());
     let mut texts: Vec<(Option<String>, Vec<Found>)> = Vec::with_capacity(docs.len());
+    // the winners asked for as JSON with the common options: read together, below, in one
+    // snapshot per shard (their places in `texts` hold an empty list until then)
+    let mut winners: Vec<(usize, (String, Option<Rev>))> = Vec::new();
+    // and the revisions asked for as JSON, the same way
+    let mut revisions: Vec<(usize, (String, OpenRevs))> = Vec::new();
     for d in docs {
         let id = d.get("id").and_then(JValue::as_str);
         let rev = d.get("rev").and_then(JValue::as_str);
@@ -1345,6 +1350,21 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
         };
         // JSON: each document's text as read; BJData: the values
         let as_text = !o.binary;
+        if as_text && o.atts_since.is_none() {
+            match rev.map(Rev::parse) {
+                None => winners.push((texts.len(), (id.to_string(), None))),
+                Some(Ok(rev)) => revisions.push((texts.len(), (id.to_string(), OpenRevs::Revs(vec![rev])))),
+                Some(Err(_)) => {
+                    texts.push((
+                        Some(id.to_string()),
+                        vec![Found::Value(err(id, rev, "bad_request", "Invalid rev format"))],
+                    ));
+                    continue;
+                }
+            }
+            texts.push((Some(id.to_string()), Vec::new()));
+            continue;
+        }
         let found: Vec<Found> = match rev {
             None if as_text => match h.db.open_doc_text(id, o) {
                 Ok(t) => vec![Found::Text(t.json)],
@@ -1379,6 +1399,43 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
             },
         };
         texts.push((Some(id.to_string()), found));
+    }
+    if !winners.is_empty() {
+        let list: Vec<(String, Option<Rev>)> = winners.iter().map(|(_, l)| l.clone()).collect();
+        for ((at, (id, _)), got) in winners.into_iter().zip(h.db.open_docs_text(&list, &base)?) {
+            texts[at].1.push(match got {
+                Ok(t) => Found::Text(t),
+                Err(e) => Found::Value(obj(vec![(
+                    "error",
+                    obj(vec![
+                        ("id", s(&id)),
+                        ("rev", JValue::Null),
+                        ("error", s(e.error())),
+                        ("reason", s(e.reason())),
+                    ]),
+                )])),
+            });
+        }
+    }
+    if !revisions.is_empty() {
+        let list: Vec<(String, OpenRevs)> = revisions.iter().map(|(_, l)| l.clone()).collect();
+        for ((at, (id, _)), got) in revisions.into_iter().zip(h.db.open_revs_texts(&list, latest, &base)?) {
+            texts[at].1 = got
+                .into_iter()
+                .map(|x| match x {
+                    Ok(t) => Found::Text(t),
+                    Err(missing) => Found::Value(obj(vec![(
+                        "error",
+                        obj(vec![
+                            ("id", s(&id)),
+                            ("rev", s(missing.to_string())),
+                            ("error", s("not_found")),
+                            ("reason", s("missing")),
+                        ]),
+                    )])),
+                })
+                .collect();
+        }
     }
     if req.wants_bjdata() {
         for (id, found) in texts {

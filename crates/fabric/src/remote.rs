@@ -194,6 +194,21 @@ impl Shard {
         }
     }
 
+    pub fn open_revs_texts(
+        &self,
+        list: &[(String, OpenRevs)],
+        latest: bool,
+        o: &OpenOptions,
+    ) -> R<Vec<Vec<Result<Vec<u8>, Rev>>>> {
+        match self {
+            Shard::Local(d) => d.open_revs_texts(list, latest, o),
+            Shard::Remote(_) => list
+                .iter()
+                .map(|(id, which)| self.open_revs_text(id, which, latest, o))
+                .collect(),
+        }
+    }
+
     pub fn open_revs(&self, id: &str, which: &OpenRevs, latest: bool, o: &OpenOptions) -> R<Vec<Result<Object, Rev>>> {
         match self {
             Shard::Local(d) => d.open_revs(id, which, latest, o),

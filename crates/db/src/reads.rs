@@ -5,7 +5,7 @@ use std::ops::Bound;
 
 use lounge_jvalue::{JValue, Object};
 use lounge_revtree::keytree;
-use lounge_revtree::Rev;
+use lounge_revtree::{Rev, RevId};
 use lounge_storage::Reader;
 
 use crate::atts::{AttData, StoredAtt, StoredBody};
@@ -569,36 +569,20 @@ impl Database {
         o: &OpenOptions,
     ) -> Result<Vec<Result<Vec<u8>, Rev>>, Error> {
         let r = self.store().read()?;
-        let Some(info) = load_info(&r, id)? else {
-            return Ok(match which {
-                OpenRevs::All => Vec::new(),
-                OpenRevs::Revs(revs) => revs.iter().cloned().map(Err).collect(),
-            });
-        };
-        let (found, missing) = match which {
-            OpenRevs::All => (keytree::get_all_leafs(&info.tree), Vec::new()),
-            OpenRevs::Revs(revs) => {
-                let keys: Vec<_> = revs.iter().map(|r| (r.pos, r.id.clone())).collect();
-                if latest {
-                    keytree::get_key_leafs(&info.tree, &keys)
-                } else {
-                    keytree::get(&info.tree, &keys)
-                }
-            }
-        };
-        let mut out = Vec::new();
-        for (value, (pos, path)) in found {
-            let rev = Rev::new(pos, path[0].clone());
-            match value {
-                RevValue::Missing => out.push(Err(rev)),
-                RevValue::Leaf(_) => match crate::db::rev_text(&r, &info, &rev, o)? {
-                    Some(t) => out.push(Ok(t)),
-                    None => out.push(Err(rev)),
-                },
-            }
-        }
-        out.extend(missing.into_iter().map(|(pos, id)| Err(Rev::new(pos, id))));
-        Ok(out)
+        open_revs_text_in(&r, id, which, latest, o)
+    }
+
+    /// [`Database::open_revs_text`] for many documents, in one snapshot.
+    pub fn open_revs_texts(
+        &self,
+        list: &[(String, OpenRevs)],
+        latest: bool,
+        o: &OpenOptions,
+    ) -> Result<Vec<Vec<Result<Vec<u8>, Rev>>>, Error> {
+        let r = self.store().read()?;
+        list.iter()
+            .map(|(id, which)| open_revs_text_in(&r, id, which, latest, o))
+            .collect()
     }
 
     /// `_revs_diff` for one document: which of `revs` are not in its tree, and its leaves
@@ -663,4 +647,62 @@ fn id_bounds<'a>(
     } else {
         (lo_hi(start, true), lo_hi(end.map(|e| e.0), end_inc))
     }
+}
+
+/// [`Database::open_revs_text`] in a snapshot.
+fn open_revs_text_in(
+    r: &(impl Reader + ?Sized),
+    id: &str,
+    which: &OpenRevs,
+    latest: bool,
+    o: &OpenOptions,
+) -> Result<Vec<Result<Vec<u8>, Rev>>, Error> {
+    let Some(b) = r.get(BY_ID, id.as_bytes())? else {
+        return Ok(match which {
+            OpenRevs::All => Vec::new(),
+            OpenRevs::Revs(revs) => revs.iter().cloned().map(Err).collect(),
+        });
+    };
+    // one revision asked for, the last of a tree of one path, with nothing that needs
+    // more than that path: the tree is not built
+    if let OpenRevs::Revs(revs) = which {
+        if let [want] = revs.as_slice() {
+            if !o.revs_info && !o.local_seq && !o.binary {
+                if let Some((last, Some(deleted), ids)) = FullDocInfo::peek_path(&b)? {
+                    if last == *want {
+                        let mut it = ids.iter();
+                        let path: Option<&mut dyn Iterator<Item = &RevId>> = if o.revs { Some(&mut it) } else { None };
+                        if let Some(t) = crate::db::body_text(r, id, &last, deleted, path)? {
+                            return Ok(vec![Ok(t)]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let info = FullDocInfo::decode(id, &b)?;
+    let (found, missing) = match which {
+        OpenRevs::All => (keytree::get_all_leafs(&info.tree), Vec::new()),
+        OpenRevs::Revs(revs) => {
+            let keys: Vec<_> = revs.iter().map(|r| (r.pos, r.id.clone())).collect();
+            if latest {
+                keytree::get_key_leafs(&info.tree, &keys)
+            } else {
+                keytree::get(&info.tree, &keys)
+            }
+        }
+    };
+    let mut out = Vec::new();
+    for (value, (pos, path)) in found {
+        let rev = Rev::new(pos, path[0].clone());
+        match value {
+            RevValue::Missing => out.push(Err(rev)),
+            RevValue::Leaf(_) => match crate::db::rev_text(r, &info, &rev, o)? {
+                Some(t) => out.push(Ok(t)),
+                None => out.push(Err(rev)),
+            },
+        }
+    }
+    out.extend(missing.into_iter().map(|(pos, id)| Err(Rev::new(pos, id))));
+    Ok(out)
 }

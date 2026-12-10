@@ -156,6 +156,19 @@ impl FullDocInfo {
     /// [`FullDocInfo::peek_winner`], with whether its body is stored: `Some(deleted)` for
     /// a leaf, None for a revision known only by its id.
     pub fn peek_last(b: &[u8]) -> Result<Option<(Rev, Option<bool>)>, Error> {
+        Self::walk_path(b, &mut |_| {})
+    }
+
+    /// [`FullDocInfo::peek_last`], with the path's revision ids, newest first.
+    pub fn peek_path(b: &[u8]) -> Result<Option<(Rev, Option<bool>, Vec<RevId>)>, Error> {
+        let mut ids = Vec::new();
+        let last = Self::walk_path(b, &mut |k| ids.push(RevId::from_bytes(k)))?;
+        ids.reverse();
+        Ok(last.map(|(rev, deleted)| (rev, deleted, ids)))
+    }
+
+    /// Walks a tree of one unbranched path, root first, calling `f` with each revision id.
+    fn walk_path(b: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<Option<(Rev, Option<bool>)>, Error> {
         let mut r = ByteReader { b, at: 0 };
         if r.byte()? != 1 {
             return Err(Error::Corrupt("unknown doc info version".into()));
@@ -171,6 +184,7 @@ impl FullDocInfo {
             let start = r.at;
             r.bytes(len)?;
             let key = start..start + len;
+            f(&b[key.clone()]);
             let deleted = match r.byte()? {
                 0 => None,
                 t @ (1 | 2) => {
@@ -329,6 +343,11 @@ mod tests {
             info(vec![path(4, &["a", "b", "c"], true)]),
         ] {
             assert_eq!(FullDocInfo::peek_winner(&one.encode()).unwrap(), one.winner());
+            // the path, newest first, as the tree gives it
+            let (rev, _, ids) = FullDocInfo::peek_path(&one.encode()).unwrap().unwrap();
+            let (found, _) = keytree::get_full_key_paths(&one.tree, &[(rev.pos, rev.id.clone())]);
+            let want: Vec<RevId> = found[0].1.iter().map(|(k, _)| k.clone()).collect();
+            assert_eq!(ids, want);
         }
         // branches and several trees are left to the full decoding
         let mut branched = path(1, &["a", "b"], false);

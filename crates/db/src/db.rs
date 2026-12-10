@@ -776,16 +776,17 @@ fn doc_text(r: &(impl Reader + ?Sized), info: &FullDocInfo, rev: &Rev, revs: boo
     let RevValue::Leaf(leaf) = &path[0].1 else {
         return Ok(None);
     };
-    body_text(r, &info.id, rev, leaf.deleted, revs.then_some(&path[..]))
+    let mut ids = path.iter().map(|(k, _)| k);
+    body_text(r, &info.id, rev, leaf.deleted, if revs { Some(&mut ids) } else { None })
 }
 
 /// [`doc_text`] of a leaf: its revisions listed (as `_revisions`) when `path` is given.
-fn body_text(
+pub(crate) fn body_text(
     r: &(impl Reader + ?Sized),
     id: &str,
     rev: &Rev,
     deleted: bool,
-    path: Option<&[(RevId, RevValue)]>,
+    path: Option<&mut dyn Iterator<Item = &RevId>>,
 ) -> Result<Option<Vec<u8>>, Error> {
     let Some(bytes) = r.get(BODIES, &body_key(id, rev))? else {
         return Ok(None);
@@ -815,7 +816,7 @@ fn body_text(
         // as doc_json lists them: no more than revs_limit
         let limit = r.get(META, REVS_LIMIT)?.map_or(DEFAULT_REVS_LIMIT, |v| u64_be(Some(v))) as usize;
         let _ = write!(Utf8Out(&mut out), ",\"_revisions\":{{\"start\":{},\"ids\":[", rev.pos);
-        for (i, (rid, _)) in path.iter().take(limit).enumerate() {
+        for (i, rid) in path.take(limit).enumerate() {
             if i > 0 {
                 out.push(b',');
             }

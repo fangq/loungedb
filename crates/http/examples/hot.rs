@@ -2,7 +2,8 @@
 //!
 //!   cargo run --release -p lounge-http --example hot -- <op> [docs] [iterations]
 //!
-//! ops: get, all_docs, all_docs_docs, view, reduce, find, find_scan, changes, bulk, put, jpath
+//! ops: get, all_docs, all_docs_docs, view, reduce, find, find_scan, changes, bulk, put, jpath,
+//! bulk_get, bulk_get_rev, revs_diff
 
 use std::time::Instant;
 
@@ -92,6 +93,20 @@ async fn main() {
         Some(json!({"selector": {"type": "scan", "age": 7}})),
     )
     .await;
+    // the revisions, for the ops that name them
+    let revs: Vec<String> = if op == "bulk_get_rev" {
+        let b = call(&app, "GET", "/db/_all_docs?limit=1000000", None).await;
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["id"].as_str().unwrap().starts_with("doc"))
+            .map(|r| r["value"]["rev"].as_str().unwrap().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let t = Instant::now();
     for i in 0..iters {
         let k = (i * 7919) % n;
@@ -165,6 +180,15 @@ async fn main() {
                     .map(|j| json!({"id": format!("doc{:08}", (k + j) % n)}))
                     .collect();
                 drop(call(&app, "POST", "/db/_bulk_get?revs=true", Some(json!({ "docs": docs }))).await)
+            }
+            "bulk_get_rev" => {
+                let docs: Vec<Value> = (0..100)
+                    .map(|j| json!({"id": format!("doc{:08}", (k + j) % n), "rev": revs[(k + j) % n]}))
+                    .collect();
+                let b = call(&app, "POST", "/db/_bulk_get?revs=true", Some(json!({ "docs": docs }))).await;
+                if i == 0 {
+                    assert!(!String::from_utf8_lossy(&b).contains("not_found"));
+                }
             }
             "revs_diff" => {
                 let mut body = serde_json::Map::new();
