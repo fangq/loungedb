@@ -1410,3 +1410,169 @@ async fn index_files() {
     assert_eq!(t.ok("GET", "/ix/_design/foo/_view/v", None).await["total_rows"], 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Update functions: JSON query parameters, odd response values and bad responses.
+#[tokio::test]
+async fn update_function_edges() {
+    let t = T::new();
+    t.ok("PUT", "/ue", None).await;
+    let ddoc = json!({
+        "_id": "_design/e",
+        "updates": {
+            "q": "function(doc, req) { return [null, {json: [req.query.key, req.query.startkey, req.query.descending, req.query.other, req.query.endkey]}]; }",
+            "num": "function(doc, req) { return [null, {body: 5, headers: {'X-N': 7}}]; }",
+            "junk": "function(doc, req) { return [null, {nope: 1}]; }",
+            "badcode": "function(doc, req) { return [null, {code: 9999}]; }",
+            "b64": "function(doc, req) { return [null, {base64: '***'}]; }",
+            "thrown": "function(doc, req) { throw(['error', 'not_found', 'no such thing']); }",
+            "obj": "function(doc, req) { throw({error: 'conflict', reason: 'busy'}); }",
+            "notfn": "42",
+            "arr": "function(doc, req) { return [null, [1]]; }"
+        }
+    });
+    t.ok("PUT", "/ue/_design/e", Some(ddoc)).await;
+    let (_, _, b) = t
+        .req(
+            "POST",
+            "/ue/_design/e/_update/q?key=%5B1%5D&startkey=%22a%22&descending=true&other=x&endkey=notjson",
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b).unwrap(),
+        json!([[1], "a", true, "x", "notjson"])
+    );
+    let (s, h, b) = t.req("POST", "/ue/_design/e/_update/num", &[], Vec::new()).await;
+    assert_eq!((s, b.as_slice(), h["x-n"].to_str().unwrap()), (200, &b"5"[..], "7"));
+    for (f, status, error) in [
+        ("junk", 500, "external_response_error"),
+        ("badcode", 500, "external_response_error"),
+        ("b64", 500, "external_response_error"),
+        ("thrown", 404, "not_found"),
+        ("obj", 409, "conflict"),
+        ("notfn", 500, "render_error"),
+        ("arr", 500, "render_error"),
+    ] {
+        let (s, v) = t.call("POST", &format!("/ue/_design/e/_update/{f}"), None).await;
+        assert_eq!((s, v["error"].as_str()), (status, Some(error)), "{f}: {v}");
+    }
+    assert_eq!(t.call("POST", "/ue/_design/missing/_update/q", None).await.0, 404);
+}
+
+/// `/_db_updates`: a database's event written again moves it on; eventsource, descending,
+/// heartbeat and limit=0; `[global_changes] update_db = false` stops the recording.
+#[tokio::test]
+async fn db_updates_edges() {
+    let t = T::new();
+    t.ok("PUT", "/_global_changes", None).await;
+    t.ok("PUT", "/e1", None).await;
+    let wait_for = |n: usize| {
+        let t = &t;
+        async move {
+            for _ in 0..200 {
+                let v = t.ok("GET", "/_db_updates", None).await;
+                if v["results"].as_array().unwrap().len() >= n {
+                    return v;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("no {n} events");
+        }
+    };
+    t.ok("PUT", "/e1/a", Some(json!({}))).await;
+    let v = wait_for(2).await;
+    let first_seq = v["last_seq"].as_str().unwrap().to_string();
+    // the same event again: the document gets a new revision, the row a later seq
+    t.ok("PUT", "/e1/b", Some(json!({}))).await;
+    let mut moved = false;
+    for _ in 0..200 {
+        let v = t.ok("GET", &format!("/_db_updates?since={first_seq}"), None).await;
+        if v["results"].as_array().unwrap().iter().any(|r| r["type"] == "updated") {
+            moved = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(moved);
+    let doc = t.ok("GET", "/_global_changes/updated:e1", None).await;
+    assert!(doc["_rev"].as_str().unwrap().starts_with("2-"), "{doc}");
+    let v = t.ok("GET", "/_db_updates?descending=true&limit=1", None).await;
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    let v = t.ok("GET", "/_db_updates?limit=0", None).await;
+    assert_eq!(v["results"], json!([]));
+    let (s, h, b) = t
+        .req("GET", "/_db_updates?feed=eventsource&limit=1", &[], Vec::new())
+        .await;
+    assert_eq!((s, h["content-type"].to_str().unwrap()), (200, "text/event-stream"));
+    assert!(String::from_utf8_lossy(&b).starts_with("data: {\"db_name\":"));
+    let (_, _, b) = t
+        .req(
+            "GET",
+            "/_db_updates?feed=longpoll&since=now&timeout=50",
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert!(String::from_utf8_lossy(&b).contains("\"last_seq\""));
+    let (s, _, _) = t
+        .req(
+            "GET",
+            "/_db_updates?feed=continuous&heartbeat=true&limit=1",
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(t.call("GET", "/_db_updates?heartbeat=x", None).await.0, 400);
+    // recording off
+    t.config("global_changes", "update_db", "false").await;
+    let before = t.ok("GET", "/_global_changes", None).await["update_seq"].clone();
+    t.ok("PUT", "/e2", None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(t.ok("GET", "/_global_changes", None).await["update_seq"], before);
+}
+
+/// Index files found on disk by a server that did not open them (after a restart), and
+/// other files in the index directory left alone.
+#[tokio::test]
+async fn index_files_after_a_restart() {
+    let dir = std::env::temp_dir().join(format!("lounge-ixr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let server = || {
+        let couch = Couch::new(Config {
+            admins: vec![(ADM.into(), "pass".into())],
+            iterations: 5,
+            data_dir: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        T { app: router(couch) }
+    };
+    let t = server();
+    t.ok("PUT", "/r", None).await;
+    t.ok(
+        "PUT",
+        "/r/_design/a",
+        Some(json!({"views": {"v": {"map": "function(d) { emit(1); }"}}})),
+    )
+    .await;
+    t.ok("PUT", "/r/x", Some(json!({}))).await;
+    assert_eq!(t.ok("GET", "/r/_design/a/_view/v", None).await["total_rows"], 1);
+    drop(t);
+    std::fs::write(dir.join(".r_design").join("notes.txt"), "keep").unwrap();
+    std::fs::write(dir.join(".r_design").join("short.redb"), "").unwrap();
+    let t = server();
+    let rev = t.ok("GET", "/r/_design/a", None).await["_rev"].clone();
+    t.ok("DELETE", &format!("/r/_design/a?rev={}", rev.as_str().unwrap()), None)
+        .await;
+    t.ok("POST", "/r/_view_cleanup", Some(json!({}))).await;
+    let mut left: Vec<String> = std::fs::read_dir(dir.join(".r_design"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["notes.txt", "short.redb"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
