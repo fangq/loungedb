@@ -239,8 +239,8 @@ fn index_of(a: &JValue) -> Result<ViewIndex, Error> {
 /// Answers a view operation on a shard of this node.
 pub fn serve(db: &Database, op: &str, a: &JValue) -> Result<JValue, DbError> {
     let to_db = |e: Error| {
-        let (_, error, reason) = e.parts();
-        DbError::from_parts(&error, &reason)
+        let (status, error, reason) = e.parts();
+        DbError::from_parts_status(status, &error, &reason)
     };
     let r = || -> Result<JValue, Error> {
         Ok(match op {

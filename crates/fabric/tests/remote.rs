@@ -124,3 +124,18 @@ fn errors_and_validators_cross() {
     .unwrap();
     assert!(matches!(lost.info(), Err(Error::Unavailable(_))));
 }
+
+#[test]
+fn errors_of_other_kinds_keep_their_name_and_status() {
+    use lounge_fabric::wire;
+    let e = Error::from_parts_status(500, "os_process_error", "timed out");
+    let back = wire::error_of(&wire::decode(&wire::encode(&wire::error(&e)).unwrap()).unwrap());
+    assert_eq!(
+        (back.status(), back.error(), back.reason()),
+        (500, "os_process_error", "timed out".to_string())
+    );
+    let c = wire::error_of(&wire::error(&Error::Conflict));
+    assert!(matches!(c, Error::Conflict));
+    let q = Error::from_parts_status(400, "query_parse_error", "bad");
+    assert_eq!((q.status(), q.error()), (400, "query_parse_error"));
+}

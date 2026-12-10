@@ -55,6 +55,30 @@ pub enum Error {
     /// The node holding a shard did not answer (a database of shards on several nodes).
     #[error("unavailable: {0}")]
     Unavailable(String),
+    /// An error of another kind, as another node answered it (a view's `os_process_error`...).
+    #[error("{error}: {reason}")]
+    Other {
+        status: u16,
+        error: &'static str,
+        reason: String,
+    },
+}
+
+/// An error name kept for the life of the process (there are few).
+fn intern(name: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = NAMES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = set.get(name) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.to_string().into_boxed_str());
+    set.insert(n);
+    n
 }
 
 impl From<lounge_storage::Error> for Error {
@@ -88,6 +112,19 @@ impl Error {
             Error::Aborted => "aborted",
             Error::Corrupt(_) | Error::Storage(_) => "internal_server_error",
             Error::Unavailable(_) => "unavailable",
+            Error::Other { error, .. } => error,
+        }
+    }
+
+    /// [`Error::from_parts`], an error of another kind keeping its status.
+    pub fn from_parts_status(status: u16, error: &str, reason: &str) -> Error {
+        match Error::from_parts(error, reason) {
+            Error::Corrupt(r) if error != "internal_server_error" && error != "corrupt" => Error::Other {
+                status: if (400..600).contains(&status) { status } else { 500 },
+                error: intern(error),
+                reason: r,
+            },
+            e => e,
         }
     }
 
@@ -129,6 +166,7 @@ impl Error {
             Error::Aborted => "Aborted".into(),
             Error::Storage(e) => e.to_string(),
             Error::Unavailable(m) => m.clone(),
+            Error::Other { reason, .. } => reason.clone(),
         }
     }
 
@@ -153,6 +191,7 @@ impl Error {
             Error::Aborted => 417,
             Error::Corrupt(_) | Error::Storage(_) => 500,
             Error::Unavailable(_) => 503,
+            Error::Other { status, .. } => *status,
         }
     }
 }

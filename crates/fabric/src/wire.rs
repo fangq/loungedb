@@ -106,12 +106,17 @@ pub fn get_list<'a>(v: &'a JValue, k: &str) -> R<&'a [JValue]> {
 // --- errors -------------------------------------------------------------------------------
 
 pub fn error(e: &Error) -> JValue {
-    obj(vec![("error", s(e.error())), ("reason", s(&e.reason()))])
+    obj(vec![
+        ("error", s(e.error())),
+        ("reason", s(&e.reason())),
+        ("status", u(e.status() as u64)),
+    ])
 }
 
 pub fn error_of(v: &JValue) -> Error {
     let t = |k: &str| v.get(k).and_then(JValue::as_str).unwrap_or_default().to_string();
-    Error::from_parts(&t("error"), &t("reason"))
+    let status = v.get("status").and_then(as_u64).unwrap_or(500) as u16;
+    Error::from_parts_status(status, &t("error"), &t("reason"))
 }
 
 // --- revisions ----------------------------------------------------------------------------
