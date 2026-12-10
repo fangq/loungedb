@@ -287,7 +287,9 @@ impl State {
     }
 
     fn decode_ends(b: &[u8]) -> std::collections::BTreeMap<u32, u64> {
-        b.chunks_exact(12)
+        b.as_chunks::<12>()
+            .0
+            .iter()
             .map(|c| {
                 (
                     u32::from_be_bytes(c[..4].try_into().expect("4 bytes")),
@@ -308,6 +310,11 @@ pub(crate) struct Logs {
     pub files: RwLock<Files>,
     /// As of the last commit (write transactions run one at a time).
     pub state: Mutex<State>,
+    /// Held by a commit from before redb's commit (which lets the next write transaction
+    /// begin) until `state` is the committed one, and by a new write transaction to read
+    /// `state`: otherwise the next transaction could begin with the state before that commit,
+    /// and append over the values it committed.
+    pub publish: Mutex<()>,
     /// The spilled tables (their names are kept in [`STATE`] for compaction).
     pub tables: Mutex<Vec<&'static str>>,
     /// Held while a compaction runs (one at a time).
@@ -421,6 +428,7 @@ impl Logs {
             base: base.map(Path::to_path_buf),
             files: RwLock::new(Arc::new(files)),
             state: Mutex::new(state),
+            publish: Mutex::new(()),
             tables: Mutex::new(tables),
             compacting: Mutex::new(()),
             fresh,
@@ -515,8 +523,12 @@ pub(crate) struct TxnLog {
 }
 
 impl TxnLog {
+    /// The log of a write transaction just begun: the state the last commit left.
     pub fn new(logs: Arc<Logs>) -> TxnLog {
-        let state = logs.state();
+        let state = {
+            let _published = logs.publish.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            logs.state()
+        };
         TxnLog {
             logs,
             state,

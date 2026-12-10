@@ -292,3 +292,42 @@ fn compaction_runs_while_writers_change_entries() {
     let got: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = values(&s).into_iter().collect();
     assert!(got == want, "and after opening again");
 }
+
+#[test]
+fn back_to_back_commits_from_many_threads_keep_every_value() {
+    // a transaction that begins as the one before commits starts from the log's end that
+    // commit left, not the one before it (which would write over its values)
+    let d = dir("race");
+    let p = d.join("a.redb");
+    let s = Store::open(&p).unwrap();
+    const THREADS: usize = 8;
+    const EACH: usize = 150;
+    std::thread::scope(|sc| {
+        for t in 0..THREADS {
+            let s = &s;
+            sc.spawn(move || {
+                for i in 0..EACH {
+                    let mut w = s.write().unwrap();
+                    w.set_durable(false).unwrap();
+                    w.put(S, format!("{t:02}-{i:04}").as_bytes(), &big(SPILL_MIN + i, t as u8))
+                        .unwrap();
+                    w.commit().unwrap();
+                }
+            });
+        }
+    });
+    let got = values(&s);
+    assert_eq!(got.len(), THREADS * EACH);
+    for (k, v) in got {
+        let k = String::from_utf8(k).unwrap();
+        let (t, i) = k.split_once('-').unwrap();
+        assert_eq!(
+            v,
+            big(SPILL_MIN + i.parse::<usize>().unwrap(), t.parse().unwrap()),
+            "{k}"
+        );
+    }
+    drop(s);
+    let _ = remove_files(&p);
+    let _ = std::fs::remove_dir_all(&d);
+}

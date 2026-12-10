@@ -784,8 +784,12 @@ impl WriteTxn {
             return self.commit_finish(keep);
         }
         self.txn.set_durability(redb::Durability::None)?;
-        self.txn.commit()?;
-        self.log.get_mut().committed();
+        let logs = self.log.get_mut().logs.clone();
+        {
+            let _publish = logs.publish.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.txn.commit()?;
+            self.log.get_mut().committed();
+        }
         let me = self.group.committed.fetch_add(1, SeqCst) + 1;
         {
             // the idle readers saw less than this commit
@@ -825,9 +829,13 @@ impl WriteTxn {
         let logs = self.log.get_mut().logs.clone();
         logs.sync()?;
         self.txn.set_durability(redb::Durability::Immediate)?;
-        self.txn.commit()?;
-        let gone = logs.retain(&keep);
-        self.log.get_mut().committed();
+        let gone = {
+            let _publish = logs.publish.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.txn.commit()?;
+            let gone = logs.retain(&keep);
+            self.log.get_mut().committed();
+            gone
+        };
         let n = self.group.committed.fetch_add(1, SeqCst) + 1;
         {
             let mut synced = self
