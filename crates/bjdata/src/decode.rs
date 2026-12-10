@@ -463,6 +463,19 @@ impl<'a> Reader<'a> {
 
     /// An object member's key, no-ops before it skipped. In an untyped object, a no-op may not
     /// stand between the key and its value (spec, No-Op).
+    /// Reads a member's key (of an untyped object): whether it is `key`. Its bytes are
+    /// compared as they are: equal to a string's, they are text.
+    fn member_key_is(&mut self, key: &str) -> Result<bool, Error> {
+        self.skip_noop();
+        let len = self.count()?;
+        self.need(len)?;
+        let b = self.take(len as usize)?;
+        if self.p.get(self.at) == Some(&b'N') {
+            return self.bad("a no-op between a key and its value");
+        }
+        Ok(b == key.as_bytes())
+    }
+
     fn member_key(&mut self, typed: bool) -> Result<&'a str, Error> {
         self.skip_noop();
         let key = self.text()?;
@@ -620,7 +633,7 @@ impl Reader<'_> {
                 return self.bad("a count larger than the data");
             }
             for _ in 0..k {
-                if self.member_key(false)? == key {
+                if self.member_key_is(key)? {
                     return Ok(Seek::Here);
                 }
                 self.skip_value()?;
@@ -632,7 +645,7 @@ impl Reader<'_> {
             if self.peek()? == b'}' {
                 return Ok(Seek::Missing);
             }
-            if self.member_key(false)? == key {
+            if self.member_key_is(key)? {
                 return Ok(Seek::Here);
             }
             self.skip_value()?;

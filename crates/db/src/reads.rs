@@ -269,6 +269,19 @@ impl Database {
         let r = self.store().read()?;
         let (lo, hi) = id_bounds(start, end, descending);
         let mut err = None;
+        // the winners of a run of documents, then their bodies read together
+        let mut chunk: Vec<(String, Rev)> = Vec::with_capacity(SCAN_CHUNK);
+        let mut stopped = false;
+        let mut flush = |chunk: &mut Vec<(String, Rev)>| -> Result<bool, Error> {
+            let bodies = bodies_of(&r, chunk)?;
+            for ((id, rev), body) in chunk.drain(..).zip(bodies) {
+                let Some(body) = body else { continue };
+                if !f(id, rev, &StoredBody::fields_bytes(&body)?) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
         r.scan(BY_ID, lo, hi, descending, &mut |k, v| {
             match FullDocInfo::peek_deleted(v) {
                 Ok(true) => return true,
@@ -279,30 +292,45 @@ impl Database {
                 }
             }
             let id = String::from_utf8_lossy(k).into_owned();
-            let step = || -> Result<Option<(Rev, Vec<u8>)>, Error> {
-                let winner = match FullDocInfo::peek_winner(v)? {
-                    Some(w) => Some(w),
-                    None => FullDocInfo::decode(&id, v)?.winner(),
-                };
-                let Some((rev, _)) = winner else { return Ok(None) };
-                Ok(r.get(BODIES, &body_key(&id, &rev))?.map(|b| (rev, b)))
-            };
-            match step() {
-                Ok(Some((rev, body))) => match StoredBody::fields_bytes(&body) {
-                    Ok(fields) => f(id, rev, &fields),
+            let winner = match FullDocInfo::peek_winner(v) {
+                Ok(Some(w)) => Some(w),
+                Ok(None) => match FullDocInfo::decode(&id, v) {
+                    Ok(info) => info.winner(),
                     Err(e) => {
                         err = Some(e);
-                        false
+                        return false;
                     }
                 },
-                Ok(None) => true,
+                Err(e) => {
+                    err = Some(e);
+                    return false;
+                }
+            };
+            if let Some((rev, _)) = winner {
+                chunk.push((id, rev));
+            }
+            if chunk.len() < SCAN_CHUNK {
+                return true;
+            }
+            match flush(&mut chunk) {
+                Ok(true) => true,
+                Ok(false) => {
+                    stopped = true;
+                    false
+                }
                 Err(e) => {
                     err = Some(e);
                     false
                 }
             }
         })?;
-        err.map_or(Ok(()), Err)
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if !stopped && !chunk.is_empty() {
+            flush(&mut chunk)?;
+        }
+        Ok(())
     }
 
     /// `_all_docs` with `keys`: one row per key, in the order given; deleted documents are
@@ -704,5 +732,48 @@ fn open_revs_text_in(
         }
     }
     out.extend(missing.into_iter().map(|(pos, id)| Err(Rev::new(pos, id))));
+    Ok(out)
+}
+
+/// Documents [`Database::scan_docs_raw`] reads between reading their bodies.
+const SCAN_CHUNK: usize = 64;
+
+/// The stored bodies of revisions (None where one is not stored), in the list's order: read
+/// by range rather than one by one. Body keys sort by id length, then id: the revisions of
+/// ids of one length are read in one pass over the range between the first and the last.
+fn bodies_of(r: &(impl Reader + ?Sized), list: &[(String, Rev)]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+    let keys: Vec<Vec<u8>> = list.iter().map(|(id, rev)| body_key(id, rev)).collect();
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_unstable_by(|&a, &b| keys[a].cmp(&keys[b]));
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+    let mut i = 0;
+    while i < order.len() {
+        let len = list[order[i]].0.len();
+        let j = i + order[i..].iter().take_while(|&&n| list[n].0.len() == len).count();
+        let run = &order[i..j];
+        if run.len() == 1 {
+            out[run[0]] = r.get(BODIES, &keys[run[0]])?;
+        } else {
+            let (first, last) = (&keys[run[0]], &keys[run[run.len() - 1]]);
+            let mut at = 0;
+            r.scan(
+                BODIES,
+                Bound::Included(first),
+                Bound::Included(last),
+                false,
+                &mut |k, v| {
+                    while at < run.len() && keys[run[at]].as_slice() < k {
+                        at += 1;
+                    }
+                    if at < run.len() && keys[run[at]].as_slice() == k {
+                        out[run[at]] = Some(v.to_vec());
+                        at += 1;
+                    }
+                    at < run.len()
+                },
+            )?;
+        }
+        i = j;
+    }
     Ok(out)
 }
