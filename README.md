@@ -1,55 +1,494 @@
-# loungedb
+![loungedb](https://neurojson.org/wiki/upload/neurojson_banner_long.png)
 
-A document database in Rust that speaks CouchDB's HTTP API and replication protocol, with
-documents stored as BJData (<https://neurojson.org/bjdata>) and large N-D arrays as
-content-addressed, copy-on-write tiles, for NeuroJSON-style data.
+# loungedb: a CouchDB-compatible document database in Rust, with BJData storage and N-D arrays read and written by region
 
-License: Apache-2.0 (see LICENSE and NOTICE).
+- **Copyright:** (C) 2026 Qianqian Fang
+- **License:** Apache License 2.0; see LICENSE and NOTICE
+- **Version:** 0.1.0
+- **Github:** https://github.com/fangq/loungedb
+- **Related:** [NeuroJSON](https://neurojson.org), [BJData](https://neurojson.org/bjdata),
+  [JData](https://neurojson.org/jdata), [jdai](https://github.com/NeuroJSON/jdai)
 
-Status: all single-node phases are in: documents, attachments, `_changes`, views, Mango,
-users and `_security`, validation functions, and a replicator; CouchDB 3's replicator and
-loungedb's own replicate with each other both ways (`compat/run-interop.sh`). See
-[docs/plan.md](docs/plan.md) for the phased plan and [docs/compat-matrix.md](docs/compat-matrix.md)
-for CouchDB API coverage. Tests cover 95% of the lines (`make coverage`).
+[![CI](https://github.com/fangq/loungedb/actions/workflows/ci.yml/badge.svg)](https://github.com/fangq/loungedb/actions/workflows/ci.yml)
+
+## Table of Contents
+
+- [What's New](#whats-new)
+- [Introduction](#introduction)
+- [Features](#features)
+- [Installation](#installation)
+- [Getting started](#getting-started)
+- [Storing and reading N-D arrays](#storing-and-reading-n-d-arrays)
+- [Configuration](#configuration)
+- [Compatibility with CouchDB](#compatibility-with-couchdb)
+- [Performance](#performance)
+- [Design](#design)
+- [Testing](#testing)
+- [Contribution and Feedback](#contribution-and-feedback)
+- [Acknowledgement](#acknowledgement)
+
+## What's New
+
+### loungedb 0.1.0
+
+- **First release** — one server, written in Rust, that answers CouchDB 3's HTTP API and
+  replication protocol: documents and revisions, attachments, `_changes`, views (JavaScript
+  map/reduce), Mango (`_find`, `_index`), users and `_security`, validation functions, show,
+  list and update functions, the replicator and its scheduler, and clustering (shards, copies
+  on several nodes, shard moves and splits). CouchDB's own Elixir test suite passes in full
+  (572 of 572), as do PouchDB's suites; CouchDB 3 and loungedb replicate with each other both
+  ways; Fauxton, CouchDB's web interface, runs on it unchanged.
+- **BJData storage** — documents are stored as [BJData](https://neurojson.org/bjdata), the
+  binary JSON of the NeuroJSON project, and documents can be written and read as BJData
+  instead of JSON (`Content-Type`/`Accept: application/bjdata`), typed N-D arrays as binary.
+- **N-D arrays by region** — [JData](https://neurojson.org/jdata) arrays stored in tiles are
+  kept tile by tile, each tile named by its content; `GET /{db}/{doc}/_region/{path}?r=...`
+  decodes only the tiles a region meets, and `PUT` writes a region as a new revision that
+  shares every unchanged tile with the old one. `GET /{db}/{doc}/_jpath/{path}` reads one
+  member of a document without decoding the rest.
+- **Fast** — measured against CouchDB 3.5.3 on the same machine: 10-25 times as many
+  document reads, listings and view queries per second, 60-120 times for reduces and Mango
+  queries, twice the bulk-write throughput; a volume stored the same way reads 2.6-3 times
+  faster, and 100 times faster as BJData than as a JSON list on CouchDB. See
+  [Performance](#performance).
+- **Small files** — values compressed at rest, and large ones kept byte for byte in an
+  append-only value log beside the B-tree: array data takes about two thirds of CouchDB's
+  space.
+- **Compaction alongside reads and writes, and by itself** — after CouchDB's smoosh, with its
+  channels and settings.
+
+## Introduction
+
+loungedb is a document database that serves the HTTP API of
+[Apache CouchDB](https://couchdb.apache.org) 3, so that the tools made for CouchDB work with it
+unchanged: curl, PouchDB, nano, Fauxton, CouchDB's own replicator, and the NeuroJSON tools
+([jsonlab](https://github.com/NeuroJSON/jsonlab), [jdai](https://github.com/NeuroJSON/jdai))
+that read and write CouchDB databases. It is written from scratch in Rust: one binary, no
+Erlang runtime, no other service to run.
+
+It was made for data like [NeuroJSON](https://neurojson.org)'s: JSON documents that carry
+large N-D arrays (MRI volumes, meshes, time series) as JData annotations. CouchDB stores such
+an array as base64 text inside the document, or as an opaque attachment; either way, reading a
+slice means reading the whole thing, and changing a voxel means writing the whole thing again.
+loungedb understands the arrays. A volume sent as a chunked JData array, for instance
+
+```json
+{"subject": "sub-01",
+ "vol": {"_ArrayType_": "single", "_ArraySize_": [128, 128, 128], "_ArrayZipType_": "zstd",
+         "_ArrayShuffle_": 4, "_ArrayChunks_": [32, 32, 32],
+         "_ArrayZipData_": ["KLUv/WQAgFWU...", "KLUv/WQAgF2F...", "..."]}}
+```
+
+is stored with each of its 64 tiles apart, as binary, named by its SHA-256. Reading a 40³ block
+decodes the 8 tiles it meets; writing one changes those tiles and shares the other 56 with the
+previous revision. The document reads back exactly as it was written, as JSON or as BJData, so
+that clients that know nothing of tiles see an ordinary CouchDB document.
+
+What CouchDB does, loungedb does the same way, down to its error messages, its revision
+trees and its collation, and this is checked against CouchDB's and
+PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
+[Testing](#testing)).
+
+## Features
+
+**CouchDB, as clients see it**
+
+- Documents, revisions and conflicts as CouchDB keeps them: revision trees ported from
+  `couch_key_tree`, `new_edits=false`, `_revs_diff`, `_bulk_get`, `open_revs`, `_purge`,
+  `_revs_limit`, `_local` documents.
+- Attachments: inline, standalone, multipart (`multipart/related` and `multipart/mixed`),
+  `Range` requests, gzip-encoded at rest for compressible types as CouchDB stores them.
+- `_changes`: normal, longpoll, continuous and eventsource feeds, filters (`_doc_ids`,
+  `_selector`, `_design`, `_view`, JavaScript), `include_docs`, `style=all_docs`.
+- Views: JavaScript map/reduce in QuickJS (the engine CouchDB 3.4+ offers), the built-in
+  reduces (`_sum`, `_count`, `_stats`, `_approx_count_distinct`), ICU collation, every query
+  option; show, list and update functions with CouchDB's own `render.js`.
+- Mango: `_find`, `_index` (json indexes), `_explain`, with CouchDB's index selection.
+- Security: server admins, the `_users` database (PBKDF2 with SHA-1 to SHA-512), cookie,
+  Basic, JWT and proxy authentication, `_security` members and admins, `validate_doc_update`,
+  lockouts after failed logins.
+- Replication: `_replicate` and the `_replicator` database, one-shot and continuous, filters,
+  selectors, `doc_ids`, checkpoints; `/_scheduler/jobs` and `/_scheduler/docs`.
+- Clustering: databases of `q` shards with `n` copies over several nodes, quorum reads and
+  writes, internal replication, shard moves by editing the shard map, `/_reshard` splits.
+- Operations: `/_node/{node}/_config` (CouchDB's ini files, changed at runtime), `_stats`,
+  `_prometheus`, `/_active_tasks`, `/_db_updates`, `/_membership`, `/_cluster_setup`, and
+  Fauxton at `/_utils`.
+
+**Beyond CouchDB**
+
+- **BJData in and out**: `Content-Type: application/bjdata` on writes (documents,
+  `_bulk_docs`, request bodies), `Accept: application/bjdata` on reads (documents, `_all_docs`,
+  `_bulk_get`, `_find`, view results). Typed arrays travel as binary: a 128³ volume of floats
+  is 8 MiB, not 16 MB of decimal text or 11 MB of base64.
+- **`_region`**: a box of an N-D array (`?r=10:42,0:64,5`) read as raw bytes
+  (`Accept: application/octet-stream`, the type and size in `X-JData-*` headers), as BJData or
+  as JData-annotated JSON, or written as a new revision. Only the tiles the box meets are
+  decoded; decoded tiles are cached by content.
+- **`_jpath`**: one member of a document by a JSON-Mmap path (`$.meta.subject`,
+  `$.vol._ArraySize_[2]`), read from the stored BJData without decoding the rest.
+- **Copy-on-write tiles**: a revision that changes some tiles of an array shares the others
+  with every revision and document that holds them; equal attachments are stored once too.
+- **Compression at rest**: document bodies of 1 KiB or more and data chunks are
+  zstd-compressed when that saves a tenth or more; incompressible data is recognized from a
+  4 KiB probe and stored as it is.
+- **Group commit**: concurrent writers share one disk sync, as `couch_db_updater` gathers
+  the updates waiting for it.
+- **Compaction alongside reads and writes, started by itself** after CouchDB's smoosh
+  (`[smoosh]`), with progress in `/_active_tasks`.
+
+## Installation
+
+loungedb needs Rust 1.90 or newer (from [rustup](https://rustup.rs) or your system).
+
+```shell
+git clone https://github.com/fangq/loungedb.git
+cd loungedb
+cargo build --release
+./target/release/loungedb --data ./data --admin admin:secret
+```
+
+It then serves `http://127.0.0.1:5984/`. The options:
+
+```text
+loungedb [--config FILE.ini]... [--data DIR] [--bind ADDR] [--admin NAME:PASSWORD]... [--log]
+```
+
+| option | default | what |
+|---|---|---|
+| `--data DIR` | `./data` | where the databases are kept |
+| `--bind ADDR` | `127.0.0.1:5984` | address and port to listen on |
+| `--admin NAME:PASSWORD` | none | a server admin (repeat for more; also `LOUNGEDB_ADMINS=a:pw,b:pw`). Without any, every request is an admin's (an "admin party", as in early CouchDB) |
+| `--config FILE.ini` | none | CouchDB-style ini files, read in order (see [Configuration](#configuration)) |
+| `--log` | off | log every request |
+
+Fauxton, CouchDB's web interface, is built from its source (the version CouchDB pins) in a
+Docker container, and is then served at `http://127.0.0.1:5984/_utils/`:
+
+```shell
+scripts/build-fauxton.sh          # into share/www (or [chttpd] docroot)
+```
+
+## Getting started
+
+Everything works as with CouchDB:
+
+```shell
+H=http://admin:secret@127.0.0.1:5984
+curl -X PUT $H/scans                                           # a database
+curl -X PUT $H/scans/sub-01 -H 'Content-Type: application/json' \
+     -d '{"site": "boston", "age": 31, "modality": "T1w"}'    # a document
+curl $H/scans/sub-01                                           # read it
+curl -X POST $H/scans/_index -H 'Content-Type: application/json' \
+     -d '{"index": {"fields": ["age"]}}'                       # a Mango index
+curl -X POST $H/scans/_find -H 'Content-Type: application/json' \
+     -d '{"selector": {"age": {"$gt": 30}}}'                   # a query that uses it
+curl "$H/scans/_changes?include_docs=true"                     # the changes feed
+curl -X POST $H/_replicate -H 'Content-Type: application/json' \
+     -d '{"source": "scans", "target": "http://admin:pw@couchdb:5984/scans", "create_target": true}'
+```
+
+PouchDB, nano, couchdb-python, jsonlab and the other CouchDB clients connect to it as they
+connect to CouchDB.
+
+## Storing and reading N-D arrays
+
+A JData array in a document is stored apart from the document's other values: its payload
+(`_ArrayZipData_`) is decoded from base64 and kept as binary. An array compressed in N-D tiles
+(`_ArrayChunks_`, as jdai and jsonlab write them) is kept tile by tile, which is what makes
+regions cheap. With [jdai](https://github.com/NeuroJSON/jdai)'s `jdaiconv`, for instance:
+
+```shell
+# a JSON document whose "vol" is a 3-D list of numbers -> a BJData document whose "vol" is
+# an array in 32x32x32 tiles, zstd-compressed and byte-shuffled
+jdaiconv -n -z zstd -s --chunks 32,32,32 scan.json scan.bjd
+
+curl -X PUT $H/scans/sub-02 -H 'Content-Type: application/bjdata' --data-binary @scan.bjd
+```
+
+or, in Python, `jdai.save(doc, "scan.bjd", compression="zstd", shuffle=True, chunks="auto")`.
+The same document sent as JSON (base64 payloads) is stored the same way.
+
+Then:
+
+```shell
+# the whole document, as JSON (JData annotations, base64 payloads), as clients expect
+curl $H/scans/sub-02
+
+# the whole document as BJData: typed arrays and payloads as binary
+curl $H/scans/sub-02 -H 'Accept: application/bjdata' -o sub-02.bjd
+
+# one member, without decoding the rest
+curl "$H/scans/sub-02/_jpath/\$.subject"                 # "sub-02"
+curl "$H/scans/sub-02/_jpath/\$.vol._ArraySize_[2]"      # 128
+
+# a region: start:end per dimension (end excluded), one index, or ':' for all of it
+curl "$H/scans/sub-02/_region/\$.vol?r=32:64,32:64,32:64" \
+     -H 'Accept: application/octet-stream' -o block.raw   # 32x32x32 values, row-major
+#    X-JData-Type: double    X-JData-Size: 32,32,32    X-JData-Order: row
+curl "$H/scans/sub-02/_region/\$.vol?r=64,:,:"            # one slice, as a JData array (JSON)
+
+# write a region: a new revision, sharing every tile the region does not meet
+curl -X PUT "$H/scans/sub-02/_region/\$.vol?rev=1-...&r=40:56,40:56,40:56" \
+     -H 'Content-Type: application/octet-stream' --data-binary @patch.raw
+```
+
+A region write takes raw bytes of the array's type in its order (or a BJData typed array) and
+answers with the new revision, as a document write does. Old revisions read as they were
+(`?rev=`) until compaction, and replication carries the arrays to CouchDB as ordinary JData.
+
+## Configuration
+
+loungedb reads CouchDB's ini files (`--config default.ini --config local.ini`, later files
+winning), and its settings can be read and changed at runtime through
+`/_node/_local/_config`, as CouchDB's. The sections it understands include:
+
+| section | settings |
+|---|---|
+| `[admins]` | server admins (plain or `-pbkdf2-` hashed passwords) |
+| `[chttpd]` | `bind_address`, `port`, `max_http_request_size`, `require_valid_user`, `docroot`, `authentication_handlers` |
+| `[couchdb]` | `max_document_size`, `default_security`, `users_db_security_editable`, `node_name` |
+| `[chttpd_auth]` | `authentication_db`, `iterations`, `pbkdf2_prf`, `secret`, `timeout`, `public_fields`, `upgrade_hash_on_auth` |
+| `[jwt_keys]`, `[jwt_auth]` | JWT keys and required claims |
+| `[attachments]` | `compression_level`, `compressible_types` |
+| `[cluster]` | `q`, `n`, `nodes`, `secret`, `sync_interval_ms` |
+| `[smoosh]`, `[smoosh.<channel>]` | automatic compaction (below) |
+| `[log]` | `level` |
+
+**Automatic compaction** runs by default, as CouchDB's smoosh does: a database whose file is
+more than twice its data in use (`ratio_dbs`), or has more than 512 MiB to give back
+(`slack_dbs`), is compacted in the background, one at a time; files from before the value log
+are upgraded (`upgrade_dbs`); view indexes likewise (`*_views`), and index files that no
+design document uses any more are removed (`index_cleanup`). Each channel takes CouchDB's
+settings (`priority`, `min_priority`, `max_priority`, `min_size`, `max_size`, `min_changes`,
+`concurrency`, `from`, `to`), `[smoosh.ignore]` leaves databases alone, and
+`[smoosh] enabled = false` turns it off. Compactions in progress are in `/_active_tasks`;
+`/_node/_local/_smoosh/status` shows the queues.
+
+## Compatibility with CouchDB
+
+**Checked by CouchDB's and PouchDB's own tests.** CouchDB's HTTP integration suite
+(`test/elixir`, 572 tests) passes in full on databases of one shard, of four, and on the first
+of three nodes of a cluster. PouchDB's suites pass as they pass against CouchDB (integration
+1933, find 340, mapreduce 209). CouchDB 3.5.3's replicator and loungedb's replicate with each
+other both ways, revisions, conflicts and deletions included. A headless browser walks
+Fauxton's pages and edits through them. The status of every endpoint is in
+[docs/compat-matrix.md](docs/compat-matrix.md).
+
+**Not implemented:** full-text search (`_search`, `_nouveau`, Mango `text` indexes),
+partitioned databases, rewrite functions (deprecated in CouchDB), `_temp_view`, and views,
+filters or lists in Erlang or CoffeeScript. A loungedb node cannot join a CouchDB cluster
+(the two replicate over HTTP instead).
+
+**Known differences:**
+
+- Sequences have CouchDB's `N-opaque` form, but the opaque part is loungedb's own; clients
+  that treat sequences as opaque, as the API asks, see no difference.
+- Revision ids of edits made here are md5 hashes of loungedb's own encoding, not of Erlang
+  terms: the same edit made on CouchDB and on loungedb gets different ids. Replicated
+  revisions keep theirs.
+- Digests of attachments of compressible types are md5 hashes of loungedb's gzip output
+  (CouchDB's differ between zlib versions the same way). A request for several byte ranges
+  gets the whole attachment.
+- Resharding: split jobs do not survive a restart, ranges are not merged back, and a
+  `_changes` feed given a sequence from before a split starts over.
+- Automatic compaction keeps no queue across restarts, and has no `strict_window`.
+
+## Performance
+
+`compat/run-h2h.sh` runs the same HTTP requests against CouchDB 3.5.3 (the `couchdb:3`
+Docker image) and loungedb: both in that image, on the same 4 CPU cores, with the same
+settings (one shard, quiet logs), one at a time, with the client in a third container on
+other cores. The figures are the best of 3 rounds, on an AMD Ryzen 7 9800X3D also running
+another job (expect ±10%; single-document writes, bound by the disk's sync time, vary more).
+
+**Small documents** (20,000 of about 300 bytes, a JavaScript view with `_stats`, a Mango
+index on one field); requests per second, the higher the better:
+
+| test | clients | CouchDB 3.5.3 | loungedb | loungedb ÷ CouchDB |
+|---|---:|---:|---:|---:|
+| GET one document | 1 | 4,135 | 41,786 | 10× |
+| GET one document | 16 | 21,365 | 333,629 | 16× |
+| PUT one new document | 1 | 709 | 2,326 | 3.3× |
+| PUT one new document | 16 | 5,552 | 4,506 | 0.8× |
+| `_bulk_docs`, 1000 documents per request | 1 | 40 | 79 | 2.0× |
+| `_all_docs`, 100 rows | 16 | 6,539 | 164,334 | 25× |
+| `_all_docs?include_docs`, 100 rows | 16 | 2,205 | 36,773 | 17× |
+| view, `key=`, 20 rows | 16 | 12,506 | 213,722 | 17× |
+| view reduce, `group=true` | 16 | 1,192 | 142,561 | 120× |
+| `_find` with an index, 25 rows | 16 | 645 | 56,117 | 87× |
+| `_find` without an index (all 20,000 scanned) | 4 | 11 | 643 | 58× |
+| `_changes?include_docs`, 100 rows | 16 | 1,711 | 24,613 | 14× |
+| `_bulk_get`, 100 documents | 16 | 1,460 | 32,551 | 22× |
+| building the view (documents per second) | | 42,725 | 64,897 | 1.5× |
+| building the Mango index (documents per second) | | 52,922 | 171,291 | 3.2× |
+
+**An 8 MiB volume** (128³ float32, a smooth field with noise), stored as CouchDB users
+store one: a JSON list (16 MB of text), one binary attachment, or 64 attachments of 32³ tiles;
+and on loungedb also as a chunked JData array (32³ tiles, zstd, byte-shuffled), sent as BJData
+or as JSON, and as a plain BJData typed array. One client; milliseconds, the lower the better:
+
+| test | CouchDB 3.5.3 | loungedb |
+|---|---:|---:|
+| upload: JSON list | 562 | 434 |
+| upload: one attachment | 40 | 60 |
+| upload: 64 tile attachments | 71 | 63 |
+| upload: JData tiles as BJData / as JSON | – | 13 / 21 |
+| upload: BJData typed array | – | 53 |
+| read all: JSON list | 232 | 89 |
+| read all: one attachment | 23 | 7.4 |
+| read all: JData document as JSON (base64 tiles) / as BJData | – | 5.3 / 1.7 |
+| read all: `_region` of the whole array, raw | – | 1.7 |
+| one field of the document: GET the JSON-list document | 227 | 87 |
+| one field: GET the attachment's document (a stub) | 0.34 | 0.02 |
+| one field: `_jpath` on the JData document | – | 0.02 |
+| a 32³ block on one tile: GET that tile attachment | 0.45 | 0.15 |
+| a 32³ block on one tile: `_region` | – | 0.06 |
+| a 40³ block over 8 tiles: 8 tile attachments, in parallel | 0.90 | 0.25 |
+| a 40³ block over 8 tiles: `_region` | – | 0.11 |
+| change a 16³ block: PUT the whole attachment again | 61 | 38 |
+| change a 16³ block: PUT one tile attachment again | 5.0 | 2.1 |
+| change a 16³ block: `PUT _region` | – | 5.6 |
+| `_find` without an index over 200 documents, each with a 32³ JSON list | 101 | 45 |
+| ... each with a 32³ attachment | 3.3 | 0.14 |
+| ... each with a 32³ JData array in tiles | – | 0.24 |
+
+**Disk** (files on disk, with the data in use in brackets; MiB):
+
+| data | CouchDB 3.5.3 | loungedb |
+|---|---:|---:|
+| 20,000 small documents, view and index | 7.4 (7.3) | 8.5 (6.1); compacted 6.2 |
+| 3 volumes as JSON lists | 25.1 (25.1) | 16.0 (15.8) |
+| 3 volumes as one attachment each | 24.1 (24.0) | 15.9 (15.7) |
+| 3 volumes as 64 tile attachments each | 24.0 (24.0) | 16.8 (16.6) |
+| 3 volumes as JData tiles | – | 16.1 (15.9) |
+| 3 volumes as one attachment each, after 20 changes of a 16³ block | 170.1 (24.2) | 44.6 (15.7) |
+| ... compacted | 24.1 (24.0) | 15.8 (15.7) |
+
+loungedb compresses what it stores and keeps its files within a few percent of their data
+(see [Design](#design)); an update writes the changed chunks of an attachment only. Both
+servers compact back to their data in use. (Disk figures from a one-round run after the
+3-round one; the update figures differ between the two by the number of updates.)
+
+**What this means.**
+
+- **The server makes most of the difference, not the format.** With the same data stored
+  the same way (JSON documents, attachments), loungedb answers document reads, listings and
+  view queries 10-25 times faster, reduces and Mango queries 60-120 times faster, writes in
+  bulk about twice as fast, and moves large documents and attachments 2.6-3 times faster.
+- **BJData and JData matter for arrays.** A volume reads in 1.7 ms as BJData or raw through
+  `_region`, against 232 ms as a JSON list on CouchDB; it uploads in 13 ms as BJData tiles,
+  against 430-560 ms as a JSON list; and reading or changing a part of it costs what that
+  part costs.
+- **Against CouchDB at its best with arrays** (the client tiles the volume into attachments
+  itself), `_region` is still 7-8 times faster, and the server does the tiling.
+- **For small documents BJData is not faster than JSON**: loungedb writes JSON straight from
+  the stored BJData, without building the document.
+- **Where CouchDB is ahead:** uploading one large attachment (loungedb compresses it at rest),
+  many concurrent single-document writes (by a fifth), and changing a block through
+  `_region` costs more than PUTting the one tile attachment it falls in (5.6 against 2.1 ms:
+  the tile is decoded and encoded again, and the document's 64 tile references rewritten).
+
+More on what was measured, and on loungedb's own benchmarks, in
+[docs/performance.md](docs/performance.md).
+
+## Design
+
+loungedb is a Cargo workspace of small crates, each with its own tests:
 
 | crate | what |
 |---|---|
-| `lounge-jvalue` | document model (JSON + typed N-D arrays) |
-| `lounge-bjdata` | BJData Draft 4 reader/writer (port of jdai; no SoA yet) |
-| `lounge-revtree` | revision trees (port of `couch_key_tree`), revs, winner |
-| `lounge-collate` | CouchDB collation (ICU/UCA and raw), byte-sortable keys |
-| `lounge-storage` | ordered byte KV over redb: tables, snapshots, one writer |
-| `lounge-db` | the engine: revision trees, interactive/replicated updates, validation hook, _all_docs, changes, purge, compaction, JData payloads |
-| `lounge-blobstore` | content-addressed, chunked, compressed blobs (attachments, array payloads) |
-| `lounge-changes` | opaque sequences, update notification |
-| `lounge-jdata` | JData codecs, tiles, JSON-Mmap-style paths, region reads/writes |
-| `lounge-js` | QuickJS sandbox: map, reduce, validate, filter |
-| `lounge-views` | map/reduce indexes |
-| `lounge-mango` | Mango selectors |
-| `lounge-auth` | users, password hashes, `_security`, validation functions |
+| `lounge-jvalue` | the document model: JSON values and typed N-D arrays |
+| `lounge-bjdata` | BJData Draft 4 reader and writer (a port of jdai's), lazy member access |
+| `lounge-jdata` | JData codecs (zlib, gzip, zstd, lz4, byte shuffling), N-D tile grids, regions |
+| `lounge-revtree` | revision trees (a port of CouchDB's `couch_key_tree`), revision ids |
+| `lounge-collate` | CouchDB's collation (ICU UCA, and raw) as byte-sortable keys |
+| `lounge-storage` | the key-value layer over [redb](https://github.com/cberner/redb): snapshots, group commit, the value log, compaction |
+| `lounge-blobstore` | content-addressed, chunked, compressed blobs (attachments, array tiles) |
+| `lounge-db` | a database: updates, revisions, attachments, JData payloads, purge, compaction |
+| `lounge-changes` | sequences and update notification |
+| `lounge-js` | the QuickJS sandbox: map, reduce, filters, validation, show/list/update |
+| `lounge-views` | map/reduce indexes, one file per design document |
+| `lounge-mango` | Mango selectors and index selection |
+| `lounge-auth` | users, password hashes, sessions, JWT, `_security` |
 | `lounge-replicator` | the replication protocol as a client, and its scheduler |
-| `lounge-http` | CouchDB HTTP API (axum) |
-| `loungedb` | the server binary |
+| `lounge-fabric` | shards, copies on several nodes, quorums, merged results |
+| `lounge-http` | CouchDB's HTTP API (axum), clustering, automatic compaction |
+| `loungedb` | the server |
 
-```sh
-cargo run -p loungedb -- --data ./data --admin admin:secret   # serve on 127.0.0.1:5984
-scripts/build-fauxton.sh          # build Fauxton (CouchDB's web interface) into share/www: /_utils
-compat/run-interop.sh             # replicate with a real CouchDB 3 (Docker), both ways
-compat/run-fauxton.sh             # a headless browser walks Fauxton's pages against loungedb
-make hooks                        # once: check formatting before each commit
-make pretty                       # format the code (cargo fmt)
-make lint test                    # clippy and all tests
-make coverage                     # line coverage of the tests (scripts/coverage.sh)
-cargo run --release -p lounge-http --example bench   # throughput of the main paths
-cargo test --workspace            # all tests
-fixtures/bjdata/gen.sh            # regenerate BJData fixtures (needs jdai's jdaiconv; JDAICONV=...)
+**Storage.** Each database (or shard) is one [redb](https://github.com/cberner/redb) file, an
+ACID B-tree with snapshot reads, plus an append-only value log beside it
+(`<file>.log.<generation>`). Document ids, sequences and revision trees live in the B-tree;
+document bodies and data chunks of 4000 bytes or more go to the log, byte for byte, with a
+marker (where, how long, a CRC-32) in the B-tree. redb gives a large value pages whose size is
+a power of two, which no compaction gives back (files 1.3 to 2 times their data); the log does
+not round, and files stay within a few percent of their data. Concurrent writers share disk
+syncs (group commit), and a commit syncs the log before the B-tree that points into it.
+
+**Compaction** runs while reads and writes go on: writers move to a new generation of the log,
+the data still in use is copied from a snapshot into another without a lock, and each entry is
+pointed at its copy in short transactions unless it changed meanwhile. CouchDB's semantics are
+kept: old revisions stay readable until compaction prunes them, and `sizes.active` counts the
+leaf revisions only.
+
+**Documents** are BJData, read lazily: a Mango selector, a JSON index or `_jpath` reads the
+members it needs and skips the others where they lie (the JSON-Mmap idea), and a document goes
+out as JSON straight from its stored bytes. View rows are kept under byte-sortable keys in ICU
+collation order, with counts per block, so that `skip` and `offset` cost little.
+
+More in [docs/plan.md](docs/plan.md) (the design and its phases),
+[docs/clustering.md](docs/clustering.md), [docs/performance.md](docs/performance.md) and
+[docs/compat-matrix.md](docs/compat-matrix.md).
+
+## Testing
+
+```shell
+make lint test                      # clippy, and the workspace's tests
+make coverage                       # line coverage (95%)
+compat/run-elixir.sh                # CouchDB's Elixir suite against loungedb
+Q=4 compat/run-elixir.sh            # ... on databases of 4 shards
+CLUSTER=3 Q=6 compat/run-elixir.sh  # ... on a cluster of 3 nodes
+compat/run-pouchdb.sh               # PouchDB's suites
+compat/run-interop.sh               # replication with CouchDB 3, both ways
+compat/run-fauxton.sh               # a headless browser through Fauxton's pages
+compat/run-cluster-faults.sh        # a node stopped and started again under writes
+compat/run-h2h.sh                   # the benchmark against CouchDB above
+compat/run-fuzz.sh                  # fuzzing of the HTTP layer and BJData
 ```
 
-**Fauxton.** `scripts/build-fauxton.sh` builds Apache Fauxton (the version CouchDB pins) in
-a `node:20` container into `share/www`; loungedb serves it at `http://127.0.0.1:5984/_utils/`
-from there (or from `[chttpd] docroot`, or `COUCHDB_FAUXTON_DOCROOT`, as CouchDB reads it).
-Databases, documents, views, Mango queries and indexes, permissions, the configuration,
-replication, active tasks and the setup page all work through it.
+The `compat` scripts run in Docker; the Elixir suite comes from a checkout of CouchDB's source
+(`COUCHDB_SRC`); see [compat/README.md](compat/README.md).
 
-The BJData conformance tests also run fixtures through jdaiconv when it is found
-(`$JDAICONV`, or `../jdi/build/jdaiconv`).
+## Contribution and Feedback
+
+loungedb is an open-source project: you can use it, change it, and send your changes back so
+that everyone can enjoy the improvement. Get the source with
+
+```shell
+git clone https://github.com/fangq/loungedb.git loungedb
+```
+
+make your changes, and submit them as a pull request on GitHub. Before committing, run
+`make pretty` (formatting) and `make lint test`; `make hooks` installs a hook that checks the
+formatting before each commit. Questions and suggestions are welcome as GitHub issues.
+
+## Acknowledgement
+
+loungedb follows [Apache CouchDB](https://couchdb.apache.org) (Apache License 2.0): its
+revision trees are ported from `couch_key_tree`, its query server runs CouchDB's `render.js`
+and `mimeparse.js` unchanged, and its behaviour is checked against CouchDB's own tests. Its
+BJData reader and writer are a port of [jdai](https://github.com/NeuroJSON/jdai)'s. It builds
+on these open-source libraries, among others (see `Cargo.lock` and NOTICE):
+
+1. **redb**: https://github.com/cberner/redb — the B-tree store (MIT or Apache 2.0)
+2. **rquickjs and QuickJS**: https://github.com/DelSkayn/rquickjs — JavaScript for views and
+   design functions (MIT)
+3. **ICU4X**: https://github.com/unicode-org/icu4x — Unicode collation (Unicode License v3)
+4. **tokio, axum, hyper**: https://tokio.rs — the HTTP server (MIT)
+5. **zstd, lz4_flex, flate2**: compression (BSD, MIT, and MIT or Apache 2.0)
+6. **reqwest**: https://github.com/seanmonstar/reqwest — the HTTP client of the replicator
+   and the cluster (MIT or Apache 2.0)
+7. **mimalloc**: https://github.com/microsoft/mimalloc — the server's allocator (MIT)
+
+Fauxton (https://github.com/apache/couchdb-fauxton, Apache License 2.0) is not included: it is
+built from its source by `scripts/build-fauxton.sh`.

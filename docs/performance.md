@@ -108,6 +108,10 @@ rebuilt once (layout `+blocks3`).
 
 ## Against CouchDB 3.5.3 (2026-12-10)
 
+The latest run, after the value log, group commit and online compaction, is in the top
+README's Performance section. The tables below are the first run, kept with the changes it
+led to (group commit, the value log).
+
 `compat/run-h2h.sh` runs the same HTTP requests (`crates/http/examples/h2h.rs`) against CouchDB
 3.5.3 (the `couchdb:3` image) and loungedb. Both servers run in that image, on the same 8
 CPUs (4 cores), with the same settings (`compat/h2h.ini`: one shard, warnings-only logs,
