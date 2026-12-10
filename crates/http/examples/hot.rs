@@ -7,6 +7,10 @@
 
 use std::time::Instant;
 
+// the server's allocator
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;

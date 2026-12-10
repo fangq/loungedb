@@ -10,6 +10,8 @@ license = "Apache-2.0"
 authors = ["Qianqian Fang"]
 
 [workspace.dependencies]
+# the server's allocator: allocation is a large share of every request
+mimalloc = { version = "0.1", default-features = false }
 lounge-jvalue = { path = "crates/jvalue" }
 lounge-bjdata = { path = "crates/bjdata" }
 lounge-collate = { path = "crates/collate" }
