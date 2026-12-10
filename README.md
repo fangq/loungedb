@@ -387,11 +387,45 @@ servers compact back to their data in use. (Disk figures from a one-round run af
 - **Against CouchDB at its best with arrays** (the client tiles the volume into attachments
   itself), `_region` is still 7-8 times faster, and the server does the tiling.
 - **For small documents BJData is not faster than JSON**: LoungeDB writes JSON straight from
-  the stored BJData, without building the document.
+  the stored BJData, without building the document (see [JSON or BJData](#json-or-bjdata)).
 - **Where it costs more:** changing a block through `_region` costs more than PUTting the one
   tile attachment it falls in (5.6 against 2.1 ms: the tile is decoded and encoded again, and
   the document's 64 tile references rewritten), though less than CouchDB's 5.0 ms for that
   tile.
+
+### JSON or BJData
+
+The same requests answered as JSON and as BJData (`Accept: application/bjdata`), from
+`cargo run --release -p lounge-http --example formats`: server and client in one process,
+HTTP on loopback, 8 cores. *Decode* is the client's time to parse the response (serde_json
+into a `serde_json::Value`, lounge-bjdata into a `JValue`); JSON / BJData in each cell:
+
+| request | response | 1 client, p50 (ms) | 16 clients (req/s) | decode |
+|---|---:|---:|---:|---:|
+| GET a small document (6 fields) | 171 B / 151 B | 0.02 / 0.02 | 265k / 280k | 0.8 / 0.7 µs |
+| GET a 4 KB metadata document | 4.1 / 4.1 KiB | 0.03 / 0.04 | 202k / 150k | 19 / 18 µs |
+| GET 10,000 floats (a JSON list) | 75 / 88 KiB | 0.38 / 0.32 | 18.7k / 21.3k | 438 / 168 µs |
+| GET 10,000 small integers | 35 / 20 KiB | 0.23 / 0.30 | 29.5k / 22.5k | 257 / 179 µs |
+| GET a 64³ float32 typed array | 1.54 / 1.00 MiB | 28 / 0.89 | 264 / 4,402 | 11.8 ms / 36 µs |
+| GET a 128³ float32 JData volume (zlib tiles) | 5.04 / 3.78 MiB | 3.3 / 0.90 | 937 / 1,382 | 573 / 64 µs |
+| `_all_docs?include_docs`, 100 small documents | 25.5 / 23.1 KiB | 0.10 / 0.22 | 59.4k / 30.0k | 115 / 119 µs |
+| `_all_docs?include_docs`, 10 float lists | 755 / 881 KiB | 4.0 / 3.2 | 2.0k / 2.0k | 4.4 / 1.8 ms |
+| `_bulk_get`, 100 small documents | 19.7 / 17.5 KiB | 0.12 / 0.27 | 52.0k / 23.1k | 104 / 104 µs |
+| `_find` (indexed), 100 small documents | 16.3 / 14.5 KiB | 2.1 / 2.0 | 3.6k / 3.6k | 78 / 74 µs |
+| view, 100 rows | 4.3 / 4.0 KiB | 0.13 / 0.15 | 53.8k / 49.9k | 22 / 23 µs |
+
+Sending the same documents (PUT, one client, p50): a small or 4 KB document 0.4-0.6 ms either
+way; 10,000 floats 2.4 / 1.6 ms; the 64³ typed array 38 / 5.3 ms; the JData volume 8.3 / 3.2 ms.
+
+- **Arrays are where BJData pays.** A typed array has no JSON form but a list of decimal
+  numbers (JData `_ArrayData_`): 1.5 MiB that takes 28 ms to write and 12 ms to parse, against
+  1 MiB of raw floats served in 0.9 ms and decoded in 36 µs, 40 times faster end to end. Tiled
+  JData travels as base64 text in JSON, a third larger and 4 times slower to serve.
+- **Lists of numbers** parse 1.5-2.5 times faster as BJData; floats with few decimals are
+  smaller as text (7 bytes) than as float64 (8), small integers smaller as BJData.
+- **Ordinary documents gain nothing**: sizes within 10-15%, parse times equal. Listings
+  (`_all_docs`, `_bulk_get`) are slower as BJData for now: their JSON is written straight
+  from the stored bytes, their BJData through a document tree.
 
 More on what was measured, and on LoungeDB's own benchmarks, in
 [docs/performance.md](docs/performance.md).

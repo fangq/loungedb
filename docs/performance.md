@@ -233,6 +233,65 @@ stored: the blob store takes 12 ms, and over HTTP (`ROUNDS=1 compat/run-h2h.sh`)
 27.5 ms (CouchDB 39.4), and re-PUTting the whole attachment 22 ms (from 38; CouchDB 60).
 Blobs of one chunk stay on the caller's thread.
 
+### JSON or BJData responses (2026-12-10)
+
+`cargo run --release -p lounge-http --example formats [seconds]` loads 5,000 small documents,
+200 BIDS-like metadata documents (32 channels each, about 4 KB), 100 documents of 10,000 floats
+and 100 of 10,000 small integers (sent as JSON lists), a 64³ float32 typed array (sent as
+BJData) and a 128³ float32 chunked JData volume (64 zlib tiles of 32³), then asks for the same
+things with `Accept: application/json` and `Accept: application/bjdata`. Server and client run
+in one process (4 runtime threads each, 8 cores), over HTTP on loopback; decode is the
+client's parse (serde_json to `Value`, lounge-bjdata to `JValue`), median.
+
+| request | format | response | 1 client: p50 ms | 16 clients: req/s | client decode | p50 + decode |
+|---|---|---:|---:|---:|---:|---:|
+| GET a small document (6 fields) | JSON | 171 B | 0.02 | 265,045 | 0.78 µs | 0.02 |
+| GET a small document (6 fields) | BJData | 151 B | 0.02 | 280,031 | 0.74 µs | 0.02 |
+| GET a 4 KB metadata document (BIDS-like) | JSON | 4.1 KiB | 0.03 | 201,723 | 19.0 µs | 0.05 |
+| GET a 4 KB metadata document (BIDS-like) | BJData | 4.1 KiB | 0.04 | 149,770 | 17.6 µs | 0.06 |
+| GET 10,000 floats (a JSON list) | JSON | 75.3 KiB | 0.38 | 18,665 | 438 µs | 0.81 |
+| GET 10,000 floats (a JSON list) | BJData | 88.0 KiB | 0.32 | 21,253 | 168 µs | 0.48 |
+| GET 10,000 small integers (a JSON list) | JSON | 34.7 KiB | 0.23 | 29,462 | 257 µs | 0.49 |
+| GET 10,000 small integers (a JSON list) | BJData | 19.6 KiB | 0.30 | 22,544 | 179 µs | 0.48 |
+| GET a 64³ float32 typed array (1 MiB) | JSON | 1.54 MiB | 28.0 | 264 | 11.8 ms | 39.9 |
+| GET a 64³ float32 typed array (1 MiB) | BJData | 1.00 MiB | 0.89 | 4,402 | 35.6 µs | 0.93 |
+| GET a 128³ float32 JData volume (64 zlib tiles) | JSON | 5.04 MiB | 3.34 | 937 | 573 µs | 3.91 |
+| GET a 128³ float32 JData volume (64 zlib tiles) | BJData | 3.78 MiB | 0.90 | 1,382 | 63.6 µs | 0.96 |
+| `_all_docs?include_docs`, 100 small documents | JSON | 25.5 KiB | 0.10 | 59,366 | 115 µs | 0.22 |
+| `_all_docs?include_docs`, 100 small documents | BJData | 23.1 KiB | 0.22 | 30,030 | 119 µs | 0.34 |
+| `_all_docs?include_docs`, 10 float lists | JSON | 754.5 KiB | 3.98 | 1,995 | 4.44 ms | 8.42 |
+| `_all_docs?include_docs`, 10 float lists | BJData | 880.6 KiB | 3.15 | 1,956 | 1.77 ms | 4.92 |
+| `_bulk_get`, 100 small documents | JSON | 19.7 KiB | 0.12 | 52,034 | 104 µs | 0.22 |
+| `_bulk_get`, 100 small documents | BJData | 17.5 KiB | 0.27 | 23,103 | 104 µs | 0.37 |
+| `_find` (indexed), 100 small documents | JSON | 16.3 KiB | 2.14 | 3,579 | 78.4 µs | 2.22 |
+| `_find` (indexed), 100 small documents | BJData | 14.5 KiB | 2.04 | 3,561 | 74.4 µs | 2.11 |
+| view, 100 rows | JSON | 4.3 KiB | 0.13 | 53,848 | 21.7 µs | 0.15 |
+| view, 100 rows | BJData | 4.0 KiB | 0.15 | 49,867 | 23.3 µs | 0.17 |
+
+| PUT a new document | format | request | 1 client: p50 ms |
+|---|---|---:|---:|
+| small document | JSON | 101 B | 0.43 |
+| small document | BJData | 88 B | 0.47 |
+| 4 KB metadata document | JSON | 4.0 KiB | 0.56 |
+| 4 KB metadata document | BJData | 4.0 KiB | 0.57 |
+| 10,000 floats | JSON | 75.3 KiB | 2.43 |
+| 10,000 floats | BJData | 87.9 KiB | 1.59 |
+| 64³ float32 typed array | JSON | 1.54 MiB | 37.9 |
+| 64³ float32 typed array | BJData | 1.00 MiB | 5.26 |
+| 128³ JData volume | JSON | 5.04 MiB | 8.30 |
+| 128³ JData volume | BJData | 3.78 MiB | 3.24 |
+
+- A typed array's JSON form is JData's `_ArrayData_`, a list of decimal numbers: writing it
+  (28 ms) and parsing it (12 ms) cost 40 times BJData's raw bytes. The tiled volume's JSON
+  carries its tiles as base64.
+- `_all_docs?include_docs` and `_bulk_get` serve half as many requests as BJData as as JSON:
+  their JSON is transcoded from each stored body row by row
+  (`lounge_bjdata::write_json_members`), while their BJData is built as a `JValue` and encoded.
+  Splicing the stored BJData bodies into the response would remove the difference. The 4 KB
+  metadata document is a smaller case of the same (150k against 202k/s).
+- Floats with 3 decimals are 7-8 bytes as text and 8 as float64: BJData lists of them are
+  larger, but parse 2.6 times faster.
+
 ## Designs
 
 - **Compaction alongside reads and writes** (`Store::compact_log`, `Database::compact_with`):
