@@ -122,7 +122,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 // a design document's index, in its own file
                 ["_compact", ddoc] => only(&req, &[Method::POST], || {
                     let ix = crate::views::index_of(&h, &format!("_design/{ddoc}"))?;
-                    let f = ix.file(&h.db).map_err(crate::views::view_error)?;
+                    let f = ix.file(h.one()?).map_err(crate::views::view_error)?;
                     std::thread::spawn(move || f.compact());
                     Ok(json(202, &ok_with(vec![])))
                 }),
@@ -755,9 +755,9 @@ fn related_doc(h: &DbHandle, id: &str, d: &Object, boundary: &str) -> Result<(St
                 let stored = h.db.attachment(id, rev.as_ref(), name)?;
                 // encoded when the document says so (att_encoding_info), else decoded
                 let data = if a.get("encoding").is_some() {
-                    h.db.attachment_raw(&stored)?
+                    h.db.attachment_raw(id, &stored)?
                 } else {
-                    h.db.attachment_data(&stored, None)?
+                    h.db.attachment_data(id, &stored, None)?
                 };
                 atts.push((name.to_string(), stored.content_type, data));
             }
@@ -915,7 +915,7 @@ fn get_att(h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
             return Ok(r);
         }
         Ok(Some((lo, hi))) => {
-            let mut r = raw(206, &a.content_type, h.db.attachment_data(&a, Some((lo, hi)))?);
+            let mut r = raw(206, &a.content_type, h.db.attachment_data(id, &a, Some((lo, hi)))?);
             if let Ok(v) = HeaderValue::from_str(&format!("bytes {lo}-{}/{}", hi - 1, a.length)) {
                 r.headers_mut().insert(header::CONTENT_RANGE, v);
             }
@@ -923,12 +923,12 @@ fn get_att(h: &DbHandle, id: &str, name: &str, req: &Req) -> ApiResult {
         }
         // a client that takes gzip gets the stored bytes (chttpd_db:db_attachment_req/4)
         Ok(None) if a.gzip && accepts_gzip(req) => {
-            let mut r = raw(200, &a.content_type, h.db.attachment_raw(&a)?);
+            let mut r = raw(200, &a.content_type, h.db.attachment_raw(id, &a)?);
             r.headers_mut()
                 .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
             r
         }
-        Ok(None) => raw(200, &a.content_type, h.db.attachment_data(&a, None)?),
+        Ok(None) => raw(200, &a.content_type, h.db.attachment_data(id, &a, None)?),
     };
     let hd = r.headers_mut();
     hd.insert(header::ETAG, HeaderValue::from_str(&etag).expect("base64 is ASCII"));

@@ -67,7 +67,7 @@ pub fn jpath(h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
     };
     let mut sub = found.ok_or_else(|| ApiError::not_found(format!("no value at {p}")))?;
     let binary = req.wants_bjdata();
-    h.db.render_value(&mut sub, binary)?;
+    h.db.render_value(id, &mut sub, binary)?;
     Ok(req.reply(200, &sub))
 }
 
@@ -136,7 +136,7 @@ fn read(h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
     let (lo, hi) = parse_region(req.param("r"), &l.dims)?;
     let bytes = l
         .read_region(&lo, &hi, |c| {
-            h.db.payload_data(items[c])
+            h.db.payload_data(id, items[c])
                 .map_err(|e| lounge_jdata::Error::Corrupt(e.reason()))
         })
         .map_err(jerr)?;
@@ -165,7 +165,7 @@ fn read(h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
         complex: false,
         data: bytes,
     }));
-    h.db.render_value(&mut out, req.wants_bjdata())?;
+    h.db.render_value(id, &mut out, req.wants_bjdata())?;
     Ok(req.reply(200, &out))
 }
 
@@ -204,13 +204,13 @@ fn write(couch: &Couch, h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult
     };
     let changed = l
         .write_region(&lo, &hi, &data, |c| {
-            h.db.payload_data(&items[c])
+            h.db.payload_data(id, &items[c])
                 .map_err(|e| lounge_jdata::Error::Corrupt(e.reason()))
         })
         .map_err(jerr)?;
     let mut new_items = items;
     for (c, bytes) in changed {
-        new_items[c] = h.db.put_payload(&bytes)?;
+        new_items[c] = h.db.put_payload(id, &bytes)?;
     }
     let target = path::lookup_mut(&mut v, &steps).and_then(|x| match x {
         JValue::Object(o) => o.get_mut("_ArrayZipData_"),

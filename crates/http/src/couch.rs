@@ -66,13 +66,25 @@ impl Default for Config {
 
 /// An open database and its change notifier.
 pub struct DbHandle {
-    pub db: Database,
+    /// The database, of one shard or several.
+    pub db: lounge_fabric::Db,
     pub notifier: Notifier,
     name: String,
     couch: std::sync::Weak<Couch>,
 }
 
 impl DbHandle {
+    /// The database's one shard, for what does not span shards yet (views, `_find`).
+    pub(crate) fn one(&self) -> Result<&Database, ApiError> {
+        self.db.single_shard().ok_or_else(|| {
+            ApiError::new(
+                501,
+                "not_implemented",
+                "views and _find on a database of several shards are not supported yet",
+            )
+        })
+    }
+
     /// The server this database belongs to, while it runs.
     pub(crate) fn server(&self) -> Option<Arc<Couch>> {
         self.couch.upgrade()
@@ -282,7 +294,7 @@ impl Couch {
     fn handle(&self, name: &str, db: Database) -> Result<Arc<DbHandle>, ApiError> {
         let seq = db.info()?.update_seq;
         Ok(Arc::new(DbHandle {
-            db,
+            db: lounge_fabric::Db::single(db),
             notifier: Notifier::new(seq),
             name: name.into(),
             couch: self.me.clone(),
@@ -371,7 +383,9 @@ impl Couch {
         // its feeds end with it, and its indexes
         if let Some(h) = &open {
             h.notifier.close();
-            lounge_views::files::forget(h.db.instance(), None, false);
+            for d in h.db.shards() {
+                lounge_views::files::forget(d.instance(), None, false);
+            }
         }
         if let Some(p) = self.path_of(name) {
             lounge_views::files::forget(0, Some(&p), true);

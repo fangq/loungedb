@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderValue, Method};
 use axum::response::Response;
-use lounge_changes::{format_seq, parse_since, Since};
+use lounge_changes::{parse_since_vec, SeqVec, SinceVec};
 use lounge_db::{ChangesStyle, OpenOptions};
 use lounge_jvalue::{JValue, Object};
 use tokio::sync::mpsc;
@@ -46,7 +46,8 @@ enum Filter {
 #[derive(Clone, Debug)]
 struct Args {
     feed: Feed,
-    since: u64,
+    /// A sequence per shard.
+    since: SeqVec,
     limit: Option<u64>,
     descending: bool,
     include_docs: bool,
@@ -78,9 +79,9 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
         }
     };
     let since_text = req.header("last-event-id").or(req.param("since")).unwrap_or("0");
-    let since = match parse_since(since_text) {
-        Since::Seq(n) => n,
-        Since::Now => h.db.info()?.update_seq,
+    let since = match parse_since_vec(since_text, h.db.q()) {
+        SinceVec::Seq(v) => v,
+        SinceVec::Now => h.db.seq()?,
     };
     let style = match req.param("style").unwrap_or("main_only") {
         "main_only" => ChangesStyle::MainOnly,
@@ -217,15 +218,24 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
 
 /// One batch of change rows after `since`.
 struct Batch {
-    rows: Vec<(u64, JValue)>,
+    /// Each row with its sequence (as clients see it).
+    rows: Vec<(String, JValue)>,
     /// The sequence to report or continue from.
-    last_seq: u64,
+    last_seq: SeqVec,
     pending: u64,
 }
 
-fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiError> {
-    let mut found = Vec::new();
-    let mut last_seen = since;
+fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, ApiError> {
+    // the changes kept, each with the feed's sequence at it: where it was, with its shard's
+    // part at the change
+    let mut found: Vec<(SeqVec, lounge_db::Change)> = Vec::new();
+    let mut progress = if a.descending {
+        SeqVec::zero(h.db.q())
+    } else {
+        since.clone()
+    };
+    // descending: each shard's last row
+    let mut last_found = SeqVec::zero(h.db.q());
     // a filter function's context, for this batch
     let js = match &a.filter {
         Filter::Js { ddoc, src, .. } => {
@@ -237,84 +247,81 @@ fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiE
         _ => None,
     };
     let mut failed = None;
-    let update_seq =
-        h.db.changes(if a.descending { 0 } else { since }, a.descending, a.style, &mut |c| {
-            if (found.len() as u64) >= limit {
-                return false;
+    let start = if a.descending {
+        SeqVec::zero(h.db.q())
+    } else {
+        since.clone()
+    };
+    let resume = h.db.changes(&start, a.descending, a.style, &mut |shard, c| {
+        if (found.len() as u64) >= limit {
+            return false;
+        }
+        progress.0[shard] = c.seq;
+        let keep = match &a.filter {
+            Filter::None => true,
+            Filter::DbEvents => crate::db_updates::event_of(&c.id).is_some(),
+            Filter::DocIds(ids) => ids.contains(&c.id),
+            Filter::Design => c.id.starts_with("_design/"),
+            Filter::Selector(sel) => {
+                let rev = c.revs.first().cloned();
+                match h.db.open_doc(
+                    &c.id,
+                    &lounge_db::OpenOptions {
+                        rev,
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(d) => sel.matches(&JValue::Object(d)),
+                    Err(_) => false,
+                }
             }
-            last_seen = c.seq;
-            let keep = match &a.filter {
-                Filter::None => true,
-                Filter::DbEvents => crate::db_updates::event_of(&c.id).is_some(),
-                Filter::DocIds(ids) => ids.contains(&c.id),
-                Filter::Design => c.id.starts_with("_design/"),
-                Filter::Selector(sel) => {
-                    let rev = c.revs.first().cloned();
-                    match h.db.open_doc(
-                        &c.id,
-                        &lounge_db::OpenOptions {
-                            rev,
-                            ..Default::default()
-                        },
-                    ) {
-                        Ok(d) => sel.matches(&JValue::Object(d)),
-                        Err(_) => false,
+            Filter::Js { map, req, .. } => {
+                let (js, f) = js.as_ref().expect("compiled");
+                let rev = c.revs.first().cloned();
+                let doc = match h.db.open_doc(
+                    &c.id,
+                    &lounge_db::OpenOptions {
+                        rev,
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(d) => to_json(&JValue::Object(d)),
+                    Err(_) => return true,
+                };
+                let r = if *map {
+                    js.map(&[*f], &doc)
+                        .map(|v| v.first().is_some_and(|x| x.as_ref().is_ok_and(|rows| !rows.is_empty())))
+                } else {
+                    js.filter(*f, &doc, req)
+                };
+                match r {
+                    Ok(b) => b,
+                    Err(e) => {
+                        failed = Some(js_error(e));
+                        return false;
                     }
                 }
-                Filter::Js { map, req, .. } => {
-                    let (js, f) = js.as_ref().expect("compiled");
-                    let rev = c.revs.first().cloned();
-                    let doc = match h.db.open_doc(
-                        &c.id,
-                        &lounge_db::OpenOptions {
-                            rev,
-                            ..Default::default()
-                        },
-                    ) {
-                        Ok(d) => to_json(&JValue::Object(d)),
-                        Err(_) => return true,
-                    };
-                    let r = if *map {
-                        js.map(&[*f], &doc)
-                            .map(|v| v.first().is_some_and(|x| x.as_ref().is_ok_and(|rows| !rows.is_empty())))
-                    } else {
-                        js.filter(*f, &doc, req)
-                    };
-                    match r {
-                        Ok(b) => b,
-                        Err(e) => {
-                            failed = Some(js_error(e));
-                            return false;
-                        }
-                    }
-                }
-            };
-            if keep {
-                found.push(c);
             }
-            true
-        })?;
+        };
+        if keep {
+            last_found.0[shard] = c.seq;
+            found.push((progress.clone(), c));
+        }
+        true
+    })?;
     if let Some(e) = failed {
         return Err(e);
     }
-    let limited = (found.len() as u64) >= limit;
-    let last_seq = if a.descending {
-        found.last().map_or(0, |c| c.seq)
-    } else if limited {
-        last_seen
-    } else {
-        update_seq.max(since)
-    };
+    // ascending: where the shards' reads ended (the last change taken where the limit
+    // stopped them); descending: the last rows
+    let last_seq = if a.descending { last_found } else { resume };
     let mut rows = Vec::with_capacity(found.len());
     if matches!(a.filter, Filter::DbEvents) {
-        for c in found {
+        for (seq, c) in found {
             let (db, kind) = crate::db_updates::event_of(&c.id).expect("filtered");
-            let row = obj(vec![
-                ("db_name", s(db)),
-                ("type", s(kind)),
-                ("seq", s(format_seq(c.seq))),
-            ]);
-            rows.push((c.seq, row));
+            let seq = seq.format();
+            let row = obj(vec![("db_name", s(db)), ("type", s(kind)), ("seq", s(&seq))]);
+            rows.push((seq, row));
         }
         return Ok(Batch {
             rows,
@@ -322,9 +329,10 @@ fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiE
             pending: 0,
         });
     }
-    for c in found {
+    for (seq, c) in found {
+        let seq = seq.format();
         let mut row = vec![
-            ("seq", s(format_seq(c.seq))),
+            ("seq", s(&seq)),
             ("id", s(&c.id)),
             (
                 "changes",
@@ -345,12 +353,12 @@ fn collect(h: &DbHandle, a: &Args, since: u64, limit: u64) -> Result<Batch, ApiE
             let doc = h.db.open_doc(&c.id, &o).map_or(JValue::Null, JValue::Object);
             row.push(("doc", doc));
         }
-        rows.push((c.seq, obj(row)));
+        rows.push((seq, obj(row)));
     }
     let pending = if a.descending {
         0
     } else {
-        h.db.pending_changes(last_seq)?
+        h.db.pending_changes(&last_seq)?
     };
     Ok(Batch {
         rows,
@@ -391,12 +399,12 @@ pub async fn changes(couch: Arc<Couch>, db: String, req: Req) -> Result<Response
 async fn stream_or_normal(h: Arc<DbHandle>, args: Args) -> Result<Response, ApiError> {
     if args.feed == Feed::Normal {
         let (h2, a2) = (h.clone(), args.clone());
-        let b = blocking(move || collect(&h2, &a2, a2.since, a2.limit.unwrap_or(u64::MAX))).await?;
+        let b = blocking(move || collect(&h2, &a2, &a2.since, a2.limit.unwrap_or(u64::MAX))).await?;
         let rows: Vec<String> = b.rows.iter().map(|(_, r)| to_json(r)).collect();
         let text = format!(
             "{{\"results\":[\n{}\n],\n\"last_seq\":{}{}}}\n",
             rows.join(",\n"),
-            to_json(&s(format_seq(b.last_seq))),
+            to_json(&s(b.last_seq.format())),
             pending_field(&args, b.pending)
         );
         return Ok(respond(Body::from(text), false));
@@ -448,9 +456,9 @@ pub async fn db_updates(couch: Arc<Couch>, req: Req) -> Result<Response, ApiErro
                     .map_err(|_| ApiError::bad_request("invalid_integer")),
             }
         };
-        let since = match parse_since(req.param("since").unwrap_or("0")) {
-            Since::Seq(n) => n,
-            Since::Now => h.db.info()?.update_seq,
+        let since = match parse_since_vec(req.param("since").unwrap_or("0"), h.db.q()) {
+            SinceVec::Seq(v) => v,
+            SinceVec::Now => h.db.seq()?,
         };
         let heartbeat = match req.param("heartbeat") {
             None | Some("false") => None,
@@ -478,7 +486,7 @@ pub async fn db_updates(couch: Arc<Couch>, req: Req) -> Result<Response, ApiErro
     if args.limit == Some(0) && args.feed == Feed::Normal {
         let text = format!(
             "{{\"results\":[\n\n],\n\"last_seq\":{}}}\n",
-            to_json(&s(format_seq(args.since)))
+            to_json(&s(args.since.format()))
         );
         return Ok(respond(Body::from(text), false));
     }
@@ -512,25 +520,26 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
     let mut updates = h.notifier.subscribe();
     updates.borrow_and_update();
     let deadline = (a.heartbeat.is_none()).then(|| tokio::time::Instant::now() + a.timeout);
-    let mut since = a.since;
+    let mut since = a.since.clone();
     let mut sent = 0u64;
     let limit = a.limit.unwrap_or(u64::MAX);
-    let mut last_seq = since;
+    let mut last_seq = since.clone();
     let mut pending = 0;
-    let mut beat_seq: Option<u64> = None;
+    let mut beat_seq: Option<SeqVec> = None;
     if a.feed == Feed::Longpoll && !send("{\"results\":[\n".into()).await {
         return;
     }
     'outer: loop {
         let (h2, a2) = (h.clone(), a.clone());
-        let batch = match blocking(move || collect(&h2, &a2, since, limit - sent)).await {
+        let s2 = since.clone();
+        let batch = match blocking(move || collect(&h2, &a2, &s2, limit - sent)).await {
             Ok(b) => b,
             Err(_) => break,
         };
         for (seq, row) in &batch.rows {
             let line = match a.feed {
                 Feed::Continuous => format!("{}\n", to_json(row)),
-                Feed::EventSource => format!("data: {}\nid: {}\n\n", to_json(row), to_json(&s(format_seq(*seq)))),
+                Feed::EventSource => format!("data: {}\nid: {}\n\n", to_json(row), to_json(&s(seq))),
                 _ => format!("{}{}", if sent > 0 { ",\n" } else { "" }, to_json(row)),
             };
             if !send(line).await {
@@ -538,8 +547,8 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
             }
             sent += 1;
         }
-        since = batch.last_seq.max(since);
-        last_seq = since;
+        since = SeqVec(batch.last_seq.0.iter().zip(&since.0).map(|(a, b)| *a.max(b)).collect());
+        last_seq = since.clone();
         pending = batch.pending;
         if sent >= limit || (a.feed == Feed::Longpoll && sent > 0) {
             break;
@@ -559,8 +568,8 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
                 }
                 _ = async { beat.expect("guarded").await }, if a.heartbeat.is_some() => {
                     // chttpd_db:heartbeat_seq_due/2: the sequence once it differs from the last sent
-                    let with_seq = a.heartbeat_seq && beat_seq != Some(last_seq);
-                    let seq_json = || to_json(&s(format_seq(last_seq)));
+                    let with_seq = a.heartbeat_seq && beat_seq.as_ref() != Some(&last_seq);
+                    let seq_json = || to_json(&s(last_seq.format()));
                     let hb = match (a.feed, with_seq) {
                         (Feed::EventSource, true) => format!("event: heartbeat\ndata: \nid: {}\n\n", seq_json()),
                         (Feed::EventSource, false) => "event: heartbeat\ndata: \n\n".to_string(),
@@ -570,7 +579,7 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
                         _ => "\n".to_string(),
                     };
                     if with_seq {
-                        beat_seq = Some(last_seq);
+                        beat_seq = Some(last_seq.clone());
                     }
                     if !send(hb).await {
                         return;
@@ -584,12 +593,12 @@ async fn feed(h: Arc<DbHandle>, a: Args, tx: mpsc::Sender<Bytes>) {
     let end = match a.feed {
         Feed::Continuous => format!(
             "{{\"last_seq\":{}{}}}\n",
-            to_json(&s(format_seq(last_seq))),
+            to_json(&s(last_seq.format())),
             pending_field(&a, pending)
         ),
         Feed::Longpoll => format!(
             "\n],\n\"last_seq\":{}{}}}\n",
-            to_json(&s(format_seq(last_seq))),
+            to_json(&s(last_seq.format())),
             pending_field(&a, pending)
         ),
         _ => String::new(),

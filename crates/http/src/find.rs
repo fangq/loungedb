@@ -923,7 +923,7 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                     ..Default::default()
                 };
                 update = Update::False;
-                let ViewResult::Map { rows, .. } = vi.query(&h.db, &ix.name, &q).map_err(view_error)? else {
+                let ViewResult::Map { rows, .. } = vi.query(h.one()?, &ix.name, &q).map_err(view_error)? else {
                     break;
                 };
                 let n = rows.len() as u64;

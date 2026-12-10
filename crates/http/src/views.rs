@@ -170,7 +170,7 @@ pub fn view(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
     };
     let ix = index_of(h, ddoc)?;
     let (q, with_seq) = parse_query(req, &body)?;
-    let r = ix.query(&h.db, view, &q).map_err(view_error)?;
+    let r = ix.query(h.one()?, view, &q).map_err(view_error)?;
     let mut out = result_json(&r, with_seq);
     if with_seq {
         if let JValue::Object(o) = &mut out {
@@ -203,7 +203,10 @@ pub fn queries(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
             ..req.clone()
         };
         let (q, with_seq) = parse_query(&bare, qo)?;
-        results.push(result_json(&ix.query(&h.db, view, &q).map_err(view_error)?, with_seq));
+        results.push(result_json(
+            &ix.query(h.one()?, view, &q).map_err(view_error)?,
+            with_seq,
+        ));
     }
     Ok(req.reply(200, &obj(vec![("results", JValue::Array(results))])))
 }
@@ -214,7 +217,7 @@ pub fn info(h: &DbHandle, ddoc: &str, req: &Req) -> ApiResult {
         return Err(ApiError::method_not_allowed("GET"));
     }
     let ix = index_of(h, ddoc)?;
-    let vi = lounge_views::info(&ix, &h.db).map_err(view_error)?;
+    let vi = lounge_views::info(&ix, h.one()?).map_err(view_error)?;
     let name = ddoc.strip_prefix("_design/").unwrap_or(ddoc);
     Ok(json(200, &obj(vec![("name", s(name)), ("view_index", vi)])))
 }
@@ -224,6 +227,6 @@ pub fn cleanup(h: &DbHandle, req: &Req) -> ApiResult {
     if req.method != Method::POST {
         return Err(ApiError::method_not_allowed("POST"));
     }
-    lounge_views::cleanup(&h.db).map_err(view_error)?;
+    lounge_views::cleanup(h.one()?).map_err(view_error)?;
     Ok(json(202, &ok_with(vec![])))
 }

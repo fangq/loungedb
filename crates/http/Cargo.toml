@@ -12,6 +12,7 @@ lounge-db.workspace = true
 lounge-bjdata.workspace = true
 lounge-jdata.workspace = true
 lounge-views.workspace = true
+lounge-fabric.workspace = true
 lounge-mango.workspace = true
 lounge-js.workspace = true
 lounge-auth.workspace = true
