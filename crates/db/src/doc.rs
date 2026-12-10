@@ -122,6 +122,21 @@ impl Doc {
 
     /// `_id`, `_rev`, the fields, and `_deleted` when deleted (`couch_doc:to_json_obj/2` before
     /// the optional members, which the caller appends).
+    /// [`Doc::to_json`], the fields moved out rather than copied (the body is left empty).
+    pub fn take_json(&mut self) -> Object {
+        let body = std::mem::take(&mut self.body);
+        let mut o = Object::with_capacity(body.len() + 3);
+        o.insert("_id".into(), JValue::Str(self.id.as_str().into()));
+        if let Some(rev) = self.rev() {
+            o.insert("_rev".into(), JValue::Str(rev.to_string().into()));
+        }
+        o.extend(body);
+        if self.deleted {
+            o.insert("_deleted".into(), JValue::Bool(true));
+        }
+        o
+    }
+
     pub fn to_json(&self) -> Object {
         let mut o = Object::with_capacity(self.body.len() + 3);
         o.insert("_id".into(), JValue::Str(self.id.as_str().into()));

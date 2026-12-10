@@ -29,7 +29,7 @@ fn mango_error(status: u16, error: &str, reason: impl Into<String>) -> ApiError 
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    lounge_revtree::rev::hex(b)
 }
 
 /// A json index.

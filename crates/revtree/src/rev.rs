@@ -87,10 +87,29 @@ impl Rev {
     }
 }
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// Lowercase hex of bytes, appended (a table, no formatting machinery: revision ids are
+/// written for every row of every listing).
+pub fn push_hex(out: &mut String, b: &[u8]) {
+    out.reserve(b.len() * 2);
+    for &x in b {
+        out.push(HEX[(x >> 4) as usize] as char);
+        out.push(HEX[(x & 15) as usize] as char);
+    }
+}
+
+/// Lowercase hex of bytes.
+pub fn hex(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    push_hex(&mut s, b);
+    s
+}
+
 /// `couch_doc:revid_to_str/2`.
 pub fn id_to_str(pos: u64, id: &RevId) -> String {
     if pos != 0 && id.0.len() == 16 {
-        id.0.iter().map(|b| format!("{b:02x}")).collect()
+        hex(&id.0)
     } else {
         String::from_utf8_lossy(&id.0).into_owned()
     }
@@ -98,7 +117,18 @@ pub fn id_to_str(pos: u64, id: &RevId) -> String {
 
 impl fmt::Display for Rev {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}-{}", self.pos, self.id_str())
+        fmt::Display::fmt(&self.pos, f)?;
+        f.write_str("-")?;
+        if self.pos != 0 && self.id.0.len() == 16 {
+            let mut buf = [0u8; 32];
+            for (i, &x) in self.id.0.iter().enumerate() {
+                buf[2 * i] = HEX[(x >> 4) as usize];
+                buf[2 * i + 1] = HEX[(x & 15) as usize];
+            }
+            f.write_str(std::str::from_utf8(&buf).expect("hex is ASCII"))
+        } else {
+            f.write_str(&String::from_utf8_lossy(&self.id.0))
+        }
     }
 }
 

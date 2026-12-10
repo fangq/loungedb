@@ -113,6 +113,10 @@ impl Range {
         self.read(|c| c.open_doc(id, o))
     }
 
+    pub fn open_docs(&self, list: &[(String, Option<Rev>)], o: &OpenOptions) -> R<Vec<Result<Object, Error>>> {
+        self.read(|c| c.open_docs(list, o))
+    }
+
     pub fn open_revs(&self, id: &str, which: &OpenRevs, latest: bool, o: &OpenOptions) -> R<Vec<Result<Object, Rev>>> {
         self.read(|c| c.open_revs(id, which, latest, o))
     }

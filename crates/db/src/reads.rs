@@ -209,7 +209,7 @@ impl Database {
             for (row, info) in rows.iter_mut().zip(&infos) {
                 let Some(rev) = &row.rev else { continue };
                 let (doc, path) = read_rev(&r, info, rev)?.ok_or(Error::NotFound("missing"))?;
-                row.doc = Some(doc_json(&r, &doc, &path, info, &o)?);
+                row.doc = Some(doc_json(&r, doc, &path, info, &o)?);
             }
         }
         Ok(AllDocs {
@@ -484,14 +484,12 @@ impl Database {
 
     /// How many documents changed after `seq` (`pending` in a `_changes` response).
     pub fn pending_changes(&self, seq: u64) -> Result<u64, Error> {
+        // from the count blocks: all the changes, less those up to `seq` (O(n/B + B))
         let r = self.store().read()?;
-        let from = seq.saturating_add(1).to_be_bytes();
-        let mut n = 0u64;
-        r.scan(BY_SEQ, Bound::Included(&from), Bound::Unbounded, false, &mut |_, _| {
-            n += 1;
-            true
-        })?;
-        Ok(n)
+        let blocks = crate::db::seq_blocks();
+        let total = blocks.rank(&r, &u64::MAX.to_be_bytes(), true)?.unwrap_or(0);
+        let upto = blocks.rank(&r, &seq.to_be_bytes(), true)?.unwrap_or(0);
+        Ok(total.saturating_sub(upto))
     }
 
     /// `open_revs`: the revisions asked for (with `latest`, the leaves under each), each as a
@@ -527,7 +525,7 @@ impl Database {
             match value {
                 RevValue::Missing => out.push(Err(rev)),
                 RevValue::Leaf(_) => match read_rev(&r, &info, &rev)? {
-                    Some((doc, rpath)) => out.push(Ok(doc_json(&r, &doc, &rpath, &info, o)?)),
+                    Some((doc, rpath)) => out.push(Ok(doc_json(&r, doc, &rpath, &info, o)?)),
                     None => out.push(Err(rev)),
                 },
             }

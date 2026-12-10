@@ -113,6 +113,30 @@ impl Shard {
         }
     }
 
+    pub fn open_docs(&self, list: &[(String, Option<Rev>)], o: &OpenOptions) -> R<Vec<Result<Object, Error>>> {
+        match self {
+            Shard::Local(d) => d.open_docs(list, o),
+            Shard::Remote(r) => {
+                let items = list
+                    .iter()
+                    .map(|(id, rev)| obj(vec![("id", s(id)), ("rev", rev_opt(rev.as_ref()))]))
+                    .collect();
+                let v = r.call(
+                    "open_docs",
+                    vec![("list", JValue::Array(items)), ("opts", wire::open_options(o))],
+                )?;
+                v.as_array()
+                    .ok_or_else(|| Error::Corrupt("open_docs".into()))?
+                    .iter()
+                    .map(|x| match opt(x, "ok") {
+                        Some(JValue::Object(d)) => Ok(Ok(d.clone())),
+                        _ => Ok(Err(wire::error_of(x))),
+                    })
+                    .collect()
+            }
+        }
+    }
+
     pub fn open_revs(&self, id: &str, which: &OpenRevs, latest: bool, o: &OpenOptions) -> R<Vec<Result<Object, Rev>>> {
         match self {
             Shard::Local(d) => d.open_revs(id, which, latest, o),
@@ -490,6 +514,21 @@ pub fn serve(db: &Database, op: &str, a: &JValue, validator_of: ValidatorOf<'_>)
     Ok(match op {
         "get_doc" => wire::doc(&db.get_doc(&id()?, rev()?.as_ref())?),
         "open_doc" => JValue::Object(db.open_doc(&id()?, &wire::open_options_of(get(a, "opts")?)?)?),
+        "open_docs" => {
+            let list = get_list(a, "list")?
+                .iter()
+                .map(|x| Ok((get_str(x, "id")?, opt(x, "rev").map(wire::rev_of).transpose()?)))
+                .collect::<R<Vec<_>>>()?;
+            JValue::Array(
+                db.open_docs(&list, &wire::open_options_of(get(a, "opts")?)?)?
+                    .into_iter()
+                    .map(|r| match r {
+                        Ok(d) => obj(vec![("ok", JValue::Object(d))]),
+                        Err(e) => wire::error(&e),
+                    })
+                    .collect(),
+            )
+        }
         "open_revs" => wire::open_revs_result(&db.open_revs(
             &id()?,
             &wire::open_revs_of(get(a, "which")?)?,

@@ -44,6 +44,10 @@ pub(crate) const DOC_DEL_COUNT: &[u8] = b"doc_del_count";
 const REVS_LIMIT: &[u8] = b"revs_limit";
 /// Counts of live documents by block of ids, for `_all_docs` offsets.
 pub(crate) const ID_BLOCKS: Table = Table("id_blocks");
+/// Count blocks over `by_seq` (every entry): how many changes come after a sequence.
+pub(crate) const SEQ_BLOCKS: Table = Table("seq_blocks");
+/// Set once the seq blocks are kept (databases made before them get them on open).
+const SEQ_BLOCKS_KEPT: &[u8] = b"seq_blocks";
 /// Set once the id blocks are kept (files made before them get theirs when opened).
 const ID_BLOCKS_KEPT: &[u8] = b"id_blocks";
 
@@ -60,6 +64,36 @@ pub(crate) fn id_blocks() -> lounge_storage::CountBlocks<'static> {
         max: 512,
         counted: &live,
     }
+}
+
+fn any(_: &[u8]) -> bool {
+    true
+}
+
+/// The count blocks of the changes (`by_seq`).
+pub(crate) fn seq_blocks() -> lounge_storage::CountBlocks<'static> {
+    lounge_storage::CountBlocks {
+        blocks: SEQ_BLOCKS,
+        items: BY_SEQ,
+        prefix_len: 0,
+        max: 512,
+        counted: &any,
+    }
+}
+
+/// Records a document's change at `seq`, counted.
+pub(crate) fn put_seq(w: &mut WriteTxn, seq: u64, id: &str) -> Result<(), Error> {
+    w.put(BY_SEQ, &seq.to_be_bytes(), id.as_bytes())?;
+    seq_blocks().add(w, &seq.to_be_bytes())?;
+    Ok(())
+}
+
+/// Forgets a document's earlier change at `seq`.
+pub(crate) fn delete_seq(w: &mut WriteTxn, seq: u64) -> Result<(), Error> {
+    if w.delete(BY_SEQ, &seq.to_be_bytes())? {
+        seq_blocks().remove(w, &seq.to_be_bytes())?;
+    }
+    Ok(())
 }
 
 /// Keeps the id blocks in step with a document going live or not.
@@ -256,6 +290,12 @@ impl Database {
             let mut w = store.write()?;
             id_blocks().rebuild(&mut w)?;
             w.put(META, ID_BLOCKS_KEPT, &[1])?;
+            w.commit()?;
+        }
+        if store.read()?.get(META, SEQ_BLOCKS_KEPT)?.is_none() {
+            let mut w = store.write()?;
+            seq_blocks().rebuild(&mut w)?;
+            w.put(META, SEQ_BLOCKS_KEPT, &[1])?;
             w.commit()?;
         }
         Ok(Database {
@@ -497,9 +537,9 @@ impl Database {
                 w.delete(BODIES, &body_key(id, gone))?;
             }
             if old.seq != 0 {
-                w.delete(BY_SEQ, &old.seq.to_be_bytes())?;
+                delete_seq(&mut w, old.seq)?;
             }
-            w.put(BY_SEQ, &seq.to_be_bytes(), id.as_bytes())?;
+            put_seq(&mut w, seq, id)?;
             w.put(BY_ID, id.as_bytes(), &info.encode())?;
             count_live(&mut w, id, !old.tree.is_empty() && !old.deleted, !info.deleted)?;
             // counts
@@ -532,7 +572,31 @@ impl Database {
     /// the revision asked for (deleted or not, while its body is stored).
     pub fn open_doc(&self, id: &str, o: &OpenOptions) -> Result<Object, Error> {
         let r = self.store().read()?;
-        let info = load_info(&r, id)?.ok_or(Error::NotFound("missing"))?;
+        open_doc_in(&r, id, o)
+    }
+
+    /// Documents (each at the revision given, else its winner), in one snapshot: what a feed
+    /// with `include_docs` reads for a page of rows.
+    pub fn open_docs(
+        &self,
+        list: &[(String, Option<Rev>)],
+        o: &OpenOptions,
+    ) -> Result<Vec<Result<Object, Error>>, Error> {
+        let r = self.store().read()?;
+        let mut o = o.clone();
+        Ok(list
+            .iter()
+            .map(|(id, rev)| {
+                o.rev = rev.clone();
+                open_doc_in(&r, id, &o)
+            })
+            .collect())
+    }
+}
+
+fn open_doc_in(r: &impl Reader, id: &str, o: &OpenOptions) -> Result<Object, Error> {
+    {
+        let info = load_info(r, id)?.ok_or(Error::NotFound("missing"))?;
         let leaves = info.leaves();
         let rev = match &o.rev {
             Some(rev) => rev.clone(),
@@ -544,20 +608,22 @@ impl Database {
                 w.rev.clone()
             }
         };
-        let (doc, path) = read_rev(&r, &info, &rev)?.ok_or(Error::NotFound("missing"))?;
-        doc_json(&r, &doc, &path, &info, o)
+        let (doc, path) = read_rev(r, &info, &rev)?.ok_or(Error::NotFound("missing"))?;
+        doc_json(r, doc, &path, &info, o)
     }
 }
 
 /// A stored revision as JSON, with the members `o` asks for, in CouchDB's order.
 pub(crate) fn doc_json(
     r: &impl Reader,
-    doc: &Doc,
+    mut doc: Doc,
     path: &RevPath,
     info: &FullDocInfo,
     o: &OpenOptions,
 ) -> Result<Object, Error> {
-    let mut out = doc.to_json();
+    // the fields moved, not copied (the rest of the document is still read below)
+    let mut out = doc.take_json();
+    let doc = &doc;
     let pos = doc.revs.start;
     if o.revs {
         // no more than revs_limit, even before stemming has caught up (couch_doc:to_json_obj)

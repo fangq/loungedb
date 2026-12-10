@@ -184,6 +184,35 @@ impl Db {
         self.shard(id).open_doc(id, o)
     }
 
+    /// Documents (each at its revision, else its winner): one call per shard, the answers in
+    /// the list's order.
+    pub fn open_docs(
+        &self,
+        list: &[(String, Option<Rev>)],
+        o: &OpenOptions,
+    ) -> Result<Vec<Result<Object, Error>>, Error> {
+        if let Some(d) = self.single_shard() {
+            return d.open_docs(list, o);
+        }
+        let mut groups: Vec<(Vec<usize>, Vec<(String, Option<Rev>)>)> =
+            (0..self.q()).map(|_| (Vec::new(), Vec::new())).collect();
+        for (i, item) in list.iter().enumerate() {
+            let g = &mut groups[self.shard_index(&item.0)];
+            g.0.push(i);
+            g.1.push(item.clone());
+        }
+        let mut out: Vec<Option<Result<Object, Error>>> = (0..list.len()).map(|_| None).collect();
+        for (s, (idx, items)) in groups.into_iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            for (i, r) in idx.into_iter().zip(self.shards[s].open_docs(&items, o)?) {
+                out[i] = Some(r);
+            }
+        }
+        Ok(out.into_iter().map(|r| r.expect("every document answered")).collect())
+    }
+
     pub fn open_revs(
         &self,
         id: &str,

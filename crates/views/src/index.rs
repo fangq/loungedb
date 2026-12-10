@@ -74,7 +74,7 @@ pub struct ViewIndex {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    lounge_revtree::rev::hex(b)
 }
 
 /// A Mango field name (`a.b`, with `\.` for a dot in a name) as path steps.
@@ -542,6 +542,10 @@ impl ViewIndex {
             meta.purge_seq = purge_seq;
             w.put(META, &self.sig, &meta.encode())?;
             w.commit()?;
+        }
+        // up to date: no JavaScript to start (most queries of an index end here)
+        if meta.seq > 0 && db.info()?.update_seq <= meta.seq {
+            return Ok(meta.seq);
         }
         let js = if self.views.iter().any(|v| matches!(v.map, Map::Js(_))) {
             let js = self.js()?;

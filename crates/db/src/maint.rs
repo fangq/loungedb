@@ -10,8 +10,8 @@ use lounge_storage::{Reader, Table};
 use md5::{Digest, Md5};
 
 use crate::db::{
-    body_key, decode_body, encode_body, load_info, stored_revs, u64_be, BODIES, BY_ID, BY_SEQ, DOC_COUNT,
-    DOC_DEL_COUNT, META, UPDATE_SEQ,
+    body_key, decode_body, encode_body, load_info, stored_revs, u64_be, BODIES, BY_ID, DOC_COUNT, DOC_DEL_COUNT, META,
+    UPDATE_SEQ,
 };
 use crate::info::{put_varint, ByteReader, FullDocInfo, RevValue};
 use crate::{AllDocs, AllDocsQuery, Database, Doc, DocRow, Error};
@@ -263,7 +263,7 @@ impl Database {
             } else {
                 live -= 1;
             }
-            w.delete(BY_SEQ, &old.seq.to_be_bytes())?;
+            crate::db::delete_seq(&mut w, old.seq)?;
             if tree.is_empty() {
                 w.delete(BY_ID, id.as_bytes())?;
                 crate::db::count_live(&mut w, id, !old.deleted, false)?;
@@ -288,7 +288,7 @@ impl Database {
                 } else {
                     live += 1;
                 }
-                w.put(BY_SEQ, &seq.to_be_bytes(), id.as_bytes())?;
+                crate::db::put_seq(&mut w, seq, id)?;
                 w.put(BY_ID, id.as_bytes(), &info.encode())?;
                 crate::db::count_live(&mut w, id, !old.deleted, !info.deleted)?;
             }

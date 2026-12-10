@@ -80,6 +80,7 @@ impl Store {
     pub fn read(&self) -> Result<ReadTxn> {
         Ok(ReadTxn {
             txn: self.db.begin_read()?,
+            tables: Default::default(),
         })
     }
 
@@ -202,17 +203,27 @@ fn scan_table<T: ReadableTable<&'static [u8], &'static [u8]>>(
 }
 
 /// A read-only snapshot.
+type RoTable = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
+
 pub struct ReadTxn {
     txn: redb::ReadTransaction,
+    /// The tables opened so far (opening one is a lookup in redb's table tree: a reader that
+    /// reads many entries opens each once).
+    tables: std::cell::RefCell<Vec<(&'static str, Option<std::sync::Arc<RoTable>>)>>,
 }
 
 impl ReadTxn {
-    fn table(&self, t: Table) -> Result<Option<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>> {
-        match self.txn.open_table(t.def()) {
-            Ok(table) => Ok(Some(table)),
-            Err(TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e.into()),
+    fn table(&self, t: Table) -> Result<Option<std::sync::Arc<RoTable>>> {
+        if let Some((_, tab)) = self.tables.borrow().iter().find(|(n, _)| *n == t.0) {
+            return Ok(tab.clone());
         }
+        let tab = match self.txn.open_table(t.def()) {
+            Ok(table) => Some(std::sync::Arc::new(table)),
+            Err(TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        self.tables.borrow_mut().push((t.0, tab.clone()));
+        Ok(tab)
     }
 }
 
@@ -232,7 +243,7 @@ impl Reader for ReadTxn {
         f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<()> {
         match self.table(t)? {
-            Some(table) => scan_table(&table, lo, hi, rev, f),
+            Some(table) => scan_table(&*table, lo, hi, rev, f),
             None => Ok(()),
         }
     }

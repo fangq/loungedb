@@ -67,7 +67,7 @@ fn registry() -> &'static Registry {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    lounge_revtree::rev::hex(b)
 }
 
 /// The directory of a database file's indexes.

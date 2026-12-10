@@ -31,7 +31,7 @@ fn rand_bytes<const N: usize>() -> [u8; N] {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    lounge_revtree::rev::hex(b)
 }
 
 fn micros() -> u64 {

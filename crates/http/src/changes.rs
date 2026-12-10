@@ -331,6 +331,22 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
             pending: 0,
         });
     }
+    // include_docs: the page's documents read together, in one snapshot per shard
+    let mut docs = if a.include_docs {
+        let o = OpenOptions {
+            conflicts: a.conflicts,
+            attachments: a.attachments,
+            att_encoding_info: a.att_encoding_info,
+            ..Default::default()
+        };
+        let list: Vec<(String, Option<lounge_revtree::Rev>)> = found
+            .iter()
+            .map(|(_, c)| (c.id.clone(), c.revs.first().cloned()))
+            .collect();
+        h.db.open_docs(&list, &o)?.into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
     for (seq, c) in found {
         let seq = seq.format();
         let mut row = vec![
@@ -345,14 +361,7 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
             row.push(("deleted", JValue::Bool(true)));
         }
         if a.include_docs {
-            let o = OpenOptions {
-                rev: c.revs.first().cloned(),
-                conflicts: a.conflicts,
-                attachments: a.attachments,
-                att_encoding_info: a.att_encoding_info,
-                ..Default::default()
-            };
-            let doc = h.db.open_doc(&c.id, &o).map_or(JValue::Null, JValue::Object);
+            let doc = docs.next().and_then(Result::ok).map_or(JValue::Null, JValue::Object);
             row.push(("doc", doc));
         }
         rows.push((seq, obj(row)));

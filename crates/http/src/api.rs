@@ -1519,7 +1519,7 @@ fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, A
         }
         return all_docs_json(
             h,
-            &res,
+            res,
             Some(&keys),
             include_docs,
             listing,
@@ -1572,19 +1572,20 @@ fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, A
         res.total_rows = rank("_design0")?.saturating_sub(rank("_design/")?);
     }
     let with_seq = bool_of("update_seq", false)?;
-    all_docs_json(h, &res, None, include_docs, listing, with_seq)
+    all_docs_json(h, res, None, include_docs, listing, with_seq)
 }
 
 fn all_docs_json(
     h: &DbHandle,
-    res: &AllDocs,
+    res: AllDocs,
     keys: Option<&[JValue]>,
     include_docs: bool,
     listing: Listing,
     with_seq: bool,
 ) -> Result<JValue, ApiError> {
     let mut rows = Vec::with_capacity(res.rows.len());
-    for (i, r) in res.rows.iter().enumerate() {
+    // the documents moved into the rows, not copied
+    for (i, r) in res.rows.into_iter().enumerate() {
         let key = keys.map_or_else(|| s(&r.id), |k| k[i].clone());
         let Some(rev) = &r.rev else {
             rows.push(obj(vec![("key", key), ("error", s("not_found"))]));
@@ -1596,7 +1597,7 @@ fn all_docs_json(
         }
         let mut row = vec![("id", s(&r.id)), ("key", key), ("value", obj(value))];
         if include_docs {
-            row.push(("doc", r.doc.clone().map_or(JValue::Null, JValue::Object)));
+            row.push(("doc", r.doc.map_or(JValue::Null, JValue::Object)));
         }
         rows.push(obj(row));
     }

@@ -354,7 +354,7 @@ pub fn builtin(r: &Reduce, keys: &[JValue], values: &[JValue], rereduce: bool) -
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    lounge_revtree::rev::hex(b)
 }
 
 /// The value a reduction shows (`finalize/2`): `_approx_count_distinct` keeps the distinct keys

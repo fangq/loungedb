@@ -284,3 +284,54 @@ fn revs_diff_and_possible_ancestors() {
     let d = db.revs_diff("d", &[rev("2-y")]).unwrap();
     assert!(d.possible_ancestors.is_empty());
 }
+
+mod pending {
+    use lounge_db::{ChangesStyle, Database, Doc, UpdateOptions};
+    use lounge_jvalue::JValue;
+    use proptest::prelude::*;
+
+    fn put(db: &Database, id: &str, delete: bool) {
+        let mut d = Doc::from_json(serde_json::json!({"_id": id}).into()).unwrap();
+        if let Ok(cur) = db.get_doc(id, None) {
+            d.revs = cur.revs;
+            d.revs.ids.truncate(1);
+        }
+        d.deleted = delete;
+        let _ = db.update_docs(vec![d], UpdateOptions::default());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+        /// The changes after any sequence, as the count blocks give them, are those a scan
+        /// of the feed finds (after writes, deletions and purges, past block splits).
+        #[test]
+        fn pending_counts_the_changes_after(ops in proptest::collection::vec((0u16..700, 0u8..10), 1..1500)) {
+            let db = Database::in_memory("p").unwrap();
+            for (n, kind) in ops {
+                let id = format!("d{n}");
+                match kind {
+                    0 => put(&db, &id, true),
+                    1 => {
+                        if let Ok(Some(info)) = db.doc_info(&id) {
+                            let revs = info.leaves().into_iter().map(|l| l.rev).collect();
+                            db.purge(&[(id, revs)]).unwrap();
+                        }
+                    }
+                    _ => put(&db, &id, false),
+                }
+            }
+            let mut seqs = Vec::new();
+            db.changes(0, false, ChangesStyle::MainOnly, &mut |c| {
+                seqs.push(c.seq);
+                true
+            })
+            .unwrap();
+            let top = db.info().unwrap().update_seq;
+            for since in (0..=top + 1).step_by(7).chain([0, top, top + 5]) {
+                let want = seqs.iter().filter(|s| **s > since).count() as u64;
+                prop_assert_eq!(db.pending_changes(since).unwrap(), want, "since {}", since);
+            }
+            let _ = JValue::Null;
+        }
+    }
+}
