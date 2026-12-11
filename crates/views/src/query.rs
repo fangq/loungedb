@@ -41,6 +41,8 @@ pub struct ViewQuery {
     pub attachments: bool,
     /// With `include_docs`: which attachments are stored gzip-encoded.
     pub att_encoding_info: bool,
+    /// With `include_docs`: `_times` (LoungeDB).
+    pub times: bool,
     /// `None`: reduce when the view has a reduce function.
     pub reduce: Option<bool>,
     pub group: bool,
@@ -71,6 +73,7 @@ impl Default for ViewQuery {
             conflicts: false,
             attachments: false,
             att_encoding_info: false,
+            times: false,
             reduce: None,
             group: false,
             group_level: None,
@@ -464,6 +467,7 @@ fn linked_doc(db: &Database, row: &Row, q: &ViewQuery) -> Result<JValue, Error> 
             conflicts: q.conflicts,
             attachments: q.attachments,
             att_encoding_info: q.att_encoding_info,
+            times: q.times,
             ..Default::default()
         },
     ) {

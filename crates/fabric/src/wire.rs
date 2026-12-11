@@ -231,6 +231,11 @@ pub fn doc(d: &Doc) -> JValue {
         ("deleted", b(d.deleted)),
         ("body", JValue::Object(d.body.clone())),
         ("atts", JValue::Array(d.atts.iter().map(att).collect())),
+        (
+            "times",
+            d.times
+                .map_or(JValue::Null, |t| JValue::Array(vec![u(t.created), u(t.modified)])),
+        ),
     ])
 }
 
@@ -241,6 +246,14 @@ pub fn doc_of(v: &JValue) -> R<Doc> {
         deleted: get_bool(v, "deleted")?,
         body: get_obj(v, "body")?,
         atts: get_list(v, "atts")?.iter().map(att_of).collect::<R<_>>()?,
+        // absent from a node that keeps no times
+        times: match opt(v, "times").and_then(JValue::as_array) {
+            Some([c, m]) => Some(lounge_db::DocTimes {
+                created: as_u64(c).unwrap_or(0),
+                modified: as_u64(m).unwrap_or(0),
+            }),
+            _ => None,
+        },
     })
 }
 
@@ -293,6 +306,7 @@ pub fn open_options(o: &OpenOptions) -> JValue {
         ("att_follows", b(o.att_follows)),
         ("binary", b(o.binary)),
         ("att_encoding_info", b(o.att_encoding_info)),
+        ("times", b(o.times)),
     ])
 }
 
@@ -309,6 +323,7 @@ pub fn open_options_of(v: &JValue) -> R<OpenOptions> {
         att_follows: get_bool(v, "att_follows")?,
         binary: get_bool(v, "binary")?,
         att_encoding_info: get_bool(v, "att_encoding_info")?,
+        times: matches!(opt(v, "times"), Some(JValue::Bool(true))),
     })
 }
 
@@ -339,6 +354,7 @@ pub fn all_docs_query(q: &AllDocsQuery) -> JValue {
         ("binary", b(q.binary)),
         ("attachments", b(q.attachments)),
         ("att_encoding_info", b(q.att_encoding_info)),
+        ("times", b(q.times)),
     ])
 }
 
@@ -355,6 +371,7 @@ pub fn all_docs_query_of(v: &JValue) -> R<AllDocsQuery> {
         binary: get_bool(v, "binary")?,
         attachments: get_bool(v, "attachments")?,
         att_encoding_info: get_bool(v, "att_encoding_info")?,
+        times: matches!(opt(v, "times"), Some(JValue::Bool(true))),
     })
 }
 
@@ -514,6 +531,7 @@ pub fn change(c: &Change) -> JValue {
         ("id", s(&c.id)),
         ("revs", revs_list(&c.revs)),
         ("deleted", b(c.deleted)),
+        ("time", u(c.time)),
     ])
 }
 
@@ -523,6 +541,7 @@ pub fn change_of(v: &JValue) -> R<Change> {
         id: get_str(v, "id")?,
         revs: revs_list_of(get(v, "revs")?)?,
         deleted: get_bool(v, "deleted")?,
+        time: opt(v, "time").and_then(as_u64).unwrap_or(0),
     })
 }
 

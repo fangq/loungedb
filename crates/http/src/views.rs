@@ -123,6 +123,7 @@ fn parse_query(req: &Req, body: &Object) -> Result<(ViewQuery, bool), ApiError> 
     q.conflicts = flag(&["conflicts"], false)?;
     q.attachments = flag(&["attachments"], false)?;
     q.att_encoding_info = flag(&["att_encoding_info"], false)?;
+    q.times = flag(&["times"], false)?;
     q.reduce = match get(&["reduce"])? {
         None => None,
         Some(JValue::Bool(b)) => Some(b),

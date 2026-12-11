@@ -55,6 +55,10 @@ struct Args {
     attachments: bool,
     att_encoding_info: bool,
     conflicts: bool,
+    /// `times=true` (LoungeDB): each row's `time`, and `_times` in its document.
+    times: bool,
+    /// `since_time` (LoungeDB): only the changes written then or later (ms since 1970).
+    since_time: Option<u64>,
     style: ChangesStyle,
     filter: Filter,
     /// Heartbeat interval; with one, the feed runs until the client leaves.
@@ -194,6 +198,13 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
         attachments: req.flag_or("attachments", false)?,
         att_encoding_info: req.flag_or("att_encoding_info", false)?,
         conflicts: req.flag_or("conflicts", false)?,
+        times: req.flag_or("times", false)?,
+        since_time: match req.param("since_time") {
+            None => None,
+            Some(t) => Some(lounge_db::time::parse(t).ok_or_else(|| {
+                ApiError::bad_request("since_time must be an ISO 8601 time, such as 2026-12-10T09:30:00Z")
+            })?),
+        },
         style,
         filter,
         heartbeat: match req.param("heartbeat") {
@@ -259,6 +270,10 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
             return false;
         }
         progress.0[shard] = c.seq;
+        // changes are timed in sequence order: those before since_time are passed over
+        if a.since_time.is_some_and(|t| c.time < t) {
+            return true;
+        }
         let keep = match &a.filter {
             Filter::None => true,
             Filter::DbEvents => crate::db_updates::event_of(&c.id).is_some(),
@@ -337,6 +352,7 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
             conflicts: a.conflicts,
             attachments: a.attachments,
             att_encoding_info: a.att_encoding_info,
+            times: a.times,
             ..Default::default()
         };
         let list: Vec<(String, Option<lounge_revtree::Rev>)> = found
@@ -374,6 +390,14 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
         text.push(b']');
         if c.deleted {
             text.extend_from_slice(b",\"deleted\":true");
+        }
+        if a.times {
+            text.extend_from_slice(b",\"time\":");
+            if c.time == 0 {
+                text.extend_from_slice(b"null");
+            } else {
+                write_json_str(&lounge_db::time::iso(c.time), &mut text);
+            }
         }
         if a.include_docs {
             // the document's text goes in as it was read
@@ -505,6 +529,8 @@ pub async fn db_updates(couch: Arc<Couch>, req: Req) -> Result<Response, ApiErro
             attachments: false,
             att_encoding_info: false,
             conflicts: false,
+            times: false,
+            since_time: None,
             style: ChangesStyle::MainOnly,
             filter: Filter::DbEvents,
             heartbeat,

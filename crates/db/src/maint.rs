@@ -59,6 +59,7 @@ fn local_json(id: &str, n: u64, body: &Object) -> Object {
         deleted: false,
         body: body.clone(),
         atts: Vec::new(),
+        times: None,
     };
     doc.to_json()
 }
@@ -282,6 +283,8 @@ impl Database {
                     tree,
                     seq,
                     deleted: false,
+                    created: old.created,
+                    updated: crate::time::now_ms().max(old.updated),
                 };
                 info.deleted = info.all_deleted();
                 if info.deleted {

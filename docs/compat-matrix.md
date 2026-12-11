@@ -136,6 +136,7 @@ encoded.
 | `_users` db: pbkdf2-sha256 hashing on save, `couch_users_db` read/write rules, CouchDB's users VDU | 6 | done | `simple`, `pbkdf2` (`[chttpd_auth] pbkdf2_prf`: sha, sha224, sha256, sha384, sha512) and `simple+pbkdf2` verified; `upgrade_hash_on_auth` honoured |
 | `_security` members/admins (names and roles), `[couchdb] default_security` (`admin_only`, `everyone`, `admin_local`) | 6 | done | stored in each new database; `_users` security is not editable |
 | `/{db}/_access` levels (`public`, `readers`, `members`, `admin_only`, `open`), `_security.readers`, `/_access` page and list (LoungeDB) | – | done | not in CouchDB; readers read, members write |
+| `?times=true` (`_times`: created, modified), `_changes` `time` and `since_time`, times kept by LoungeDB-to-LoungeDB replication (LoungeDB) | – | done | not in CouchDB |
 | `[chttpd_auth] authentication_db` (any database, changed at runtime), `_design/_auth` made as CouchDB makes it | 6 | done | |
 | Admins added at runtime under `/_node/../_config/admins` (hashed) | 6 | done | |
 | `[chttpd_auth_lockout]`, `[couch_httpd_auth] password_regexp` | 6 | done | |

@@ -218,6 +218,8 @@ pub struct OpenOptions {
     pub deleted_conflicts: bool,
     /// `_local_seq`: the sequence of the document's last change.
     pub local_seq: bool,
+    /// `_times` (LoungeDB): when the document was created and the revision written.
+    pub times: bool,
     /// Attachment data inline (base64) instead of stubs.
     pub attachments: bool,
     /// Data only for the attachments changed since the latest of these revisions found on
@@ -250,6 +252,8 @@ pub struct Database {
     pub(crate) fresh_blobs: std::sync::Mutex<HashMap<lounge_blobstore::BlobId, std::time::Instant>>,
     /// Concurrent updates, grouped into one commit.
     batch: crate::batch::Batcher,
+    /// The times of changes, never going back.
+    clock: crate::time::Clock,
 }
 
 pub(crate) fn u64_be(b: Option<Vec<u8>>) -> u64 {
@@ -354,6 +358,7 @@ impl Database {
             design_gen: std::sync::atomic::AtomicU64::new(0),
             fresh_blobs: Default::default(),
             batch: Default::default(),
+            clock: Default::default(),
         })
     }
 
@@ -571,6 +576,11 @@ impl Database {
             ));
         }
 
+        // the time of these changes: not before any change already stored
+        for old in old_infos.values() {
+            self.clock.seen(old.updated);
+        }
+        let now = self.clock.now();
         // merge, in order, each id once
         let mut seq = u64_be(w.get(META, UPDATE_SEQ)?);
         let mut design = false;
@@ -583,12 +593,20 @@ impl Database {
             let new_seq = seq + 1;
             let mut info = old.clone();
             let mut written: Vec<(Rev, StoredBody, Leaf)> = Vec::new();
+            // the earliest creation time a replicated revision brings
+            let mut created_given: Option<u64> = None;
             for p in prepared.remove(id).unwrap_or_default() {
                 let size = p.body.as_ref().map_or(0, |(_, b)| b.len() as u64);
+                // a replicated revision keeps the times it was made with (LoungeDB's `_times`)
+                let given = if opts.new_edits { None } else { p.doc.times };
+                if let Some(c) = given.map(|t| t.created).filter(|&c| c != 0) {
+                    created_given = Some(created_given.map_or(c, |g: u64| g.min(c)));
+                }
                 let leaf = Leaf {
                     deleted: p.doc.deleted,
                     seq: new_seq,
                     size,
+                    time: given.map(|t| t.modified).filter(|&m| m != 0).unwrap_or(now),
                 };
                 let outcome = if replicated {
                     replicated_merge(&info.tree, &p.revs, &leaf, p.body.is_none())
@@ -631,6 +649,17 @@ impl Database {
             }
             seq = new_seq;
             info.seq = seq;
+            info.updated = now;
+            // created: when the document first came here (or was made, as a replicated
+            // revision says); a document deleted and written again is created again
+            let recreated = opts.new_edits && old.deleted && !info.deleted;
+            if old.tree.is_empty() || recreated {
+                info.created = created_given.unwrap_or(now);
+            } else if let Some(c) = created_given {
+                if info.created == 0 || c < info.created {
+                    info.created = c;
+                }
+            }
             // bodies: the new revisions still in the tree, and none of those stemmed away
             let (now, _) = keytree::get(
                 &info.tree,
@@ -820,7 +849,7 @@ pub(crate) fn open_doc_text_in(r: &(impl Reader + ?Sized), id: &str, o: &OpenOpt
     let b = r.get(BY_ID, id.as_bytes())?.ok_or(Error::NotFound("missing"))?;
     // one unbranched path, its last revision asked for (or the winner), with nothing that
     // needs the path: the tree is not built
-    if !o.revs && !o.revs_info && !o.local_seq && !o.binary {
+    if !o.revs && !o.revs_info && !o.local_seq && !o.times && !o.binary {
         if let Some((last, Some(deleted))) = FullDocInfo::peek_last(&b)? {
             if o.rev.as_ref().is_none_or(|r| *r == last) {
                 if o.rev.is_none() && deleted {
@@ -850,6 +879,7 @@ pub(crate) fn rev_text(
 ) -> Result<Option<Vec<u8>>, Error> {
     let simple = !o.revs_info
         && !o.local_seq
+        && !o.times
         && !o.binary
         && (!(o.conflicts || o.deleted_conflicts) || keytree::count_leafs(&info.tree) == 1);
     if simple {
@@ -987,6 +1017,14 @@ pub(crate) fn doc_json(
     }
     if o.local_seq {
         out.insert("_local_seq".into(), JValue::Int(info.seq as i64));
+    }
+    if o.times {
+        let modified = path.first().and_then(|(_, v)| v.leaf()).map_or(0, |l| l.time);
+        let t = crate::DocTimes {
+            created: info.created,
+            modified,
+        };
+        out.insert("_times".into(), t.to_json());
     }
     // a tree with one leaf has no conflicts: no need to sort them out
     if (o.conflicts || o.deleted_conflicts) && keytree::count_leafs(&info.tree) > 1 {
@@ -1157,6 +1195,10 @@ pub(crate) fn read_rev(
         deleted: leaf.deleted,
         body: body.fields,
         atts: body.atts.iter().map(StoredAtt::to_att).collect(),
+        times: Some(crate::DocTimes {
+            created: info.created,
+            modified: leaf.time,
+        }),
     };
     Ok(Some((doc, path)))
 }
@@ -1368,6 +1410,7 @@ fn placeholder() -> Leaf {
         deleted: false,
         seq: 0,
         size: 0,
+        time: 0,
     }
 }
 

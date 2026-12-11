@@ -32,6 +32,8 @@ pub struct AllDocsQuery {
     pub attachments: bool,
     /// With `attachments`, gzip-stored data as stored, with its encoding.
     pub att_encoding_info: bool,
+    /// With `include_docs`, add `_times` (LoungeDB).
+    pub times: bool,
 }
 
 impl Default for AllDocsQuery {
@@ -48,6 +50,7 @@ impl Default for AllDocsQuery {
             binary: false,
             attachments: false,
             att_encoding_info: false,
+            times: false,
         }
     }
 }
@@ -90,16 +93,23 @@ pub struct Change {
     pub revs: Vec<Rev>,
     /// The winner is deleted.
     pub deleted: bool,
+    /// When the change was written here (ms since 1970; 0: unknown).
+    pub time: u64,
 }
 
 /// A change's revisions (the winner first) and whether the winner is deleted; read from
 /// the encoding when the tree is one unbranched path.
-fn change_revs(r: &(impl Reader + ?Sized), id: &str, style: ChangesStyle) -> Result<Option<(Vec<Rev>, bool)>, Error> {
+fn change_revs(
+    r: &(impl Reader + ?Sized),
+    id: &str,
+    style: ChangesStyle,
+) -> Result<Option<(Vec<Rev>, bool, u64)>, Error> {
     let Some(b) = r.get(BY_ID, id.as_bytes())? else {
         return Ok(None);
     };
+    let (_, time) = FullDocInfo::peek_times(&b)?;
     if let Some((rev, Some(deleted))) = FullDocInfo::peek_last(&b)? {
-        return Ok(Some((vec![rev], deleted)));
+        return Ok(Some((vec![rev], deleted, time)));
     }
     let leaves = FullDocInfo::decode(id, &b)?.leaves();
     let deleted = leaves.first().is_some_and(|l| l.deleted);
@@ -107,7 +117,7 @@ fn change_revs(r: &(impl Reader + ?Sized), id: &str, style: ChangesStyle) -> Res
         ChangesStyle::MainOnly => leaves.into_iter().take(1).map(|l| l.rev).collect(),
         ChangesStyle::AllDocs => leaves.into_iter().map(|l| l.rev).collect(),
     };
-    Ok(Some((revs, deleted)))
+    Ok(Some((revs, deleted, time)))
 }
 
 /// Which revisions `open_revs` reads.
@@ -238,6 +248,7 @@ impl Database {
                 binary: q.binary,
                 attachments: q.attachments,
                 att_encoding_info: q.att_encoding_info,
+                times: q.times,
                 ..Default::default()
             };
             // in the same snapshot, with the infos already read
@@ -411,7 +422,7 @@ impl Database {
             &mut |k, v| {
                 let seq = u64::from_be_bytes(k.try_into().unwrap_or([0; 8]));
                 let id = String::from_utf8_lossy(v).into_owned();
-                let (revs, deleted) = match change_revs(&r, &id, style) {
+                let (revs, deleted, time) = match change_revs(&r, &id, style) {
                     Ok(Some(found)) => found,
                     Ok(None) => {
                         err = Some(Error::Corrupt(format!("by_seq lists {id}, by_id does not")));
@@ -422,7 +433,13 @@ impl Database {
                         return false;
                     }
                 };
-                f(Change { seq, id, revs, deleted })
+                f(Change {
+                    seq,
+                    id,
+                    revs,
+                    deleted,
+                    time,
+                })
             },
         )?;
         if let Some(e) = err {
@@ -695,7 +712,7 @@ fn open_revs_text_in(
     // more than that path: the tree is not built
     if let OpenRevs::Revs(revs) = which {
         if let [want] = revs.as_slice() {
-            if !o.revs_info && !o.local_seq && !o.binary {
+            if !o.revs_info && !o.local_seq && !o.times && !o.binary {
                 if let Some((last, Some(deleted), ids)) = FullDocInfo::peek_path(&b)? {
                     if last == *want {
                         let mut it = ids.iter();

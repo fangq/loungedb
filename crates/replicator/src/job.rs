@@ -406,7 +406,13 @@ async fn changes(src: &dyn Transport, spec: &Spec, since: &Value, wait: bool) ->
 }
 
 /// Fetches revisions with their history and attachments: `_bulk_get`, else `open_revs`.
-async fn fetch(src: &dyn Transport, wanted: &[(String, Vec<String>, Vec<String>)]) -> Result<Vec<Value>, RepError> {
+async fn fetch(
+    src: &dyn Transport,
+    wanted: &[(String, Vec<String>, Vec<String>)],
+    times: bool,
+) -> Result<Vec<Value>, RepError> {
+    // LoungeDB to LoungeDB: each revision's `_times` too
+    let extra = if times { "&times=true" } else { "" };
     let mut list = Vec::new();
     for (id, revs, ancestors) in wanted {
         for rev in revs {
@@ -419,7 +425,7 @@ async fn fetch(src: &dyn Transport, wanted: &[(String, Vec<String>, Vec<String>)
     }
     let r = post_json(
         src,
-        "/_bulk_get?revs=true&attachments=true&att_encoding_info=true&latest=true",
+        &format!("/_bulk_get?revs=true&attachments=true&att_encoding_info=true&latest=true{extra}"),
         &json!({ "docs": list }),
     )
     .await?;
@@ -440,7 +446,7 @@ async fn fetch(src: &dyn Transport, wanted: &[(String, Vec<String>, Vec<String>)
     }
     for (id, revs, ancestors) in wanted {
         let mut q = format!(
-            "{}?revs=true&latest=true&attachments=true&att_encoding_info=true&open_revs={}",
+            "{}?revs=true&latest=true&attachments=true&att_encoding_info=true{extra}&open_revs={}",
             doc_path(id),
             query_value(&json!(revs).to_string())
         );
@@ -650,7 +656,8 @@ pub async fn run(
     let src_info = get_json(src, "")
         .await?
         .ok_or_else(|| RepError::NotFound(format!("Database {} does not exist.", src.display())))?;
-    if get_json(tgt, "").await?.is_none() {
+    let mut tgt_info = get_json(tgt, "").await?;
+    if tgt_info.is_none() {
         if !spec.create_target {
             return Err(RepError::NotFound(format!(
                 "Database {} does not exist.",
@@ -661,7 +668,15 @@ pub async fn run(
         if !r.ok() && r.status != 412 {
             return Err(refused("create_target", &r));
         }
+        tgt_info = get_json(tgt, "").await?;
     }
+    // both LoungeDB: revisions keep the times they were written with
+    let has_times = |info: &Value| {
+        info.pointer("/loungedb/features")
+            .and_then(Value::as_array)
+            .is_some_and(|f| f.iter().any(|x| x == "times"))
+    };
+    let times = has_times(&src_info) && tgt_info.as_ref().is_some_and(has_times);
     // the checkpoints of a filtered replication are the filter code's: a changed filter
     // starts over (couch_replicator_ids:maybe_append_filters/2 hashes the code in)
     let rep_id = match &spec.filter {
@@ -734,7 +749,7 @@ pub async fn run(
             }
             break;
         }
-        replicate_batch(src, tgt, &batch.rows, spec, progress).await?;
+        replicate_batch(src, tgt, &batch.rows, spec, progress, times).await?;
         since = batch.last_seq;
         *progress.source_seq.lock().expect("lock") = since.clone();
         progress.batches.fetch_add(1, Ordering::Relaxed);
@@ -808,6 +823,7 @@ async fn replicate_batch(
     rows: &[Value],
     spec: &Spec,
     progress: &Progress,
+    times: bool,
 ) -> Result<(), RepError> {
     let mut revs = Map::new();
     let mut checked = 0;
@@ -860,7 +876,7 @@ async fn replicate_batch(
     // fetch in slices, so one request stays a reasonable size
     for chunk in wanted.chunks(100) {
         progress.check()?;
-        let docs = fetch(src, chunk).await?;
+        let docs = fetch(src, chunk, times).await?;
         let n = docs.len() as u64;
         progress.add(|s| s.docs_read += n);
         if docs.is_empty() {

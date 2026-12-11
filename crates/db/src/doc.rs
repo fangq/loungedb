@@ -32,6 +32,49 @@ pub struct Doc {
     pub body: Object,
     /// `_attachments`, in the order given.
     pub atts: Vec<Att>,
+    /// `_times` as given (LoungeDB): when the document was created and this revision written
+    /// (ms since 1970, 0 unknown). Kept for replicated revisions (`new_edits=false`); a new
+    /// edit is timed when it is written.
+    pub times: Option<DocTimes>,
+}
+
+/// When a document was created and a revision of it written (ms since 1970; 0: unknown).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DocTimes {
+    pub created: u64,
+    pub modified: u64,
+}
+
+impl DocTimes {
+    /// `{"created": "2026-...Z", "modified": ...}`, null for an unknown time.
+    pub fn to_json(&self) -> JValue {
+        let t = |ms: u64| {
+            if ms == 0 {
+                JValue::Null
+            } else {
+                JValue::Str(crate::time::iso(ms).into())
+            }
+        };
+        let mut o = Object::new();
+        o.insert("created".into(), t(self.created));
+        o.insert("modified".into(), t(self.modified));
+        JValue::Object(o)
+    }
+
+    /// `_times` from a document: an object of ISO 8601 times (or nulls).
+    pub fn from_json(v: &JValue) -> Result<DocTimes, Error> {
+        let bad = || Error::DocValidation("Bad special document member: _times".into());
+        let JValue::Object(o) = v else { return Err(bad()) };
+        let t = |k: &str| match o.get(k) {
+            None | Some(JValue::Null) => Ok(0),
+            Some(JValue::Str(s)) => crate::time::parse(s).ok_or_else(bad),
+            Some(_) => Err(bad()),
+        };
+        Ok(DocTimes {
+            created: t("created")?,
+            modified: t("modified")?,
+        })
+    }
 }
 
 /// `couch_doc:validate_docid/1`.
@@ -100,6 +143,7 @@ impl Doc {
                     _ => return Err(Error::DocValidation("Bad special document member: _deleted".into())),
                 },
                 "_attachments" => doc.atts = atts_from_json(&v)?,
+                "_times" => doc.times = Some(DocTimes::from_json(&v)?),
                 s if IGNORED_SPECIALS.contains(&s) => {}
                 s if KEPT_SPECIALS.contains(&s) => {
                     doc.body.insert(k, v);

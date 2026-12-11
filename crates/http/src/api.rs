@@ -344,6 +344,8 @@ pub(crate) fn db_info(couch: &Couch, h: &DbHandle) -> Result<JValue, ApiError> {
                 ("r", JValue::Int(1)),
             ])
         }),
+        // what a LoungeDB replicator may ask of this database beyond CouchDB's protocol
+        ("loungedb", obj(vec![("features", JValue::Array(vec![s("times")]))])),
     ]))
 }
 
@@ -665,6 +667,7 @@ fn copy_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         deleted: false,
         body: src.body,
         atts: src.atts,
+        times: None,
     };
     let new_rev = access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
     h.notify(h.db.info()?.update_seq);
@@ -721,6 +724,7 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         att_follows: false,
         binary: req.wants_bjdata(),
         att_encoding_info: req.flag_or("att_encoding_info", false)?,
+        times: req.flag_or("times", false)?,
     };
     if let Some(open_revs) = req.param("open_revs") {
         let which = if open_revs == "all" {
@@ -1336,6 +1340,7 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
         attachments: req.flag_or("attachments", false)?,
         att_encoding_info: req.flag_or("att_encoding_info", false)?,
         binary: req.wants_bjdata(),
+        times: req.flag_or("times", false)?,
         ..Default::default()
     };
     let latest = req.flag_or("latest", false)?;
@@ -1742,6 +1747,7 @@ fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing, as_text: bool) -> 
         binary: req.wants_bjdata(),
         attachments: bool_of("attachments", false)?,
         att_encoding_info: bool_of("att_encoding_info", false)?,
+        times: bool_of("times", false)?,
     };
     if listing == Listing::Design {
         // _design_docs: the range within _design/...
@@ -1768,6 +1774,7 @@ fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing, as_text: bool) -> 
             conflicts: q.conflicts,
             attachments: q.attachments,
             att_encoding_info: q.att_encoding_info,
+            times: q.times,
             ..Default::default()
         };
         texts = Some(doc_texts(h, &res, &o)?);

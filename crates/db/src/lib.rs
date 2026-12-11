@@ -10,10 +10,11 @@ pub mod info;
 pub mod jdata;
 mod maint;
 mod reads;
+pub mod time;
 
 pub use atts::{Att, AttCompression, AttData, StoredAtt};
 pub use db::{Database, DbInfo, DocText, NoValidation, OpenOptions, UpdateOptions, Validator, DEFAULT_REVS_LIMIT};
-pub use doc::{validate_doc_id, Doc, Revs};
+pub use doc::{validate_doc_id, Doc, DocTimes, Revs};
 pub use info::{FullDocInfo, Leaf, RevValue};
 pub use maint::PurgeInfo;
 pub use reads::{AllDocs, AllDocsQuery, Change, ChangesStyle, DocRow, OpenRevs, RevsDiff};

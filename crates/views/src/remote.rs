@@ -64,6 +64,7 @@ pub fn query(q: &ViewQuery) -> JValue {
         ("conflicts", b(q.conflicts)),
         ("attachments", b(q.attachments)),
         ("att_encoding_info", b(q.att_encoding_info)),
+        ("times", b(q.times)),
         ("reduce", q.reduce.map_or(JValue::Null, b)),
         ("group", b(q.group)),
         ("group_level", q.group_level.map_or(JValue::Null, u)),
@@ -101,6 +102,7 @@ pub fn query_of(v: &JValue) -> Result<ViewQuery, Error> {
         conflicts: flag("conflicts")?,
         attachments: flag("attachments")?,
         att_encoding_info: flag("att_encoding_info")?,
+        times: matches!(v.get("times"), Some(JValue::Bool(true))),
         reduce: match opt(v, "reduce") {
             Some(JValue::Bool(x)) => Some(*x),
             _ => None,

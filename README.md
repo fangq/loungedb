@@ -23,6 +23,7 @@
 - [Getting started](#getting-started)
 - [Storing and reading N-D arrays](#storing-and-reading-n-d-arrays)
 - [Access levels](#access-levels)
+- [Document times](#document-times)
 - [Configuration](#configuration)
 - [Compatibility with CouchDB](#compatibility-with-couchdb)
 - [Performance](#performance)
@@ -141,6 +142,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Access levels**: public read-only, listed readers, members, or admins only, set with
   `PUT /{db}/_access` or on a web page at `/_access`
   ([Access levels](#access-levels)). CouchDB has only members, who both read and write.
+- **Document times**: when each document was created and each revision written, and when
+  each change happened, on request (`?times=true`), with `_changes?since_time=`
+  ([Document times](#document-times)). CouchDB keeps no times.
 - **Compaction alongside reads and writes, started by itself** after CouchDB's smoosh
   (`[smoosh]`), with progress in `/_active_tasks`.
 
@@ -280,6 +284,40 @@ write gets 401 (anonymous) or 403, as a CouchDB validation function would answer
 still write `_local` documents, where replicators keep their checkpoints, so a public
 database can be replicated from by anyone. Design documents, as in CouchDB, need a database
 admin. The `_users` database keeps its own rules.
+
+## Document times
+
+LoungeDB records when each revision is written. A document's `_times` gives when it was
+created and when the revision read was written. It is never stored in the body, so clients
+that don't ask never see it:
+
+```sh
+curl "$H/study1/sub-01?times=true"
+# {"_id":"sub-01","_rev":"2-...","age":31,
+#  "_times":{"created":"2026-12-10T14:02:11.218Z","modified":"2026-12-10T15:40:03.007Z"}}
+
+# each change with the time it was written; only the changes since a time
+curl "$H/study1/_changes?times=true"
+curl "$H/study1/_changes?since_time=2026-12-10T15:00:00Z&include_docs=true"
+```
+
+`times=true` works on document reads (also with `rev=` and `open_revs`), `_all_docs`, view
+queries with `include_docs`, `_bulk_get` and `_changes`. `since_time` takes an ISO 8601 date
+or time (`2026-12-10`, `2026-12-10T15:00Z`, `2026-12-10 10:00-05:00`) or milliseconds since
+1970.
+
+- `created` is the time the document was first written here. A document that is deleted and
+  then written again counts as created again.
+- `modified` is the time this revision was written.
+- A change's `time` is when it was written on this server. Times never go backwards, even if
+  the system clock does, so they follow the update sequence.
+- Replication between LoungeDB databases keeps the original `created` and `modified` times.
+  The replicator asks for `_times` only when the database info of both ends lists the
+  `times` feature (`"loungedb": {"features": ["times"]}`). Revisions that come from CouchDB,
+  or that CouchDB's replicator copies, are timed when they arrive.
+- A `_times` member sent with a new edit is ignored. One sent with a replicated revision
+  (`new_edits=false`) is kept.
+- Revisions written by a LoungeDB version older than this have no times (`null`).
 
 ## Configuration
 
