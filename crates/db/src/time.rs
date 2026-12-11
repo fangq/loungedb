@@ -126,6 +126,33 @@ pub fn parse(t: &str) -> Option<u64> {
     u64::try_from(ms).ok()
 }
 
+/// A span back from now (`30s`, `15m`, `2h`, `7d`, `1w`; a leading `-` is allowed), in
+/// milliseconds; fractions too (`1.5h`).
+pub fn parse_ago(t: &str) -> Option<u64> {
+    let t = t.trim();
+    let t = t.strip_prefix('-').unwrap_or(t);
+    let unit = t.chars().last()?;
+    let per: f64 = match unit {
+        's' => 1e3,
+        'm' => 6e4,
+        'h' => 3.6e6,
+        'd' => 8.64e7,
+        'w' => 6.048e8,
+        _ => return None,
+    };
+    let n = &t[..t.len() - 1];
+    if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        return None;
+    }
+    let n: f64 = n.parse().ok()?;
+    Some((n * per) as u64)
+}
+
+/// A time as `since_time` takes it: [`parse`], or a span back from now ([`parse_ago`]).
+pub fn parse_since(t: &str) -> Option<u64> {
+    parse(t).or_else(|| parse_ago(t).map(|ago| now_ms().saturating_sub(ago)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +180,22 @@ mod tests {
         ] {
             assert_eq!(parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn spans_back_from_now() {
+        assert_eq!(parse_ago("30s"), Some(30_000));
+        assert_eq!(parse_ago("-15m"), Some(900_000));
+        assert_eq!(parse_ago("2h"), Some(7_200_000));
+        assert_eq!(parse_ago("1.5h"), Some(5_400_000));
+        assert_eq!(parse_ago("7d"), Some(604_800_000));
+        assert_eq!(parse_ago("1w"), Some(604_800_000));
+        for bad in ["", "h", "2x", "-", "2 h", "1e3s"] {
+            assert_eq!(parse_ago(bad), None, "{bad}");
+        }
+        let t = parse_since("-1h").unwrap();
+        assert!(now_ms() - t >= 3_600_000 && now_ms() - t < 3_700_000);
+        assert_eq!(parse_since("2000-01-01"), Some(946_684_800_000));
     }
 
     #[test]

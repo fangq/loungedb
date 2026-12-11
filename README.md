@@ -299,12 +299,15 @@ curl "$H/study1/sub-01?times=true"
 # each change with the time it was written; only the changes since a time
 curl "$H/study1/_changes?times=true"
 curl "$H/study1/_changes?since_time=2026-12-10T15:00:00Z&include_docs=true"
+# the changes of the last 2 hours (or 30s, 15m, 7d, 1w; a leading "-" is optional)
+curl "$H/study1/_changes?since_time=-2h"
 ```
 
 `times=true` works on document reads (also with `rev=` and `open_revs`), `_all_docs`, view
 queries with `include_docs`, `_bulk_get` and `_changes`. `since_time` takes an ISO 8601 date
-or time (`2026-12-10`, `2026-12-10T15:00Z`, `2026-12-10 10:00-05:00`) or milliseconds since
-1970.
+or time (`2026-12-10`, `2026-12-10T15:00Z`, `2026-12-10 10:00-05:00`), milliseconds since
+1970, or a span back from now (`45s`, `15m`, `2h`, `1.5d`, `1w`). It filters the feed, so it
+combines with `since`, `limit`, `descending`, filters and `feed=continuous`.
 
 - `created` is the time the document was first written here. A document that is deleted and
   then written again counts as created again.

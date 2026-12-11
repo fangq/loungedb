@@ -201,8 +201,10 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
         times: req.flag_or("times", false)?,
         since_time: match req.param("since_time") {
             None => None,
-            Some(t) => Some(lounge_db::time::parse(t).ok_or_else(|| {
-                ApiError::bad_request("since_time must be an ISO 8601 time, such as 2026-12-10T09:30:00Z")
+            Some(t) => Some(lounge_db::time::parse_since(t).ok_or_else(|| {
+                ApiError::bad_request(
+                    "since_time must be an ISO 8601 time (2026-12-10T09:30:00Z) or a span back from now (30s, 15m, 2h, 7d, 1w)",
+                )
             })?),
         },
         style,

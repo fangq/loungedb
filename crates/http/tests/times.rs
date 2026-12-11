@@ -136,6 +136,10 @@ async fn document_and_change_times() {
     assert_eq!(c["results"].as_array().unwrap().len(), 0);
     assert!(c["last_seq"].is_string());
     assert_eq!(t.call("GET", "/a/_changes?since_time=yesterday", None).await.0, 400);
+    // spans back from now
+    let c = t.ok("GET", "/a/_changes?since_time=-1h", None).await;
+    assert_eq!(c["results"].as_array().unwrap().len(), 3);
+    assert_eq!(t.call("GET", "/a/_changes?since_time=2x", None).await.0, 400);
 
     // listings and _bulk_get
     let all = t.ok("GET", "/a/_all_docs?include_docs=true&times=true", None).await;
