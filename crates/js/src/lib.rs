@@ -78,9 +78,27 @@ function __freeze(o) {
   return o;
 }
 function __map(ids, docjson) {
-  var out = [];
   // one sealed document for every function, as CouchDB's views.js (recursivelySeal)
-  var doc = __freeze(JSON.parse(docjson));
+  return __run_map(ids, __freeze(JSON.parse(docjson)));
+}
+// a large document: its top-level members parsed when first read (__member(i) gives the
+// i-th member's JSON), each sealed; the document itself sealed, its members read-only
+function __map_lazy(ids, keys) {
+  var doc = {};
+  keys.forEach(function (k, i) {
+    var done = false, v;
+    Object.defineProperty(doc, k, {
+      enumerable: true,
+      get: function () {
+        if (!done) { v = __freeze(JSON.parse(__member(i))); done = true; }
+        return v;
+      }
+    });
+  });
+  return __run_map(ids, Object.freeze(doc));
+}
+function __run_map(ids, doc) {
+  var out = [];
   for (var i = 0; i < ids.length; i++) {
     __emits = [];
     try { __fns[ids[i]](doc); out.push(__emits); }
@@ -204,7 +222,17 @@ pub struct Js {
     timeout: Duration,
     /// The runtime's memory limit now.
     memory_limit: std::cell::Cell<usize>,
+    /// The members of the document [`Js::map_lazy`] runs on, each giving its JSON when read.
+    lazy: Lazy,
+    /// How many of them the last [`Js::map_lazy`] read.
+    lazy_reads: std::rc::Rc<std::cell::Cell<usize>>,
 }
+
+/// A document's members, each a function giving its JSON.
+type Lazy = std::rc::Rc<std::cell::RefCell<Vec<Member>>>;
+
+/// A member of a document, giving its JSON when the map functions first read it.
+pub type Member = Box<dyn Fn() -> String>;
 
 /// The most memory a context is given for a large document (2 GiB).
 pub const MAX_MEMORY: usize = 2 << 30;
@@ -229,7 +257,20 @@ impl Js {
             epoch,
             timeout,
             memory_limit: std::cell::Cell::new(memory_limit),
+            lazy: Default::default(),
+            lazy_reads: Default::default(),
         };
+        // a member's JSON, asked for by __map_lazy
+        let (lazy, reads) = (js.lazy.clone(), js.lazy_reads.clone());
+        js.run(|ctx| {
+            let f = rquickjs::Function::new(ctx.clone(), move |i: u32| -> String {
+                reads.set(reads.get() + 1);
+                lazy.borrow()
+                    .get(i as usize)
+                    .map_or_else(|| "null".to_string(), |m| m())
+            })?;
+            ctx.globals().set("__member", f)
+        })?;
         // sloppy mode, as CouchDB's query server runs functions (strict is rquickjs's default)
         js.run(|ctx| {
             let sloppy = || {
@@ -310,7 +351,30 @@ impl Js {
     pub fn map(&self, fns: &[FnId], doc_json: &str) -> Result<Vec<MapResult>, Error> {
         let ids: Vec<u32> = fns.iter().map(|f| f.0).collect();
         let out: String = self.call("__map", (ids, doc_json.to_string()))?;
-        let v: Vec<serde_json::Value> = serde_json::from_str(&out).map_err(|e| Error::Script(e.to_string()))?;
+        Self::map_results(&out)
+    }
+
+    /// [`Js::map`] on a document given by its top-level members, each turned into JSON and
+    /// parsed only when a function reads it: a large document of which a map reads a little.
+    /// The functions see the same sealed document (`Object.keys`, `JSON.stringify(doc)` and
+    /// `in` too); a member read is parsed once.
+    pub fn map_lazy(&self, fns: &[FnId], members: Vec<(String, Member)>) -> Result<Vec<MapResult>, Error> {
+        let ids: Vec<u32> = fns.iter().map(|f| f.0).collect();
+        let (keys, getters): (Vec<String>, Vec<Member>) = members.into_iter().unzip();
+        *self.lazy.borrow_mut() = getters;
+        self.lazy_reads.set(0);
+        let out: Result<String, Error> = self.call("__map_lazy", (ids, keys));
+        self.lazy.borrow_mut().clear();
+        Self::map_results(&out?)
+    }
+
+    /// How many members the last [`Js::map_lazy`] read (a member read twice counts once).
+    pub fn lazy_reads(&self) -> usize {
+        self.lazy_reads.get()
+    }
+
+    fn map_results(out: &str) -> Result<Vec<MapResult>, Error> {
+        let v: Vec<serde_json::Value> = serde_json::from_str(out).map_err(|e| Error::Script(e.to_string()))?;
         Ok(v.into_iter()
             .map(|r| match r {
                 serde_json::Value::Array(pairs) => Ok(pairs

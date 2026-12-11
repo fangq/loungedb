@@ -201,3 +201,77 @@ fn shows_and_lists_as_render_js_runs_them() {
 fn plain_throw(js: &Js) -> lounge_js::FnId {
     js.compile("function(doc, req) { return doc.name; }").unwrap()
 }
+
+/// A large document's members parsed only when read, and only once; the document behaves as
+/// a whole one (keys, stringify, `in`, sealed).
+#[test]
+fn lazy_documents() {
+    use lounge_js::{Js, Member};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let js = Js::with_defaults().unwrap();
+    let reads = Rc::new(Cell::new(0u32));
+    let members = |reads: &Rc<Cell<u32>>| -> Vec<(String, Member)> {
+        [
+            ("_id", r#""d1""#),
+            ("meta", r#"{"Name":"x","n":[1,2]}"#),
+            ("big", r#"{"huge":[1,2,3]}"#),
+        ]
+        .into_iter()
+        .map(|(k, v)| {
+            let r = reads.clone();
+            let v = v.to_string();
+            let m: Member = Box::new(move || {
+                r.set(r.get() + 1);
+                v.clone()
+            });
+            (k.to_string(), m)
+        })
+        .collect()
+    };
+    let one = js
+        .compile("function(doc){ emit(doc.meta.Name, doc.meta.n[1]); emit(doc._id, doc.meta.n.length); }")
+        .unwrap();
+    let r = js.map_lazy(&[one], members(&reads)).unwrap();
+    let rows = r[0].as_ref().unwrap();
+    assert_eq!(rows[0], (serde_json::json!("x"), serde_json::json!(2)));
+    assert_eq!(rows[1], (serde_json::json!("d1"), serde_json::json!(2)));
+    assert_eq!(reads.get(), 2, "big never read; meta read once");
+    // sealed: changing what is in it throws (the document is left out, as in CouchDB)
+    let push = js
+        .compile("function(doc){ doc.big.huge.push(4); emit(1, 1); }")
+        .unwrap();
+    assert!(js.map_lazy(&[push], members(&reads)).unwrap()[0].is_err());
+    // the whole document, as a plain one would be
+    let show = js
+        .compile(
+            "function(doc){ emit(Object.keys(doc), 'big' in doc); emit(JSON.stringify(doc), Object.isFrozen(doc)); \
+             doc.meta = 1; emit(doc.meta.Name, null); }",
+        )
+        .unwrap();
+    let r = js.map_lazy(&[show], members(&reads)).unwrap();
+    let rows = r[0].as_ref().unwrap();
+    assert_eq!(
+        rows[0],
+        (serde_json::json!(["_id", "meta", "big"]), serde_json::json!(true))
+    );
+    assert_eq!(
+        rows[1],
+        (
+            serde_json::json!(r#"{"_id":"d1","meta":{"Name":"x","n":[1,2]},"big":{"huge":[1,2,3]}}"#),
+            serde_json::json!(true)
+        )
+    );
+    assert_eq!(
+        rows[2].0,
+        serde_json::json!("x"),
+        "an assignment does not change a sealed document"
+    );
+    let plain = js
+        .map(
+            &[show],
+            r#"{"_id":"d1","meta":{"Name":"x","n":[1,2]},"big":{"huge":[1,2,3]}}"#,
+        )
+        .unwrap();
+    assert_eq!(plain[0].as_ref().unwrap(), rows);
+}

@@ -144,6 +144,10 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Compression at rest**: document bodies of 1 KiB or more and data chunks are
   zstd-compressed when that saves a tenth or more; incompressible data is recognized from a
   4 KiB probe and stored as it is.
+- **Fast view builds over large documents**: map functions run on several threads (up to
+  8, or `LOUNGEDB_VIEW_THREADS`). A large document's members are parsed only when a map
+  reads them. Over 2.67 GB of OpenNeuro digests a one-field view builds in 1.2 s, against
+  31 s before and 27 s in CouchDB ([measurements](docs/performance.md#building-views-over-large-documents)).
 - **Group commit**: concurrent writers share one transaction and one disk sync, as
   `couch_db_updater` gathers the updates waiting for it.
 - **Access levels**: public read-only, listed readers, members, or admins only, set with

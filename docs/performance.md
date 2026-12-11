@@ -327,6 +327,34 @@ documents over 8 MB, the largest 35 MB. Both servers had `max_document_size` rai
   - A `_find` scan with `fields` decoded every matching document in full, which took
     8.9 s. It now reads the fields from the stored bytes.
 
+### Building views over large documents
+
+`compat/viewbench.py` loads the 1,221 OpenNeuro digests (2.67 GB) and builds two JavaScript
+views from scratch. It ran on the same 8 CPUs as the large-documents table above, with the
+number of view threads set by `LOUNGEDB_VIEW_THREADS`.
+
+| view | before | 1 thread | 8 threads |
+|---|---:|---:|---:|
+| one field (`emit(doc['dataset_description.json'].Name)`) | 31.3 s | 4.7 s | 1.2 s |
+| walks the whole document (counts every `_DataLink_`) | — | 40.0 s | 9.2 s |
+
+(CouchDB 3.5.3 built the one-field view in 27.3 s.) For reference, parsing and mapping the
+same JSON alone took 24.0 s in QuickJS, 4.3 s in V8 (Node 12) and 5.7 s in Python's `json`.
+
+- **Large documents reach the map functions member by member.** A document over 64 KiB is
+  given as an object whose top-level members are turned into JSON and parsed when a function
+  first reads them. Each member is sealed, and so is the document, as CouchDB's are.
+  `Object.keys`, `in` and `JSON.stringify` behave as on a whole document. A map that reads
+  one member of a 35 MB digest parses a few KB.
+- **Whole documents when the map reads most of them.** Each worker counts how much of the
+  documents its map functions read. After 8 documents, if they read most members, it gives
+  whole documents from then on, which is quicker for such a map.
+- **Workers.** Up to 8 threads (or `LOUNGEDB_VIEW_THREADS`) each have their own QuickJS
+  context, and each reads and decodes the documents it maps. Rows are written in the order
+  of the changes.
+- **A map that walks every member gains only from the threads.** Its cost is the walk
+  itself.
+
 ### Reading inside encoded files
 
 A real OpenNeuro BOLD image (`ds000001`, 64×64×33×300 int16) encoded by pyjdata three ways,

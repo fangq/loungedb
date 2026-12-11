@@ -363,6 +363,95 @@ pub fn push_doc_id(out: &mut Vec<u8>, id: &str) {
 /// The rows one document emits: per view, `(key, value)` pairs.
 type Emitted = Vec<Vec<(JValue, JValue)>>;
 
+/// Documents this large (roughly, as JSON) reach the map functions member by member, parsed
+/// when read ([`lounge_js::Js::map_lazy`]); smaller ones whole, which is quicker for them.
+const LAZY_MIN: usize = 64 << 10;
+
+/// Whether large documents go to the map functions member by member: while they read
+/// little of them. After a few, if they read most members (a map that walks the whole
+/// document), whole documents are quicker, and are given from then on.
+#[derive(Default)]
+struct Adapt {
+    docs: usize,
+    read: usize,
+    members: usize,
+}
+
+impl Adapt {
+    const TRIAL: usize = 8;
+
+    fn lazy(&self) -> bool {
+        self.docs < Self::TRIAL || self.read * 2 < self.members
+    }
+
+    fn saw(&mut self, read: usize, members: usize) {
+        self.docs += 1;
+        self.read += read;
+        self.members += members;
+    }
+}
+
+/// About how many bytes a value takes as JSON.
+fn approx_size(o: &Object) -> usize {
+    let mut n = 2;
+    for (k, v) in o {
+        n += k.len() + 4;
+        let _ = walk_size(v, &mut n, usize::MAX);
+    }
+    n
+}
+
+/// Whether a document is larger than `limit` (about, as JSON); stops counting there.
+fn larger_than(o: &Object, limit: usize) -> bool {
+    let mut n = 0;
+    for (k, v) in o {
+        n += k.len() + 4;
+        if walk_size(v, &mut n, limit).is_err() {
+            return true;
+        }
+    }
+    false
+}
+
+fn walk_size(v: &JValue, n: &mut usize, limit: usize) -> Result<(), ()> {
+    *n += match v {
+        JValue::Str(s) => s.len() + 2,
+        JValue::BigNum(s) => s.len(),
+        JValue::NdArray(a) => a.data.len() * 2,
+        JValue::Ext { bytes, .. } => bytes.len() * 2,
+        JValue::Object(_) | JValue::Array(_) => 2,
+        _ => 8,
+    };
+    if *n > limit {
+        return Err(());
+    }
+    match v {
+        JValue::Object(o) => {
+            for (k, x) in o {
+                *n += k.len() + 4;
+                walk_size(x, n, limit)?;
+            }
+        }
+        JValue::Array(a) => {
+            for x in a {
+                *n += 1;
+                walk_size(x, n, limit)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Threads mapping documents in a view update: `LOUNGEDB_VIEW_THREADS`, else the cores (at most 8).
+fn view_threads() -> usize {
+    std::env::var("LOUNGEDB_VIEW_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8))
+        .max(1)
+}
+
 impl ViewIndex {
     pub(crate) fn read_meta(&self, r: &(impl Reader + ?Sized)) -> Result<Meta, Error> {
         Ok(r.get(META, &self.sig)?.map(|b| Meta::decode(&b)).unwrap_or_default())
@@ -491,22 +580,24 @@ impl ViewIndex {
     /// What a document emits in each view.
     /// What a document emits in each view. A map function that throws leaves the document out
     /// of its view; one that runs out of time or memory fails the update.
-    fn emit(
+    /// How much of large documents the map functions read so far (`adapt`) decides whether
+    /// the next is given to them member by member or whole.
+    fn emit_with(
         &self,
         js: Option<&(Js, Vec<Option<lounge_js::FnId>>)>,
         id: &str,
-        doc_v: &JValue,
+        doc: Object,
+        adapt: &mut Adapt,
     ) -> Result<Emitted, Error> {
-        let JValue::Object(doc) = doc_v else {
-            return Ok(vec![Vec::new(); self.views.len()]);
-        };
         let mut out = vec![Vec::new(); self.views.len()];
         let mut js_views = Vec::new();
+        let doc_v = JValue::Object(doc);
         for (i, v) in self.views.iter().enumerate() {
             match &v.map {
                 Map::Fields(fields, partial) => {
+                    let JValue::Object(doc) = &doc_v else { unreachable!() };
                     let vals: Option<Vec<JValue>> = fields.iter().map(|p| field_value(doc, p).cloned()).collect();
-                    let admitted = partial.as_ref().is_none_or(|s| s.matches(doc_v));
+                    let admitted = partial.as_ref().is_none_or(|s| s.matches(&doc_v));
                     if let (Some(vals), true) = (vals, admitted) {
                         out[i].push((JValue::Array(vals), JValue::Null));
                     }
@@ -515,11 +606,31 @@ impl ViewIndex {
             }
         }
         if let (Some((js, ids)), false) = (js, js_views.is_empty()) {
-            let text = doc_v.to_json_string();
-            // room for the parsed document: a large one needs more than the default
-            js.ensure_memory(text.len().saturating_mul(24));
             let fns: Vec<lounge_js::FnId> = js_views.iter().map(|&i| ids[i].expect("compiled")).collect();
-            match js.map(&fns, &text) {
+            let JValue::Object(doc) = doc_v else { unreachable!() };
+            let r = if adapt.lazy() && larger_than(&doc, LAZY_MIN) {
+                // a large document: each top-level member turned into JSON, and parsed, only
+                // if a map function reads it
+                let size = approx_size(&doc);
+                js.ensure_memory(size.saturating_mul(24));
+                let n = doc.len();
+                let members: Vec<(String, lounge_js::Member)> = doc
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let m: lounge_js::Member = Box::new(move || v.to_json_string());
+                        (k.to_string(), m)
+                    })
+                    .collect();
+                let r = js.map_lazy(&fns, members);
+                adapt.saw(js.lazy_reads(), n);
+                r
+            } else {
+                let text = JValue::Object(doc).to_json_string();
+                // room for the parsed document
+                js.ensure_memory(text.len().saturating_mul(24));
+                js.map(&fns, &text)
+            };
+            match r {
                 Ok(results) => {
                     for (i, r) in js_views.iter().zip(results) {
                         // a function that throws leaves the document out of its view
@@ -604,7 +715,9 @@ impl ViewIndex {
         if meta.seq > 0 && db.info()?.update_seq <= meta.seq {
             return Ok(meta.seq);
         }
-        let js = if self.views.iter().any(|v| matches!(v.map, Map::Js(_))) {
+        let has_js = self.views.iter().any(|v| matches!(v.map, Map::Js(_)));
+        // a context with the design document's functions (one per worker)
+        let make_js = || -> Result<(Js, Vec<Option<lounge_js::FnId>>), Error> {
             let js = self.js()?;
             let mut ids = Vec::new();
             for v in &self.views {
@@ -613,11 +726,9 @@ impl ViewIndex {
                     Map::Fields(..) => None,
                 });
             }
-            Some((js, ids))
-        } else {
-            None
+            Ok((js, ids))
         };
-        // a build from nothing: no document has rows to remove yet (the changes list each
+        // a fresh build from nothing: no document has rows to remove yet (the changes list each
         // document once)
         let fresh = meta.seq == 0;
         // a fresh build counts its rows in blocks at the end, in one pass; until then the
@@ -626,64 +737,97 @@ impl ViewIndex {
         if fresh {
             meta.collator = format!("{done_tag}+partial");
         }
-        loop {
-            let mut batch = Vec::new();
-            db.changes(meta.seq, false, ChangesStyle::MainOnly, &mut |c| {
-                batch.push((c.seq, c.id, c.deleted));
-                batch.len() < BATCH
-            })?;
-            let Some(&(last, _, _)) = batch.last() else { break };
-            // map functions see the conflicts, as couch_mrview_updater opens docs; the batch's
-            // documents are read together, in one snapshot
-            let mut opened = if js.is_some() {
-                let o = OpenOptions {
-                    conflicts: true,
-                    local_seq: self.local_seq,
-                    ..Default::default()
-                };
-                let list: Vec<(String, Option<lounge_revtree::Rev>)> = batch
-                    .iter()
-                    .filter(|(_, id, deleted)| !*deleted && (self.include_design || !id.starts_with("_design/")))
-                    .map(|(_, id, _)| (id.clone(), None))
-                    .collect();
-                db.open_docs(&list, &o)?.into_iter()
-            } else {
-                Vec::new().into_iter()
-            };
-            let mut work = Vec::with_capacity(batch.len());
-            for (_, id, deleted) in batch {
-                let skip = deleted || (id.starts_with("_design/") && !self.include_design);
-                let emitted = if skip {
-                    None
-                } else if js.is_none() {
-                    // field indexes read only their fields, from the stored bytes
-                    db.raw_fields(&id)?.map(|raw| self.emit_fields(&id, &raw))
-                } else {
-                    match opened.next().expect("one per document not skipped") {
-                        Ok(doc) => Some(self.emit(js.as_ref(), &id, &JValue::Object(doc))?),
-                        Err(lounge_db::Error::NotFound(_)) => None,
-                        Err(e) => return Err(e.into()),
+        // the map functions run on worker threads, each with its own context; documents go to
+        // them as they come, and their rows are written in the order of the changes
+        let threads = if has_js { view_threads() } else { 0 };
+        std::thread::scope(|scope| -> Result<(), Error> {
+            let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, String)>(threads * 4 + 1);
+            let job_rx = Arc::new(Mutex::new(job_rx));
+            let (res_tx, res_rx) = std::sync::mpsc::channel::<(usize, Result<Option<Emitted>, Error>)>();
+            for _ in 0..threads {
+                let (rx, tx, make_js) = (job_rx.clone(), res_tx.clone(), &make_js);
+                scope.spawn(move || {
+                    let js = make_js();
+                    let mut adapt = Adapt::default();
+                    // map functions see the conflicts, as couch_mrview_updater opens docs
+                    let o = OpenOptions {
+                        conflicts: true,
+                        local_seq: self.local_seq,
+                        ..Default::default()
+                    };
+                    loop {
+                        let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok((slot, id)) = job else { return };
+                        // each worker reads (and decodes) the documents it maps
+                        let r = match (&js, db.open_doc(&id, &o)) {
+                            (Err(e), _) => Err(e.clone()),
+                            (Ok(js), Ok(doc)) => self.emit_with(Some(js), &id, doc, &mut adapt).map(Some),
+                            (_, Err(lounge_db::Error::NotFound(_))) => Ok(None),
+                            (_, Err(e)) => Err(e.into()),
+                        };
+                        if tx.send((slot, r)).is_err() {
+                            return;
+                        }
                     }
-                };
-                work.push((id, emitted));
+                });
             }
-            let file = self.file(db)?;
-            let txn = file.write()?;
-            // the index's tables opened once for the batch
-            let mut w = txn.writer();
-            for (id, emitted) in &work {
-                if !fresh {
-                    self.remove_doc(&mut w, id, &mut meta.counts)?;
+            drop(res_tx);
+            let result = (|| -> Result<(), Error> {
+                loop {
+                    let mut batch = Vec::new();
+                    db.changes(meta.seq, false, ChangesStyle::MainOnly, &mut |c| {
+                        batch.push((c.seq, c.id, c.deleted));
+                        batch.len() < BATCH
+                    })?;
+                    let Some(&(last, _, _)) = batch.last() else { break };
+                    let mut work: Vec<(String, Option<Emitted>)> = Vec::with_capacity(batch.len());
+                    let mut pending = 0usize;
+                    for (_, id, deleted) in batch {
+                        let skip = deleted || (id.starts_with("_design/") && !self.include_design);
+                        if skip {
+                            work.push((id, None));
+                        } else if !has_js {
+                            // field indexes read only their fields, from the stored bytes
+                            let e = db.raw_fields(&id)?.map(|raw| self.emit_fields(&id, &raw));
+                            work.push((id, e));
+                        } else {
+                            job_tx
+                                .send((work.len(), id.clone()))
+                                .map_err(|_| Error::Corrupt("the view workers stopped".into()))?;
+                            pending += 1;
+                            work.push((id, None));
+                        }
+                    }
+                    // the batch's rows, as the workers finish them
+                    for _ in 0..pending {
+                        let (slot, r) = res_rx
+                            .recv()
+                            .map_err(|_| Error::Corrupt("the view workers stopped".into()))?;
+                        work[slot].1 = r?;
+                    }
+                    let file = self.file(db)?;
+                    let txn = file.write()?;
+                    // the index's tables opened once for the batch
+                    let mut w = txn.writer();
+                    for (id, emitted) in &work {
+                        if !fresh {
+                            self.remove_doc(&mut w, id, &mut meta.counts)?;
+                        }
+                        if let Some(e) = emitted {
+                            self.add_doc(&mut w, id, e, &mut meta.counts, fresh)?;
+                        }
+                    }
+                    meta.seq = last;
+                    w.put(META, &self.sig, &meta.encode())?;
+                    drop(w);
+                    txn.commit()?;
                 }
-                if let Some(e) = emitted {
-                    self.add_doc(&mut w, id, e, &mut meta.counts, fresh)?;
-                }
-            }
-            meta.seq = last;
-            w.put(META, &self.sig, &meta.encode())?;
-            drop(w);
-            txn.commit()?;
-        }
+                Ok(())
+            })();
+            // the workers end with the jobs
+            drop(job_tx);
+            result
+        })?;
         if fresh {
             let mut w = self.file(db)?.write()?;
             blocks().rebuild_within(&mut w, &self.sig)?;
