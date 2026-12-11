@@ -349,6 +349,30 @@ impl Db {
         self.shard(id).raw_fields(id)
     }
 
+    /// How big a document is ([`lounge_db::Database::doc_size`]).
+    pub fn doc_size(&self, id: &str, rev: Option<&Rev>) -> Result<JValue, Error> {
+        self.shard(id).doc_size(id, rev)
+    }
+
+    /// The `n` largest documents under an id prefix, over every shard.
+    pub fn largest(&self, prefix: &str, n: usize) -> Result<Vec<JValue>, Error> {
+        let mut all = Vec::new();
+        for s in &self.shards {
+            all.extend(s.largest(prefix, n)?);
+        }
+        all.sort_by(|a, b| {
+            lounge_db::sizes::stored_total(b)
+                .cmp(&lounge_db::sizes::stored_total(a))
+                .then_with(|| {
+                    a.get("id")
+                        .and_then(JValue::as_str)
+                        .cmp(&b.get("id").and_then(JValue::as_str))
+                })
+        });
+        all.truncate(n);
+        Ok(all)
+    }
+
     pub fn attachment(&self, id: &str, rev: Option<&Rev>, name: &str) -> Result<StoredAtt, Error> {
         self.shard(id).attachment(id, rev, name)
     }

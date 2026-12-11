@@ -201,6 +201,14 @@ impl Range {
         self.read(|c| c.raw_fields(id))
     }
 
+    pub fn doc_size(&self, id: &str, rev: Option<&Rev>) -> R<JValue> {
+        self.read(|c| c.doc_size(id, rev))
+    }
+
+    pub fn largest(&self, prefix: &str, n: usize) -> R<Vec<JValue>> {
+        self.read(|c| c.largest(prefix, n))
+    }
+
     pub fn attachment(&self, id: &str, rev: Option<&Rev>, name: &str) -> R<StoredAtt> {
         self.read(|c| c.attachment(id, rev, name))
     }

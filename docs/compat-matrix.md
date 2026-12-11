@@ -142,6 +142,7 @@ encoded.
 | Usage counts: `/{db}/_stats`, `/{db}/{doc}/_stats` (totals, daily, top), replication counted apart, `stats` visibility in `_access`, `loungedb_db_usage_total` in Prometheus (LoungeDB) | – | done | not in CouchDB |
 | Folders: `/{db}/_tree/...` path URLs, listings with counts, `folder` on `_all_docs`/`_find`/`_changes`/view `_find`, move, recursive delete, folder usage (LoungeDB) | – | done | not in CouchDB |
 | Folders of attachments: `/{db}/{doc}/_files/...` listings, `atts_under`, folder move (atomic, no data copied) and delete in one revision, folder usage (LoungeDB) | – | done | not in CouchDB |
+| Document sizes: `/{db}/{doc}/_size` (body, attachments, arrays, revisions; `json=true`), `sizes=true` on `_all_docs`/`_tree`/`_find`, `/{db}/_sizes?top=` (LoungeDB) | – | done | not in CouchDB |
 | `[chttpd_auth] authentication_db` (any database, changed at runtime), `_design/_auth` made as CouchDB makes it | 6 | done | |
 | Admins added at runtime under `/_node/../_config/admins` (hashed) | 6 | done | |
 | `[chttpd_auth_lockout]`, `[couch_httpd_auth] password_regexp` | 6 | done | |

@@ -1147,10 +1147,26 @@ pub fn find_value(h: &DbHandle, req: &Req) -> Result<JValue, ApiError> {
     let (p, warning) = plan(h, &f)?;
     let r = run(h, &f, &p)?;
     let n = r.docs.len();
+    // LoungeDB: `"sizes": true`, each document's size, in the order of `docs`
+    let sizes = match req.json_object()?.get("sizes") {
+        Some(JValue::Bool(true)) => Some(
+            r.docs
+                .iter()
+                .map(|d| match d.get("_id").and_then(JValue::as_str) {
+                    Some(id) => crate::sizes::total(h, id),
+                    None => Ok(JValue::Null),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        _ => None,
+    };
     let mut out = vec![
         ("docs", JValue::Array(r.docs)),
         ("bookmark", s(bookmark_text(&r.bookmark))),
     ];
+    if let Some(sz) = sizes {
+        out.push(("sizes", JValue::Array(sz)));
+    }
     if let Some(w) = warning {
         out.push(("warning", s(w)));
     }

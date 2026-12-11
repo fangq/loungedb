@@ -149,6 +149,8 @@ fn list(h: &DbHandle, prefix: &str, delim: &str, req: &Req) -> ApiResult {
             .ok_or_else(|| bad("depth must be 1 to 64"))?,
     };
     let limit = req.uint("limit")?.unwrap_or(DEFAULT_LIMIT).max(1);
+    // sizes=true: each document's, and each folder's total (which reads all of it)
+    let sizes = req.flag_or("sizes", false)?;
     let counts = req.flag_or("counts", true)?;
     let include_docs = req.flag_or("include_docs", false)?;
     let end = (!prefix.is_empty()).then(|| successor(prefix));
@@ -210,6 +212,9 @@ fn list(h: &DbHandle, prefix: &str, delim: &str, req: &Req) -> ApiResult {
                     if counts {
                         f.insert("docs".into(), JValue::UInt(count(h, &path, &next)?));
                     }
+                    if sizes {
+                        f.insert("size".into(), crate::sizes::folder_json(h, &path)?);
+                    }
                     folders.push(JValue::Object(f));
                     entries += 1;
                     // past the folder
@@ -223,6 +228,9 @@ fn list(h: &DbHandle, prefix: &str, delim: &str, req: &Req) -> ApiResult {
                     d.insert("name".into(), s(rest));
                     if let Some(r) = &row.rev {
                         d.insert("rev".into(), s(r.to_string()));
+                    }
+                    if sizes {
+                        d.insert("size".into(), crate::sizes::total(h, &row.id)?);
                     }
                     if let Some(doc) = row.doc {
                         d.insert("doc".into(), JValue::Object(doc));
@@ -249,6 +257,9 @@ fn list(h: &DbHandle, prefix: &str, delim: &str, req: &Req) -> ApiResult {
         ("docs", JValue::Array(docs)),
         ("bookmark", bookmark.map_or(JValue::Null, s)),
     ];
+    if sizes && !prefix.is_empty() {
+        out.push(("size", crate::sizes::folder_json(h, prefix)?));
+    }
     if counts && !prefix.is_empty() {
         let end = end.as_deref().expect("a folder");
         out.insert(1, ("total_docs", JValue::UInt(count(h, prefix, end)?)));

@@ -23,6 +23,7 @@ mod pwrules;
 mod replicate;
 mod reshard;
 mod shardmap;
+mod sizes;
 mod smoosh;
 mod stats;
 mod tree;

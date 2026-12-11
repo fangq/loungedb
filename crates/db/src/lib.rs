@@ -10,6 +10,7 @@ pub mod info;
 pub mod jdata;
 mod maint;
 mod reads;
+pub mod sizes;
 pub mod time;
 
 pub use atts::{Att, AttCompression, AttData, StoredAtt};

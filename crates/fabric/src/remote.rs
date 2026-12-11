@@ -287,6 +287,24 @@ impl Shard {
         }
     }
 
+    pub fn doc_size(&self, id: &str, rev: Option<&Rev>) -> R<JValue> {
+        match self {
+            Shard::Local(d) => d.doc_size(id, rev),
+            Shard::Remote(r) => r.call("doc_size", vec![("id", s(id)), ("rev", rev_opt(rev))]),
+        }
+    }
+
+    pub fn largest(&self, prefix: &str, n: usize) -> R<Vec<JValue>> {
+        match self {
+            Shard::Local(d) => d.largest(prefix, n),
+            Shard::Remote(r) => Ok(r
+                .call("largest", vec![("prefix", s(prefix)), ("n", JValue::UInt(n as u64))])?
+                .as_array()
+                .unwrap_or_default()
+                .to_vec()),
+        }
+    }
+
     pub fn attachment(&self, id: &str, rev: Option<&Rev>, name: &str) -> R<StoredAtt> {
         match self {
             Shard::Local(d) => d.attachment(id, rev, name),
@@ -641,6 +659,11 @@ pub fn serve(db: &Database, op: &str, a: &JValue, validator_of: ValidatorOf<'_>)
             some(db.get_path(&id()?, rev()?.as_ref(), &wire::steps(&p))?)
         }
         "raw_fields" => some(db.raw_fields(&id()?)?.map(|r| bytes(&r))),
+        "doc_size" => db.doc_size(&id()?, rev()?.as_ref())?,
+        "largest" => JValue::Array(db.largest(
+            &get_str(a, "prefix")?,
+            opt(a, "n").and_then(as_u64).unwrap_or(10) as usize,
+        )?),
         "attachment" => wire::stored_att(&db.attachment(&id()?, rev()?.as_ref(), &get_str(a, "name")?)?),
         "attachment_data" => {
             let att = wire::stored_att_of(get(a, "att")?)?;

@@ -143,6 +143,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 }),
                 ["_security"] => security(couch, &h, &req),
                 ["_access"] => crate::levels::db_access(couch, &h, &req),
+                ["_sizes"] => crate::sizes::db_sizes(&h, &req),
                 ["_tree", steps @ ..] => crate::tree::tree_req(couch, &h, steps, &req),
                 ["_revs_limit"] => revs_limit(&h, &req),
                 ["_ensure_full_commit"] => only(&req, &[Method::POST], || {
@@ -248,6 +249,8 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_design", name, att @ ..] if !att[0].starts_with('_') => {
                     att_req(couch, &h, &format!("_design/{name}"), &att.join("/"), &req)
                 }
+                [id, "_size"] if !id.starts_with('_') => crate::sizes::doc_size(&h, id, &req),
+                ["_design", name, "_size"] => crate::sizes::doc_size(&h, &format!("_design/{name}"), &req),
                 [id, "_files", steps @ ..] if !id.starts_with('_') => crate::files::files_req(couch, &h, id, steps, &req),
                 [id, att @ ..] if !id.starts_with('_') => att_req(couch, &h, id, &att.join("/"), &req),
                 _ => Err(ApiError::not_found("design document handlers are not supported yet")),
@@ -1617,6 +1620,17 @@ fn key_param(req: &Req, body: &Object, names: &[&str]) -> Result<Option<String>,
 }
 
 fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
+    // LoungeDB: each row's size
+    if req.flag_or("sizes", false)? {
+        let listed = all_docs_listed(h, req, listing, false)?;
+        let mut v = listed.value(h)?;
+        if let JValue::Object(o) = &mut v {
+            if let Some(JValue::Array(rows)) = o.get_mut("rows") {
+                crate::sizes::add_to_rows(h, rows, "id")?;
+            }
+        }
+        return Ok(req.reply(200, &v));
+    }
     let listed = all_docs_listed(h, req, listing, !req.wants_bjdata())?;
     if req.wants_bjdata() {
         return Ok(req.reply(200, &listed.value(h)?));

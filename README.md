@@ -26,6 +26,7 @@
 - [Searching views](#searching-views)
 - [Document times](#document-times)
 - [Folders](#folders)
+- [Document sizes](#document-sizes)
 - [Usage counts](#usage-counts)
 - [Configuration](#configuration)
 - [Compatibility with CouchDB](#compatibility-with-couchdb)
@@ -154,6 +155,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Folders**: ids as paths (`study1/sub-01/T1w`), addressed as `/{db}/_tree/study1/sub-01/T1w`,
   listed folder by folder with document counts, filtered by folder in `_find`, `_changes` and
   `_all_docs`, and moved or deleted whole ([Folders](#folders)).
+- **Document sizes**: `/{db}/{doc}/_size` gives a document's body, attachments and array data,
+  as data and as stored; `sizes=true` on listings; `/{db}/_sizes` lists the largest
+  ([Document sizes](#document-sizes)).
 - **Usage counts**: reads, writes and downloads per database, document and attachment,
   and view and `_find` queries, in totals and by day, with replication counted apart; open to
   readers, the public or admins only ([Usage counts](#usage-counts)).
@@ -489,6 +493,39 @@ list of attachments, so uploads slow down as the list grows (about 0.6 ms each a
 attachments, 2.4 ms at 3,000). Uploads to one document can't run in parallel: each needs the
 latest revision. A multipart `PUT` stores many files in one revision. Large or concurrently
 written collections are better as one document per file, in the document folders above.
+
+## Document sizes
+
+```sh
+curl "$H/atlas/sub-01/_size"          # ?rev= for another revision
+# {"id":"sub-01","rev":"3-...",
+#  "body":{"bytes":1430,"stored":812},
+#  "attachments":{"count":3,"bytes":48211043,"stored":31002211},
+#  "arrays":{"tiles":64,"bytes":8388608,"stored":2316881},
+#  "total":{"bytes":56601081,"stored":33319904},
+#  "revisions":{"leaves":1,"bytes":1430}}
+curl "$H/atlas/sub-01/_size?json=true"   # also "json": the bytes of the document as JSON
+
+curl "$H/atlas/_all_docs?sizes=true"     # each row's {"bytes", "stored"}
+curl "$H/atlas/_tree/study1/?sizes=true" # each document's, and each folder's total
+curl -X POST "$H/atlas/_find" -d '{"selector": {...}, "sizes": true}'   # "sizes", in the order of "docs"
+curl "$H/atlas/_sizes?top=20"            # the largest documents (folder= for one folder)
+```
+
+- `bytes` is the data and `stored` is what it takes on disk. The body is BJData,
+  zstd-compressed when that saves at least a tenth. Attachments are gzip-encoded when their
+  type compresses, and the blob store compresses their chunks further.
+- `arrays` counts the N-D array payloads stored apart from the body (`_ArrayZipData_`). An
+  array written as a plain list (`_ArrayData_`) stays in the body and counts there.
+- `revisions` counts the leaf revisions kept (conflicts) and the uncompressed size of their
+  bodies, which is CouchDB's active size of the document.
+- The size of a document's JSON is measured only with `json=true`, because measuring it
+  means writing the document out, arrays and all.
+- `_size` reads one document's body and its tiles' records. Listing sizes and folder totals
+  read every document listed. `_sizes` reads every document in the database or folder.
+- Attachments and array tiles are stored once by content. `stored` counts the data a document
+  refers to, each piece once, but other documents may share it. Deleting a document can
+  therefore free less than its `stored` size.
 
 ## Usage counts
 
