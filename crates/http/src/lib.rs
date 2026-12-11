@@ -25,6 +25,7 @@ mod shardmap;
 mod smoosh;
 mod stats;
 mod updates;
+mod usage;
 mod util;
 mod utils;
 mod uuids;
@@ -250,6 +251,7 @@ async fn handle_inner(
         user: Default::default(),
     };
     let mut req = req;
+    let internal = as_user.is_some();
     let via = match as_user {
         Some(u) => {
             req.user = u;
@@ -261,6 +263,28 @@ async fn handle_inner(
             via
         }
     };
+    if internal {
+        // the replicator's own reads count as replication
+        req.headers
+            .insert(usage::INTERNAL, axum::http::HeaderValue::from_static("1"));
+    }
+    let seen = if couch.usage.enabled() { usage::seen(&req) } else { None };
+    let usage = couch.usage.clone();
+    let r = route(couch, req, via).await;
+    if let (Some(seen), Ok(resp)) = (seen, &r) {
+        let len = resp
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .or_else(|| axum::body::HttpBody::size_hint(resp.body()).exact());
+        seen.record(&usage, resp.status().as_u16(), len);
+    }
+    r
+}
+
+/// Answers an authenticated request.
+async fn route(couch: Arc<Couch>, req: Req, via: auth::Via) -> Result<Response, ApiError> {
     if let [first] = req.path.as_slice() {
         if first == "_replicate" {
             return replicate::replicate(couch, req).await;

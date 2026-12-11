@@ -292,6 +292,49 @@ client's parse (serde_json to `Value`, lounge-bjdata to `JValue`), median.
 - Floats with 3 decimals are 7-8 bytes as text and 8 as float64: BJData lists of them are
   larger, but parse 2.6 times faster.
 
+### Usage counting
+
+What usage counting costs (`examples/usagecost.rs`). The same requests went to two servers
+on loopback, one counting and one with `[loungedb] usage_stats = false`. Each server had 4
+worker threads and 20,000 small documents, 1,000 of them with a 2 KiB attachment. Rounds of 2
+seconds alternated between the servers, and the best of 3 is shown. The machine has 16
+cores, and the client ran in the same process.
+
+| request | clients | counting off (req/s) | counting on (req/s) | change | p99 off / on (ms) |
+|---|---:|---:|---:|---:|---:|
+| GET one doc (every client the same) | 1 | 55,196 | 53,782 | −2.6% | 0.03 / 0.03 |
+| GET one doc (every client the same) | 16 | 369,671 | 358,329 | −3.1% | 0.09 / 0.09 |
+| GET one doc (every client the same) | 64 | 408,519 | 403,375 | −1.3% | 0.35 / 0.35 |
+| GET doc (20k docs) | 1 | 59,296 | 58,691 | −1.0% | 0.03 / 0.02 |
+| GET doc (20k docs) | 16 | 406,230 | 394,959 | −2.8% | 0.09 / 0.09 |
+| GET doc (20k docs) | 64 | 450,429 | 440,951 | −2.1% | 0.30 / 0.31 |
+| GET attachment 2 KiB (1k docs) | 1 | 43,487 | 41,509 | −4.5% | 0.03 / 0.04 |
+| GET attachment 2 KiB (1k docs) | 16 | 316,315 | 303,572 | −4.0% | 0.11 / 0.11 |
+| GET attachment 2 KiB (1k docs) | 64 | 362,452 | 356,485 | −1.6% | 0.43 / 0.41 |
+| PUT new doc | 1 | 2,184 | 2,191 | +0.3% | 0.62 / 0.64 |
+| PUT new doc | 16 | 15,733 | 15,253 | −3.1% | 1.26 / 1.56 |
+| PUT new doc | 64 | 33,373 | 33,412 | +0.1% | 2.65 / 2.67 |
+| `_all_docs` limit=10 | 1 | 41,967 | 41,270 | −1.7% | 0.04 / 0.04 |
+| `_all_docs` limit=10 | 16 | 306,844 | 299,873 | −2.3% | 0.11 / 0.11 |
+| `_all_docs` limit=10 | 64 | 346,807 | 344,499 | −0.7% | 0.47 / 0.45 |
+
+Two more runs of PUT gave −0.7%, −1.0% and +0.6% at 1, 16 and 64 clients. A first run had
+shown −15% at 1 client, but that was disk-sync noise and did not repeat.
+
+- **Reads** cost 1–4.5%. A read adds two counts (the database's and the document's or
+  attachment's), each a key built and added to one of 16 maps, each map with its own lock.
+  When every client reads the same document, all of them hit one map's lock, and that case
+  costs no more than reads spread over 20,000 documents. At 64 clients the gap narrows to
+  0.7–2%, because loopback networking takes over as the limit.
+- **Writes** cost nothing measurable. A document write is about 1 ms of work, while counting
+  it takes well under a microsecond.
+- **Writing counts to disk** happens every 5 seconds on a background thread. It's one
+  transaction to the usage file, without a disk sync, adding to two entries per counted key.
+  It never touches database files or holds their locks. The measurements above include these
+  writes, about 400,000 distinct keys during the 20k-document runs.
+- **Space** is a total per counted key, plus one entry per key per day it was used. Days
+  older than `usage_days` (400 by default) are removed once a day.
+
 ## Designs
 
 - **Compaction alongside reads and writes** (`Store::compact_log`, `Database::compact_with`):

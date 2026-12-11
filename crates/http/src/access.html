@@ -86,6 +86,14 @@
         </div>
         <div class="hint">Database admins read and write everything, edit design documents and change this page's settings. Server admins always may.</div>
       </fieldset>
+      <fieldset><legend>Who may see usage counts</legend>
+        <select id="stats">
+          <option value="readers">Whoever may read the database</option>
+          <option value="public">Anyone</option>
+          <option value="admins">Admins only</option>
+        </select>
+        <div class="hint">Reads, downloads and query counts at <code>/{db}/_stats</code> and <code>/{db}/{doc}/_stats</code>.</div>
+      </fieldset>
       <button class="primary" type="submit" id="save">Save</button>
       <div id="msg" class="msg"></div>
     </form>
@@ -187,6 +195,7 @@ function edit(d, li) {
   $("rnames").value = join(d.read.names); $("rroles").value = join(d.read.roles);
   $("wnames").value = join(d.write.names); $("wroles").value = join(d.write.roles);
   $("anames").value = join(d.admins.names); $("aroles").value = join(d.admins.roles);
+  $("stats").value = d.stats || "readers";
   $("save").disabled = !!d.fixed;
   if (d.fixed) { $("msg").className = "msg"; $("msg").textContent = "The users database guards its documents itself; its level cannot change."; }
   showFields();
@@ -195,7 +204,7 @@ function edit(d, li) {
 $("form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const lv = level();
-  const body = { level: lv, admins: { names: split($("anames").value), roles: split($("aroles").value) } };
+  const body = { level: lv, admins: { names: split($("anames").value), roles: split($("aroles").value) }, stats: $("stats").value };
   if (lv === "readers") body.read = { names: split($("rnames").value), roles: split($("rroles").value) };
   if (["public", "readers", "members"].includes(lv)) body.write = { names: split($("wnames").value), roles: split($("wroles").value) };
   try {

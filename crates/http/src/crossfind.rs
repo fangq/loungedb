@@ -117,6 +117,16 @@ fn on_db(
     if let Err(e) = allowed {
         return if named { Err(e) } else { Ok(None) };
     }
+    couch.usage.add(
+        name,
+        crate::usage::Scope::Db,
+        if view.is_some() {
+            "view_find_queries"
+        } else {
+            "find_queries"
+        },
+        1,
+    );
     let answer = match view {
         Some((ddoc, v)) => match crate::viewfind::view_find_value(&h, &format!("_design/{ddoc}"), v, &sub) {
             Err(e) if e.status == 404 && !named => return Ok(None),

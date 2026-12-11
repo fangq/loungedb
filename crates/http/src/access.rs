@@ -230,7 +230,30 @@ pub fn validator_of(v: &JValue) -> Result<Box<dyn lounge_db::Validator>, lounge_
 }
 
 /// `update_docs` as this request: the `_users` rules first, then every validation function.
+/// The documents stored are counted ([`crate::usage`]).
 pub fn update(
+    couch: &Couch,
+    h: &DbHandle,
+    req: &Req,
+    docs: Vec<Doc>,
+    opts: UpdateOptions,
+) -> Result<Vec<Result<Rev, lounge_db::Error>>, ApiError> {
+    if !couch.usage.enabled() {
+        return update_inner(couch, h, req, docs, opts);
+    }
+    let ids: Vec<(String, bool)> = docs.iter().map(|d| (d.id.clone(), d.deleted)).collect();
+    let r = update_inner(couch, h, req, docs, opts)?;
+    let stored: Vec<(String, bool)> = ids
+        .into_iter()
+        .zip(&r)
+        .filter(|((id, _), res)| res.is_ok() && !id.starts_with("_local/"))
+        .map(|(x, _)| x)
+        .collect();
+    crate::usage::count_writes(&couch.usage, h.db.name(), &stored, !opts.new_edits);
+    Ok(r)
+}
+
+fn update_inner(
     couch: &Couch,
     h: &DbHandle,
     req: &Req,

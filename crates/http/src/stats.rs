@@ -307,5 +307,17 @@ pub fn to_prometheus(couch: &Couch) -> String {
     let _ = writeln!(out, "couchdb_uptime_seconds {}", couch.uptime());
     head(&mut out, "dbs", "gauge", "number of databases");
     let _ = writeln!(out, "couchdb_dbs {}", couch.all_dbs().len());
+    // LoungeDB: each database's usage counts
+    let usage = crate::usage::all_db_totals(couch);
+    if !usage.is_empty() {
+        let _ = write!(
+            out,
+            "\n# HELP loungedb_db_usage_total usage counts of a database, by metric\n# TYPE loungedb_db_usage_total counter\n"
+        );
+        for (db, metric, n) in usage {
+            let db = db.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(out, "loungedb_db_usage_total{{db=\"{db}\",metric=\"{metric}\"}} {n}");
+        }
+    }
     out
 }

@@ -105,11 +105,18 @@ pub fn describe(sec: &JValue) -> JValue {
         ("read", read),
         ("write", write),
         ("admins", list(names("admins", "names"), names("admins", "roles"))),
+        ("stats", s(crate::usage::visibility(sec))),
     ])
 }
 
 /// The `_security` object for a level, keeping what else `current` holds.
 pub fn security_for(body: &JValue, current: &JValue) -> Result<JValue, ApiError> {
+    // only who sees the counts
+    if body.get("level").is_none() && body.get("stats").is_some() {
+        let mut sec: Object = current.as_object().cloned().unwrap_or_default();
+        set_stats(&mut sec, body)?;
+        return Ok(JValue::Object(sec));
+    }
     let level = body
         .get("level")
         .and_then(JValue::as_str)
@@ -169,7 +176,20 @@ pub fn security_for(body: &JValue, current: &JValue) -> Result<JValue, ApiError>
             sec.insert("admins".into(), list(n, r));
         }
     }
+    set_stats(&mut sec, body)?;
     Ok(JValue::Object(sec))
+}
+
+/// `"stats"`: who may see the usage counts (`public`, `readers`, `admins`).
+fn set_stats(sec: &mut Object, body: &JValue) -> Result<(), ApiError> {
+    match body.get("stats") {
+        None => Ok(()),
+        Some(JValue::Str(v)) if ["public", "readers", "admins"].contains(&v.as_ref()) => {
+            sec.insert("stats".into(), JValue::Str(v.clone()));
+            Ok(())
+        }
+        Some(_) => Err(bad("stats must be \"public\", \"readers\" or \"admins\"")),
+    }
 }
 
 /// `/{db}/_access`.

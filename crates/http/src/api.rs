@@ -83,6 +83,13 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         [db] => db_req(couch, db, &req),
         [db, rest @ ..] => {
             let h = couch.get_db(db)?;
+            // usage counts: who may see them is the database's own setting
+            match rest {
+                ["_stats"] => return crate::usage::db_stats(couch, &h, &req),
+                [id, "_stats"] if !id.starts_with('_') => return crate::usage::doc_stats(couch, &h, id, &req),
+                ["_design", d, "_stats"] => return crate::usage::doc_stats(couch, &h, &format!("_design/{d}"), &req),
+                _ => {}
+            }
             access::check_member(couch, &h, &req)?;
             if matches!(rest, ["_all_docs", ..]) {
                 access::check_users_listing(couch, &h, &req)?;
@@ -116,7 +123,11 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_explain"] => crate::find::explain(&h, &req),
                 ["_revs_diff"] => only(&req, &[Method::POST], || revs_diff(&h, &req, false)),
                 ["_missing_revs"] => only(&req, &[Method::POST], || revs_diff(&h, &req, true)),
-                ["_bulk_get"] => only(&req, &[Method::POST], || bulk_get(&h, &req)),
+                ["_bulk_get"] => only(&req, &[Method::POST], || {
+                    let r = bulk_get(&h, &req)?;
+                    count_bulk_get(couch, db, &req);
+                    Ok(r)
+                }),
                 ["_security"] => security(couch, &h, &req),
                 ["_access"] => crate::levels::db_access(couch, &h, &req),
                 ["_revs_limit"] => revs_limit(&h, &req),
@@ -1334,6 +1345,27 @@ fn revs_diff(h: &DbHandle, req: &Req, missing_revs_form: bool) -> ApiResult {
 }
 
 /// `_bulk_get`: each `{id, rev}` as `{"ok": doc}` or `{"error": ...}`, grouped by request.
+/// The documents a `_bulk_get` asked for, counted as reads ([`crate::usage`]).
+fn count_bulk_get(couch: &Couch, db: &str, req: &Req) {
+    let u = &couch.usage;
+    if !u.enabled() {
+        return;
+    }
+    let Ok(body) = req.json_object() else { return };
+    let replicated = crate::usage::is_replication(req);
+    let (dm, m) = if replicated {
+        ("replicated_doc_reads", "replicated_reads")
+    } else {
+        ("doc_reads", "reads")
+    };
+    for d in body.get("docs").and_then(JValue::as_array).unwrap_or_default() {
+        if let Some(id) = d.get("id").and_then(JValue::as_str) {
+            u.add(db, crate::usage::Scope::Db, dm, 1);
+            u.add(db, crate::usage::Scope::Doc(id), m, 1);
+        }
+    }
+}
+
 fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
     let body = req.json_object()?;
     let Some(JValue::Array(docs)) = body.get("docs") else {

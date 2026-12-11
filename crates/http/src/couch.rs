@@ -150,6 +150,8 @@ pub struct Couch {
     pub(crate) db_events: Arc<crate::db_updates::Events>,
     /// `_stats` and `_prometheus`.
     pub(crate) stats: crate::stats::Stats,
+    /// Usage counts of databases, documents and attachments (LoungeDB).
+    pub(crate) usage: Arc<crate::usage::Usage>,
     /// The shard map (`_dbs`), opened on first use.
     pub(crate) shard_dbs: std::sync::OnceLock<lounge_fabric::Shard>,
     /// The clients of the other nodes of the cluster.
@@ -212,8 +214,28 @@ impl Couch {
         if let Some(dir) = &config.data_dir {
             std::fs::create_dir_all(dir)?;
         }
+        let usage = crate::usage::Usage::new(config.data_dir.as_deref());
+        // `[loungedb] usage_stats = false`: no usage counts
+        let off = config
+            .ini
+            .iter()
+            .rev()
+            .find(|(s, k, _)| s == "loungedb" && k == "usage_stats")
+            .is_some_and(|(_, _, v)| v.trim() == "false");
+        usage.enabled.store(!off, std::sync::atomic::Ordering::Relaxed);
+        // `[loungedb] usage_days`: days of daily counts kept
+        if let Some(n) = config
+            .ini
+            .iter()
+            .rev()
+            .find(|(s, k, _)| s == "loungedb" && k == "usage_days")
+            .and_then(|(_, _, v)| v.trim().parse::<u32>().ok())
+        {
+            usage.keep_days.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
         let couch = Couch {
             config,
+            usage,
             uuid: String::new(),
             secret: String::new(),
             dbs: Mutex::new(HashMap::new()),
@@ -543,6 +565,14 @@ impl Couch {
     }
 
     fn delete_db_inner(&self, name: &str) -> Result<(), ApiError> {
+        let r = self.delete_db_files(name);
+        if r.is_ok() {
+            self.usage.forget(name);
+        }
+        r
+    }
+
+    fn delete_db_files(&self, name: &str) -> Result<(), ApiError> {
         let mut dbs = self.lock();
         let open = dbs.remove(name);
         let was_open = open.is_some();

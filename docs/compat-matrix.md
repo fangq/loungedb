@@ -139,6 +139,7 @@ encoded.
 | `?times=true` (`_times`: created, modified), `_changes` `time` and `since_time`, times kept by LoungeDB-to-LoungeDB replication (LoungeDB) | – | done | not in CouchDB |
 | `POST /{db}/_design/{ddoc}/_view/{view}/_find`: Mango selectors over view rows, `key_names`, key range from leading conditions, bookmarks, fields, sort (LoungeDB) | – | done | not in CouchDB |
 | `POST /_find` across databases (`dbs` names and patterns, `view`, access-aware, bookmarks across databases, merged sort) (LoungeDB) | – | done | not in CouchDB |
+| Usage counts: `/{db}/_stats`, `/{db}/{doc}/_stats` (totals, daily, top), replication counted apart, `stats` visibility in `_access`, `loungedb_db_usage_total` in Prometheus (LoungeDB) | – | done | not in CouchDB |
 | `[chttpd_auth] authentication_db` (any database, changed at runtime), `_design/_auth` made as CouchDB makes it | 6 | done | |
 | Admins added at runtime under `/_node/../_config/admins` (hashed) | 6 | done | |
 | `[chttpd_auth_lockout]`, `[couch_httpd_auth] password_regexp` | 6 | done | |

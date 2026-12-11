@@ -25,6 +25,7 @@
 - [Access levels](#access-levels)
 - [Searching views](#searching-views)
 - [Document times](#document-times)
+- [Usage counts](#usage-counts)
 - [Configuration](#configuration)
 - [Compatibility with CouchDB](#compatibility-with-couchdb)
 - [Performance](#performance)
@@ -149,6 +150,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Search across databases**: `POST /_find` runs one Mango query, or one view `_find`,
   over many databases (`"dbs": ["study*"]`), only those the user may read
   ([Searching views](#searching-views)).
+- **Usage counts**: reads, writes and downloads per database, document and attachment,
+  and view and `_find` queries, in totals and by day, with replication counted apart; open to
+  readers, the public or admins only ([Usage counts](#usage-counts)).
 - **Document times**: when each document was created and each revision written, and when
   each change happened, on request (`?times=true`), with `_changes?since_time=`
   ([Document times](#document-times)). CouchDB keeps no times.
@@ -395,6 +399,51 @@ combines with `since`, `limit`, `descending`, filters and `feed=continuous`.
 - A `_times` member sent with a new edit is ignored. One sent with a replicated revision
   (`new_edits=false`) is kept.
 - Revisions written by a LoungeDB version older than this have no times (`null`).
+
+## Usage counts
+
+LoungeDB counts how each database is used:
+
+| scope | counts |
+|---|---|
+| database | `doc_reads`, `doc_writes`, `doc_deletes`, `att_reads`, `att_read_bytes`, `att_writes`, `att_write_bytes`, `all_docs_queries`, `find_queries`, `view_queries`, `view_find_queries`, `changes_requests`, `region_reads`, `jpath_reads` |
+| document | `reads`, `writes`, `deletes`, `region_reads`, `jpath_reads` |
+| attachment | `reads`, `read_bytes`, `writes`, `write_bytes` |
+
+Replicators' traffic is counted under `replicated_*` names instead, such as
+`replicated_doc_reads` and `replicated_doc_writes`. That way a mirror copying a database
+doesn't inflate its download counts. A request counts as replication when it comes from a
+replicator (CouchDB's user agent, or LoungeDB's own replicator), asks for `open_revs`, uses
+`_bulk_get` with `revs=true`, or writes with `new_edits=false`. Only successful requests are
+counted.
+
+```sh
+curl "$H/atlas/_stats"                  # totals
+curl "$H/atlas/_stats?days=30"          # and one entry per day (UTC), or from=2026-11-01&to=...
+curl "$H/atlas/_stats?top=10"           # the 10 most read documents and attachments
+curl "$H/atlas/_stats?top=10&metric=read_bytes"
+curl "$H/atlas/sub-01/_stats?days=7"    # one document and its attachments
+# {"db":"atlas","id":"sub-01","totals":{"reads":412,"writes":3},
+#  "attachments":{"T1w.nii.gz":{"reads":97,"read_bytes":1588592640,"writes":1,"write_bytes":16377472}},
+#  "daily":[{"day":"2026-12-04","reads":51}, ...]}
+```
+
+Who can see the counts is a database setting: `readers` (the default: anyone who can read
+the database), `public` (anyone, even when the database itself is closed), or `admins`. Set
+it with `PUT /{db}/_access {"stats": "public"}`, together with a level or on its own, or on
+the `/_access` page. Server admins also get every database's totals in
+`/_node/_local/_prometheus`, as `loungedb_db_usage_total{db, metric}`.
+
+Counts are gathered in memory and written every 5 seconds to `.loungedb/usage.redb` in the
+data directory. They're never written to the database files, they aren't replicated, and
+deleting a database deletes its counts. A crash loses at most the last few seconds of counts.
+Each node of a cluster counts the requests it answers.
+
+Daily counts are kept for `[loungedb] usage_days` days (default 400; `0` keeps them all).
+Totals are kept forever. `[loungedb] usage_stats = false` turns counting off. Counting costs
+1–4% of throughput on the fastest requests (small document and attachment reads at about
+400,000 per second), and nothing measurable on writes
+([measurements](docs/performance.md#usage-counting)).
 
 ## Configuration
 
