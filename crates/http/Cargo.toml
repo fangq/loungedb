@@ -35,6 +35,8 @@ sha1 = "0.10"
 futures-util = "0.3"
 memchr = "2"
 crc32fast = "1"
+flate2 = "1"
+thiserror.workspace = true
 regex = "1"
 http-body-util = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking"] }

@@ -327,6 +327,26 @@ documents over 8 MB, the largest 35 MB. Both servers had `max_document_size` rai
   - A `_find` scan with `fields` decoded every matching document in full, which took
     8.9 s. It now reads the fields from the stored bytes.
 
+### Reading inside encoded files
+
+A real OpenNeuro BOLD image (`ds000001`, 64×64×33×300 int16) encoded by pyjdata three ways,
+read through `_raw/...?enc=...&region=$.NIFTIData` on one server. Every region was checked
+against numpy's slice of the decoded array.
+
+| layout (file size) | one voxel, all 300 time points | one volume (t=100) | 16×16×11 box × 50 time points |
+|---|---:|---:|---:|
+| one zlib stream, 4 MiB blocks (`_ArrayZipOffsets_`), 39.1 MB | 1/20 blocks, 8.8 ms | 20/20, 172 ms | 6/20, 57 ms |
+| `chunks=[64,64,33,1]` (one tile per volume), 46.2 MB | 300/300 tiles, 251 ms | 1/300, 2.8 ms | 50/300, 44 ms |
+| `chunks=[16,16,11,50]` (balanced tiles), 40.2 MB | 6/288, 5.0 ms | 48/288, 37 ms | 1/288, 2.1 ms |
+
+pyjdata writes the image row-major with time last, so time runs fastest in memory:
+- In one zlib stream, a voxel's time series lies together (one block), while a volume
+  touches every block.
+- Tiles shaped for one access pattern make the other expensive.
+- Balanced tiles keep every query between 2 and 40 ms, for 3% more space.
+
+Fetching the header (`jpath=$.NIFTIHeader`) reads only the file's structure: 0.4 ms.
+
 ### Usage counting
 
 What usage counting costs (`examples/usagecost.rs`). The same requests went to two servers

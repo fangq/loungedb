@@ -72,7 +72,7 @@ pub fn jpath(h: &DbHandle, id: &str, p: &str, req: &Req) -> ApiResult {
 }
 
 /// One `lo:hi` per dimension.
-fn parse_region(r: Option<&str>, dims: &[u64]) -> Result<(Vec<u64>, Vec<u64>), ApiError> {
+pub(crate) fn parse_region(r: Option<&str>, dims: &[u64]) -> Result<(Vec<u64>, Vec<u64>), ApiError> {
     let Some(r) = r else {
         return Ok((vec![0; dims.len()], dims.to_vec()));
     };

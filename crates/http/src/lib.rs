@@ -7,6 +7,7 @@
 mod access;
 mod api;
 mod auth;
+mod bjfile;
 mod bundle;
 mod changes;
 mod cluster;

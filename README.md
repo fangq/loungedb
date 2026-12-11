@@ -555,6 +555,36 @@ curl "$H/io/cas.cgi?db=openneuro&doc=ds000001&hash=...&file=..."   # the links a
   `Content-Disposition`.
 - **Usage counts:** downloads are counted (`raw_reads`, `raw_read_bytes`, and
   `raw_redirects` for ones sent elsewhere) per database and per file.
+- **Reading inside encoded files.** An encoded file (or any stored BJData/JData file) can be
+  read in part, without downloading it:
+
+  ```sh
+  # one member: the NIfTI header (small JData arrays come back as plain values)
+  curl "$H/openneuro/ds000001/_raw/sub-01/func/bold.nii.gz?enc=_zlib.bnii&jpath=\$.NIFTIHeader"
+  # a region of an array (start:end per dimension, end excluded; an index; or ':' for all)
+  curl -H 'Accept: application/octet-stream' \
+       "$H/openneuro/ds000001/_raw/sub-01/func/bold.nii.gz?enc=_zlib.bnii&region=\$.NIFTIData&r=10,20,5,:"
+  #    X-JData-Type: int16    X-JData-Size: 1,1,1,300    X-Region-Decoded: 1/20; read=1980258
+  ```
+
+  - **How the file is read.** LoungeDB reads the file's structure, but only notes where
+    the large payloads are. Then it decodes no more than the region needs:
+    - with `_ArrayChunks_`, the tiles the region meets;
+    - with one zlib payload and `_ArrayZipOffsets_` (the block index pyjdata's
+      multi-threaded zlib writes), the 4 MiB blocks that hold the region's bytes;
+    - otherwise, the whole payload.
+  - **`X-Region-Decoded`** says how many blocks or tiles were decoded, out of how many, and
+    the bytes read.
+  - **Format.** Without `Accept: application/octet-stream`, the region comes back as a JData
+    array: JSON, or BJData with `Accept: application/bjdata`.
+  - **Size limit.** `jpath` returns at most 64 MiB of array data. Larger arrays are read
+    by region.
+
+  Which regions are cheap depends on how the array was written
+  ([measurements](docs/performance.md#reading-inside-encoded-files)). A row-major 4-D image
+  in one zlib stream keeps each voxel's time series together, but spreads a volume over
+  every block. Balanced tiles (`chunks=[16,16,11,50]` in pyjdata for a 64×64×33×300 image)
+  make every shape of query cheap, for about 3% more space.
 - **The index** is cached per document revision, so a new revision is indexed again.
 
 ## Bundles

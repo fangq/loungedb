@@ -452,6 +452,8 @@ pub fn serve_index(couch: &Couch, db: &str, id: &str, index: &FileIndex, steps: 
             .find_map(|(a, hx)| locate(couch, a, hx, None).map(|p| (p, format!("{a}:{hx}")))),
     };
     match found {
+        // inside a JData file: one member, or a region of an array
+        Some((p, _)) if req.param("jpath").is_some() || req.param("region").is_some() => inside(req, &p),
         Some((p, tag)) => serve_file(req, &p, &tag, Some(&filename)),
         None if enc.is_none() => match fallback(couch, db, id, &path, e) {
             Some(url) => redirect(&url),
@@ -462,6 +464,84 @@ pub fn serve_index(couch: &Couch, db: &str, id: &str, index: &FileIndex, steps: 
             enc.unwrap_or("")
         ))),
     }
+}
+
+/// Most array data `jpath=` returns whole (beyond it: read a region).
+const JPATH_MAX: u64 = 64 << 20;
+
+/// `?jpath=$.NIFTIHeader`: a member of a stored BJData file; `?region=$.NIFTIData&r=...`: a
+/// region of an array in it, decoding only the tiles or zlib blocks it needs.
+fn inside(req: &Req, file: &std::path::Path) -> ApiResult {
+    let ferr = |e: crate::bjfile::Error| match e {
+        crate::bjfile::Error::Io(e) => ApiError::new(500, "internal_server_error", e.to_string()),
+        e => ApiError::bad_request(e.to_string()),
+    };
+    let skel = crate::bjfile::skeleton(file).map_err(ferr)?;
+    let steps_of =
+        |p: &str| lounge_jdata::path::parse(p).map_err(|e| ApiError::bad_request(format!("bad path {p:?}: {e}")));
+    if let Some(r) = req.param("region") {
+        let steps = steps_of(r)?;
+        let o = match lounge_jdata::path::lookup(&skel, &steps) {
+            Some(JValue::Object(o)) if o.contains_key("_ArrayType_") => o,
+            _ => return Err(ApiError::not_found(format!("no JData array at {r}"))),
+        };
+        let l = lounge_jdata::Layout::of(o).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        let (lo, hi) = crate::ndarray::parse_region(req.param("r"), &l.dims)?;
+        let (l, bytes, cost) = crate::bjfile::read_region(file, o, &lo, &hi).map_err(ferr)?;
+        let dims: Vec<u64> = lo.iter().zip(&hi).map(|(a, b)| b - a).collect();
+        let ty = o
+            .get("_ArrayType_")
+            .and_then(JValue::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let mut resp =
+            if crate::multipart::is_type(req.header("accept").unwrap_or_default(), "application/octet-stream") {
+                let mut r = Response::new(Body::from(bytes));
+                let hd = r.headers_mut();
+                let size: Vec<String> = dims.iter().map(u64::to_string).collect();
+                for (k, v) in [
+                    ("content-type", "application/octet-stream".to_string()),
+                    ("x-jdata-type", ty),
+                    ("x-jdata-size", size.join(",")),
+                    ("x-jdata-order", if l.colmajor { "column".into() } else { "row".into() }),
+                ] {
+                    if let Ok(v) = HeaderValue::from_str(&v) {
+                        hd.insert(k, v);
+                    }
+                }
+                r
+            } else {
+                let mut v = JValue::NdArray(Box::new(lounge_jvalue::NdArray {
+                    dtype: l.dtype,
+                    dims,
+                    order: if l.colmajor {
+                        lounge_jvalue::Order::ColMajor
+                    } else {
+                        lounge_jvalue::Order::RowMajor
+                    },
+                    complex: false,
+                    data: bytes,
+                }));
+                if !req.wants_bjdata() {
+                    lounge_db::jdata::annotate(&mut v);
+                }
+                req.reply(200, &v)
+            };
+        // what it took: blocks (or tiles) decoded, of how many, and bytes read
+        if let Ok(v) = HeaderValue::from_str(&format!("{}/{}; read={}", cost.decoded, cost.of, cost.read)) {
+            resp.headers_mut().insert("x-region-decoded", v);
+        }
+        return Ok(resp);
+    }
+    let p = req.param("jpath").expect("checked");
+    let steps = steps_of(p)?;
+    let mut v = crate::bjfile::value_at(file, &skel, &steps, JPATH_MAX)
+        .map_err(ferr)?
+        .ok_or_else(|| ApiError::not_found(format!("no value at {p}")))?;
+    if !req.wants_bjdata() {
+        lounge_db::jdata::annotate(&mut v);
+    }
+    Ok(req.reply(200, &v))
 }
 
 /// The files under a folder of the dataset (`path` empty: all of them).
