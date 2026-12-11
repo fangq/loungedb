@@ -27,6 +27,7 @@ mod updates;
 mod util;
 mod utils;
 mod uuids;
+mod viewfind;
 mod views;
 
 use std::sync::Arc;

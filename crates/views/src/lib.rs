@@ -16,7 +16,7 @@ pub use index::{
     cleanup, cleanup_with, field_path, field_value, info, info_shards, live_signatures, push_doc_id, Map, Meta,
     ViewDef, ViewIndex,
 };
-pub use query::{result_json, write_result_json, Row, Update, ViewQuery, ViewResult};
+pub use query::{result_json, write_result_json, Row, RowFilter, Update, ViewQuery, ViewResult};
 pub use reduce::Reduce;
 
 #[derive(Debug, Clone, thiserror::Error)]

@@ -173,6 +173,9 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_design", name] => doc_req(couch, &h, &format!("_design/{name}"), &req),
                 ["_design", name, "_view", v] => crate::views::view(&h, &format!("_design/{name}"), v, &req),
                 ["_design", name, "_view", v, "queries"] => crate::views::queries(&h, &format!("_design/{name}"), v, &req),
+                ["_design", name, "_view", v, "_find"] => {
+                    crate::viewfind::view_find(&h, &format!("_design/{name}"), v, &req)
+                }
                 ["_design", name, "_info"] => crate::views::info(&h, &format!("_design/{name}"), &req),
                 ["_local"] | ["_local/"] => Err(ApiError::bad_request("Invalid _local document id.")),
                 ["_local", name] => doc_req(couch, &h, &format!("_local/{name}"), &req),

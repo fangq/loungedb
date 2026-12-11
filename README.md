@@ -23,6 +23,7 @@
 - [Getting started](#getting-started)
 - [Storing and reading N-D arrays](#storing-and-reading-n-d-arrays)
 - [Access levels](#access-levels)
+- [Searching views](#searching-views)
 - [Document times](#document-times)
 - [Configuration](#configuration)
 - [Compatibility with CouchDB](#compatibility-with-couchdb)
@@ -142,6 +143,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Access levels**: public read-only, listed readers, members, or admins only, set with
   `PUT /{db}/_access` or on a web page at `/_access`
   ([Access levels](#access-levels)). CouchDB has only members, who both read and write.
+- **`_find` on views**: Mango selectors over a view's rows, with named key items
+  (`{"age": {"$gte": 30}, "sex": "F", "visits": {"$gt": 5}}` on `emit([age, sex, visits])`),
+  bookmarks, fields and sort ([Searching views](#searching-views)).
 - **Document times**: when each document was created and each revision written, and when
   each change happened, on request (`?times=true`), with `_changes?since_time=`
   ([Document times](#document-times)). CouchDB keeps no times.
@@ -284,6 +288,44 @@ write gets 401 (anonymous) or 403, as a CouchDB validation function would answer
 still write `_local` documents, where replicators keep their checkpoints, so a public
 database can be replicated from by anyone. Design documents, as in CouchDB, need a database
 admin. The `_users` database keeps its own rules.
+
+## Searching views
+
+A CouchDB view query selects one range of keys. With a composite key such as
+`[age, sex, visits]`, it can't ask for "age 30 to 40, female, more than 5 visits".
+`POST /{db}/_design/{ddoc}/_view/{view}/_find` takes a Mango selector instead:
+
+```js
+// the view: name its key's items
+{"views": {"subjects": {
+   "map": "function (d) { emit([d.age, d.sex, d.visits], d.site); }",
+   "key_names": ["age", "sex", "visits"]}}}
+```
+
+```sh
+curl -X POST "$H/study1/_design/q/_view/subjects/_find" -H 'Content-Type: application/json' -d '{
+  "selector": {"age": {"$gte": 30, "$lte": 40}, "sex": "F", "visits": {"$gt": 5},
+               "value": {"$in": ["boston", "nyc"]}},
+  "limit": 50}'
+# {"rows":[{"id":"sub-07","key":[31,"F",8],"value":"boston"}, ...],
+#  "bookmark":"WzMx...","range":{"start_key":[30],"end_key":[40,{}]}}
+```
+
+A row is matched as `{"id", "key", "value", "doc"}`, plus a field for each named key item.
+Without `key_names` (in the view, or in the request), select on `key.0`, `key.1` and so on. A
+selector on `doc.*` reads each row's document, as `include_docs` would.
+
+- Equality on the leading key items and a range on the next one become the key range that
+  is scanned. Every other condition, including `$or`, `$regex`, `$elemMatch` and conditions on
+  the value or the document, is checked row by row as the view is read. The answer gives the
+  `range` used, and a `warning` when it had to read the whole view.
+- `limit` (default 25) and `skip` count matching rows. A full page carries a `bookmark`;
+  send it back to get the next page.
+- Also accepted: `descending`, `include_docs`, `conflicts`, `times`, `update`
+  (`true`, `false`, `lazy`), `fields` (row fields to return, e.g. `["id", "age", "doc.name"]`)
+  and `sort` (`[{"visits": "desc"}, "id"]`, done in memory over every match).
+- It works on databases with several shards, and answers in BJData with
+  `Accept: application/bjdata`.
 
 ## Document times
 

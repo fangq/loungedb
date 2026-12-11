@@ -83,6 +83,22 @@ pub fn query(q: &ViewQuery) -> JValue {
                 .map_or(JValue::Null, |(lo, hi)| JValue::Array(vec![bound(lo), bound(hi)])),
         ),
         ("unfinalized", b(q.unfinalized)),
+        (
+            "filter",
+            q.filter.as_ref().map_or(JValue::Null, |f| {
+                obj(vec![
+                    ("selector", f.selector.to_json()),
+                    ("key_names", JValue::Array(f.key_names.iter().map(|n| s(n)).collect())),
+                    ("needs_doc", b(f.needs_doc)),
+                    (
+                        "resume",
+                        f.resume
+                            .as_ref()
+                            .map_or(JValue::Null, |(k, id, n)| JValue::Array(vec![k.clone(), s(id), u(*n)])),
+                    ),
+                ])
+            }),
+        ),
     ])
 }
 
@@ -119,6 +135,29 @@ pub fn query_of(v: &JValue) -> Result<ViewQuery, Error> {
             _ => None,
         },
         unfinalized: flag("unfinalized")?,
+        filter: match opt(v, "filter") {
+            None | Some(JValue::Null) => None,
+            Some(f) => Some(crate::RowFilter {
+                selector: lounge_mango::Selector::parse(f.get("selector").ok_or_else(|| bad("filter"))?)
+                    .map_err(|_| bad("filter"))?,
+                key_names: f
+                    .get("key_names")
+                    .and_then(JValue::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect(),
+                needs_doc: matches!(f.get("needs_doc"), Some(JValue::Bool(true))),
+                resume: match f.get("resume").and_then(JValue::as_array) {
+                    Some([k, id, n]) => Some((
+                        k.clone(),
+                        id.as_str().unwrap_or_default().to_string(),
+                        as_u64(n).unwrap_or(0),
+                    )),
+                    _ => None,
+                },
+            }),
+        },
     })
 }
 

@@ -55,6 +55,42 @@ pub struct ViewQuery {
     /// other shards').
     #[doc(hidden)]
     pub unfinalized: bool,
+    /// LoungeDB's view `_find`: only the map rows that match, `skip` and `limit` counting
+    /// those.
+    pub filter: Option<RowFilter>,
+}
+
+/// Which map rows a view `_find` keeps.
+#[derive(Clone, Debug)]
+pub struct RowFilter {
+    /// Matched against the row as an object ([`RowFilter::row_json`]).
+    pub selector: lounge_mango::Selector,
+    /// Names of an array key's items, which the row then has as fields too.
+    pub key_names: Vec<String>,
+    /// The selector reads `doc`: each row's document is read to match it.
+    pub needs_doc: bool,
+    /// Where a previous page stopped (a bookmark): this many matching rows at this key and
+    /// doc id were returned already, and are passed over.
+    pub resume: Option<(JValue, String, u64)>,
+}
+
+impl RowFilter {
+    /// `{"id": ..., "key": ..., "value": ..., <key names>..., "doc": ...}`.
+    pub fn row_json(&self, id: &str, key: &JValue, value: &JValue, doc: Option<&JValue>) -> JValue {
+        let mut o = Object::with_capacity(4 + self.key_names.len());
+        o.insert("id".into(), JValue::Str(id.into()));
+        o.insert("key".into(), key.clone());
+        o.insert("value".into(), value.clone());
+        if let JValue::Array(items) = key {
+            for (name, v) in self.key_names.iter().zip(items) {
+                o.entry(name.as_str().into()).or_insert_with(|| v.clone());
+            }
+        }
+        if let Some(d) = doc {
+            o.insert("doc".into(), d.clone());
+        }
+        JValue::Object(o)
+    }
 }
 
 impl Default for ViewQuery {
@@ -80,6 +116,7 @@ impl Default for ViewQuery {
             update: Update::True,
             raw_bounds: None,
             unfinalized: false,
+            filter: None,
         }
     }
 }
@@ -292,21 +329,58 @@ impl ViewIndex {
         let out = match reduce {
             None => {
                 let mut rows = Vec::new();
-                let mut skip = q.skip;
                 let limit = q.limit.unwrap_or(u64::MAX);
+                // with a filter, skip counts the rows that match
+                let (mut skip, mut matched_skip) = match q.filter {
+                    Some(_) => (0, q.skip),
+                    None => (q.skip, 0),
+                };
+                let mut resume_left = q.filter.as_ref().and_then(|f| f.resume.as_ref()).map_or(0, |r| r.2);
+                let mut failed = None;
                 for rq in &ranges {
                     if rows.len() as u64 >= limit {
                         break;
                     }
                     self.scan(&r, &prefix, rq, &mut skip, &mut |key, id, value| {
-                        rows.push(Row {
-                            id,
-                            key,
-                            value,
-                            doc: None,
-                        });
+                        let mut doc = None;
+                        if let Some(f) = &q.filter {
+                            if f.needs_doc {
+                                let row = Row {
+                                    id: id.clone(),
+                                    key: key.clone(),
+                                    value: value.clone(),
+                                    doc: None,
+                                };
+                                match linked_doc(db, &row, q) {
+                                    Ok(d) => doc = Some(d),
+                                    Err(e) => {
+                                        failed = Some(e);
+                                        return false;
+                                    }
+                                }
+                            }
+                            if !f.selector.matches(&f.row_json(&id, &key, &value, doc.as_ref())) {
+                                return true;
+                            }
+                            if resume_left > 0 {
+                                if let Some((rk, rid, _)) = &f.resume {
+                                    if *rid == id && compare_with(rk, &key, def.collation).is_eq() {
+                                        resume_left -= 1;
+                                        return true;
+                                    }
+                                }
+                            }
+                            if matched_skip > 0 {
+                                matched_skip -= 1;
+                                return true;
+                            }
+                        }
+                        rows.push(Row { id, key, value, doc });
                         (rows.len() as u64) < limit
                     })?;
+                    if let Some(e) = failed.take() {
+                        return Err(e);
+                    }
                 }
                 let meta = self.read_meta(&r)?;
                 let total_rows = meta.counts.get(vi).copied().unwrap_or(0);
@@ -318,8 +392,13 @@ impl ViewIndex {
                 .min(total_rows);
                 drop(r);
                 if q.include_docs {
-                    for row in &mut rows {
+                    for row in rows.iter_mut().filter(|r| r.doc.is_none()) {
                         row.doc = Some(linked_doc(db, row, q)?);
+                    }
+                } else {
+                    // read only to match
+                    for row in &mut rows {
+                        row.doc = None;
                     }
                 }
                 ViewResult::Map {
