@@ -25,6 +25,7 @@
 - [Access levels](#access-levels)
 - [Searching views](#searching-views)
 - [Document times](#document-times)
+- [Folders](#folders)
 - [Usage counts](#usage-counts)
 - [Configuration](#configuration)
 - [Compatibility with CouchDB](#compatibility-with-couchdb)
@@ -150,6 +151,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Search across databases**: `POST /_find` runs one Mango query, or one view `_find`,
   over many databases (`"dbs": ["study*"]`), only those the user may read
   ([Searching views](#searching-views)).
+- **Folders**: ids as paths (`study1/sub-01/T1w`), addressed as `/{db}/_tree/study1/sub-01/T1w`,
+  listed folder by folder with document counts, filtered by folder in `_find`, `_changes` and
+  `_all_docs`, and moved or deleted whole ([Folders](#folders)).
 - **Usage counts**: reads, writes and downloads per database, document and attachment,
   and view and `_find` queries, in totals and by day, with replication counted apart; open to
   readers, the public or admins only ([Usage counts](#usage-counts)).
@@ -399,6 +403,61 @@ combines with `since`, `limit`, `descending`, filters and `feed=continuous`.
 - A `_times` member sent with a new edit is ignored. One sent with a replicated revision
   (`new_edits=false`) is kept.
 - Revisions written by a LoungeDB version older than this have no times (`null`).
+
+## Folders
+
+Document ids can be paths. CouchDB already allows `/` in ids, and because LoungeDB sorts ids
+by their bytes, a folder's documents form one contiguous range of ids. LoungeDB uses that range to
+treat a database as a tree:
+
+```sh
+# documents by path: no %2F needed (the CouchDB form /study1/study1%2Fsub-01%2FT1w still works)
+curl -X PUT "$H/atlas/_tree/study1/sub-01/T1w" -d '{"modality": "T1w"}'
+curl "$H/atlas/_tree/study1/sub-01/T1w"
+
+# a folder (note the trailing /): its subfolders, with their document counts, and documents
+curl "$H/atlas/_tree/study1/"
+# {"path":"study1/","total_docs":5210,"delimiter":"/",
+#  "folders":[{"name":"sub-01","path":"study1/sub-01/","docs":118}, ...],
+#  "docs":[{"id":"study1/readme","name":"readme","rev":"1-..."}],"bookmark":null}
+curl "$H/atlas/_tree/study1/?depth=2&limit=100&include_docs=true"
+```
+
+- **Listing** reads only one entry per subfolder, then jumps past it. Each folder's `docs`
+  count comes from the id index's count blocks rather than from reading the folder. A
+  subfolder therefore costs a few index lookups however many documents it holds.
+  - Parameters: `depth` (1 to 64), `limit` (default 1000, counting folders and documents),
+    `bookmark` for the next page, `include_docs`, and `counts=false`.
+  - At the root, design documents are left out.
+- **Filters**:
+  - `_all_docs?folder=study1/sub-01`.
+  - `_changes?folder=study1`, to follow or replicate a subtree.
+  - `_find` with `"folder": "study1"` and optional `"depth": 1`. This reads only that range
+    of ids and combines with any selector.
+  - View `_find` and the cross-database `POST /_find` take `folder` too.
+- **Moving** a folder:
+
+  ```sh
+  curl -X POST "$H/atlas/_tree/study1/sub-01/" -d '{"move_to": "archive/sub-01"}'
+  ```
+
+  - Each document is copied to the new path, with its attachments and arrays, and then
+    deleted.
+  - Documents can't be renamed, so the move is not atomic. The old ids become deleted
+    revisions, which replicas pick up.
+  - A document whose new id already exists stays where it was and is listed under `errors`.
+  - Moved documents get new times and new revision histories.
+- **Deleting** a folder: `DELETE .../_tree/study1/sub-01/?recursive=true` deletes every
+  document under it. The root can't be deleted this way.
+- **Usage counts**: `.../_tree/study1/?stats=true` sums the counts of the folder's documents
+  and attachments. The same visibility applies as for `/{db}/_stats`.
+- **Other delimiters**: `delimiter=` uses another separator, so ids written as
+  `study1--sub-01--T1w` are `.../_tree/study1/sub-01/T1w?delimiter=--`. A `_find` `depth`
+  needs a one-character delimiter.
+- **Attachments** of a document addressed by path use the CouchDB form,
+  `/{db}/study1%2Fsub-01%2FT1w/image.png`.
+- Folders exist only as id prefixes, so there are no empty folders. Writes and reads follow
+  the database's access level; there is no per-folder access.
 
 ## Usage counts
 

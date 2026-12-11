@@ -24,6 +24,7 @@ mod reshard;
 mod shardmap;
 mod smoosh;
 mod stats;
+mod tree;
 mod updates;
 mod usage;
 mod util;
@@ -244,7 +245,14 @@ async fn handle_inner(
     };
     let req = Req {
         method,
-        path: split_path(parts.uri.path(), hot.decode_plus),
+        path: {
+            let mut p = split_path(parts.uri.path(), hot.decode_plus);
+            // under /{db}/_tree/, a trailing / names a folder
+            if p.get(1).is_some_and(|s| s == "_tree") && parts.uri.path().ends_with('/') {
+                p.push(String::new());
+            }
+            p
+        },
         query,
         headers: parts.headers,
         body,

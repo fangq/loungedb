@@ -191,6 +191,7 @@ pub fn view_find_value(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Resul
     if !matches!(sel_json, JValue::Object(_)) {
         return Err(bad("selector must be a JSON object"));
     }
+    let sel_json = &crate::find::folder_condition(sel_json.clone(), &body, "id")?;
     let selector = crate::find::selector_of(sel_json).map_err(|e| bad(e.reason))?;
     let ix = crate::views::index_of(h, ddoc)?;
     // the key's item names: the request's, else the view's

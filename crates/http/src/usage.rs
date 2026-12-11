@@ -320,6 +320,17 @@ pub fn seen(req: &crate::util::Req) -> Option<Seen> {
         }
     };
     let what = match &p[1..] {
+        // a document by its path
+        ["_tree", steps @ .., last] if get && !last.is_empty() && req.param("stats").is_none() => {
+            let delim = req.param("delimiter").unwrap_or("/");
+            let mut id = steps.join(delim);
+            if !id.is_empty() {
+                id.push_str(delim);
+            }
+            id.push_str(last);
+            What::DocRead(id)
+        }
+        ["_tree", ..] => return None,
         ["_all_docs" | "_design_docs", ..] => What::Query("all_docs_queries"),
         ["_find"] => What::Query("find_queries"),
         ["_changes"] => What::Query("changes_requests"),
@@ -439,7 +450,7 @@ pub fn visibility(sec: &JValue) -> &'static str {
     }
 }
 
-fn check_visible(couch: &Couch, h: &DbHandle, req: &Req) -> Result<(), ApiError> {
+pub(crate) fn check_visible(couch: &Couch, h: &DbHandle, req: &Req) -> Result<(), ApiError> {
     match visibility(&crate::access::sec_json(h)?) {
         "public" => Ok(()),
         "admins" => crate::access::check_db_admin(h, req),

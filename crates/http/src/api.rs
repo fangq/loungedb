@@ -88,6 +88,12 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_stats"] => return crate::usage::db_stats(couch, &h, &req),
                 [id, "_stats"] if !id.starts_with('_') => return crate::usage::doc_stats(couch, &h, id, &req),
                 ["_design", d, "_stats"] => return crate::usage::doc_stats(couch, &h, &format!("_design/{d}"), &req),
+                // a folder's counts: seen as the database's are
+                ["_tree", steps @ ..]
+                    if req.param("stats").is_some() && steps.last().is_none_or(|l| l.is_empty()) =>
+                {
+                    return crate::tree::tree_req(couch, &h, steps, &req);
+                }
                 _ => {}
             }
             access::check_member(couch, &h, &req)?;
@@ -130,6 +136,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 }),
                 ["_security"] => security(couch, &h, &req),
                 ["_access"] => crate::levels::db_access(couch, &h, &req),
+                ["_tree", steps @ ..] => crate::tree::tree_req(couch, &h, steps, &req),
                 ["_revs_limit"] => revs_limit(&h, &req),
                 ["_ensure_full_commit"] => only(&req, &[Method::POST], || {
                     Ok(json(201, &ok_with(vec![("instance_start_time", s("0"))])))
@@ -513,7 +520,7 @@ fn purged_infos(h: &DbHandle) -> ApiResult {
 
 // ---- documents --------------------------------------------------------------------------------
 
-fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
+pub(crate) fn doc_req(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
     let local = id.starts_with("_local/");
     match req.method {
         Method::GET | Method::HEAD if local => {
@@ -652,10 +659,29 @@ fn copy_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         .decode_utf8_lossy()
         .to_string();
     let src_rev = req.param("rev").map(parse_rev).transpose()?;
-    let mut src = h.db.get_doc(id, src_rev.as_ref())?;
+    let mut doc = copy_of(h, id, src_rev.as_ref(), &target)?;
+    if let Some(r) = target_rev {
+        doc.revs = lounge_db::Revs {
+            start: r.pos,
+            ids: vec![r.id],
+        };
+    }
+    let new_rev = access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
+    h.notify(h.db.info()?.update_seq);
+    let rev = new_rev.to_string();
+    Ok(with_etag(
+        json(201, &ok_with(vec![("id", s(&target)), ("rev", s(&rev))])),
+        &rev,
+    ))
+}
+
+/// A new document `target` with the body and attachments of `id` (at `src_rev`, or its
+/// winner): COPY's, and a folder move's.
+pub(crate) fn copy_of(h: &DbHandle, id: &str, src_rev: Option<&Rev>, target: &str) -> Result<Doc, ApiError> {
+    let mut src = h.db.get_doc(id, src_rev)?;
     // attachments are blobs of the source's shard: to another shard their bytes go along
     // (as stored, gzip-encoded ones encoded, with their digests)
-    if h.db.shard_index(&target) != h.db.shard_index(id) {
+    if h.db.shard_index(target) != h.db.shard_index(id) {
         let rev = src.rev();
         for a in &mut src.atts {
             if let AttData::Stored(_) = a.data {
@@ -671,26 +697,14 @@ fn copy_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         }
     }
     let doc = Doc {
-        id: target.clone(),
-        revs: match target_rev {
-            Some(r) => lounge_db::Revs {
-                start: r.pos,
-                ids: vec![r.id],
-            },
-            None => lounge_db::Revs::default(),
-        },
+        id: target.to_string(),
+        revs: lounge_db::Revs::default(),
         deleted: false,
         body: src.body,
         atts: src.atts,
         times: None,
     };
-    let new_rev = access::update(couch, h, req, vec![doc], UpdateOptions::default())?.remove(0)?;
-    h.notify(h.db.info()?.update_seq);
-    let rev = new_rev.to_string();
-    Ok(with_etag(
-        json(201, &ok_with(vec![("id", s(&target)), ("rev", s(&rev))])),
-        &rev,
-    ))
+    Ok(doc)
 }
 
 /// The revision a request names outside its body: `?rev=`, or an `If-Match` ETag.
@@ -1785,6 +1799,15 @@ fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing, as_text: bool) -> 
         att_encoding_info: bool_of("att_encoding_info", false)?,
         times: bool_of("times", false)?,
     };
+    // LoungeDB: the documents under a folder (`folder=a/b`, `delimiter=` as for `_tree`)
+    let folder = req
+        .param("folder")
+        .map(String::from)
+        .or_else(|| body.get("folder").and_then(JValue::as_str).map(String::from));
+    if let Some(f) = folder {
+        let delim = crate::tree::delimiter(req)?;
+        crate::tree::folder_range(&mut q, &crate::tree::folder_prefix(&f, &delim));
+    }
     if listing == Listing::Design {
         // _design_docs: the range within _design/...
         let (lo, hi) = ("_design/".to_string(), "_design0".to_string());

@@ -455,12 +455,70 @@ struct Find {
     allow_fallback: bool,
 }
 
+/// LoungeDB's `"folder"` (with `"depth"` and `"delimiter"`) in a `_find` body: the selector
+/// and-ed with `_id` beginning with the folder's path (which reads only that range of ids),
+/// and, with a depth, no more levels than that below it.
+pub fn with_folder(selector: JValue, body: &Object) -> Result<JValue, ApiError> {
+    folder_condition(selector, body, "_id")
+}
+
+/// [`with_folder`] on another field (a view row's `id`).
+pub fn folder_condition(selector: JValue, body: &Object, field: &str) -> Result<JValue, ApiError> {
+    let Some(f) = body.get("folder") else {
+        return Ok(selector);
+    };
+    let f = f
+        .as_str()
+        .ok_or_else(|| mango_error(400, "invalid_param", "folder must be a string"))?;
+    let delim = match body.get("delimiter") {
+        None => "/".to_string(),
+        Some(JValue::Str(d)) if !d.is_empty() => d.to_string(),
+        Some(_) => {
+            return Err(mango_error(
+                400,
+                "invalid_param",
+                "delimiter must be a non-empty string",
+            ))
+        }
+    };
+    let prefix = crate::tree::folder_prefix(f, &delim);
+    let mut and = vec![selector];
+    if !prefix.is_empty() {
+        and.push(obj(vec![(field, obj(vec![("$beginsWith", s(&prefix))]))]));
+    }
+    let depth = match body.get("depth") {
+        None => None,
+        Some(JValue::Int(d)) => Some(*d),
+        Some(JValue::UInt(d)) => Some(i64::try_from(*d).unwrap_or(i64::MAX)),
+        Some(_) => Some(0),
+    };
+    match depth {
+        None => {}
+        Some(d) if (1..=64).contains(&d) => {
+            let mut chars = delim.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                return Err(mango_error(
+                    400,
+                    "invalid_param",
+                    "depth needs a one-character delimiter",
+                ));
+            };
+            let c = regex::escape(&c.to_string());
+            let re = format!("^{}(?:[^{c}]*{c}){{0,{}}}[^{c}]*$", regex::escape(&prefix), d - 1);
+            and.push(obj(vec![(field, obj(vec![("$regex", s(re))]))]));
+        }
+        Some(_) => return Err(mango_error(400, "invalid_param", "depth must be 1 to 64")),
+    }
+    Ok(obj(vec![("$and", JValue::Array(and))]))
+}
+
 fn parse_find(req: &Req) -> Result<Find, ApiError> {
     let body = req.json_object()?;
     let selector_json = body
         .get("selector")
         .cloned()
         .ok_or_else(|| mango_error(400, "missing_required_key", "Missing required key: selector"))?;
+    let selector_json = with_folder(selector_json, &body)?;
     let selector = Selector::parse(&selector_json).map_err(|e| mango_error(400, e.kind(), e.0))?;
     let uint = |k: &str, d: u64| match body.get(k) {
         None => Ok(d),

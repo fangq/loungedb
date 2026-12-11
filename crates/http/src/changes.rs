@@ -59,6 +59,8 @@ struct Args {
     times: bool,
     /// `since_time` (LoungeDB): only the changes written then or later (ms since 1970).
     since_time: Option<u64>,
+    /// `folder` (LoungeDB): only the documents under this id prefix.
+    folder: Option<String>,
     style: ChangesStyle,
     filter: Filter,
     /// Heartbeat interval; with one, the feed runs until the client leaves.
@@ -199,6 +201,10 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
         att_encoding_info: req.flag_or("att_encoding_info", false)?,
         conflicts: req.flag_or("conflicts", false)?,
         times: req.flag_or("times", false)?,
+        folder: match req.param("folder") {
+            None => None,
+            Some(f) => Some(crate::tree::folder_prefix(f, &crate::tree::delimiter(req)?)).filter(|p| !p.is_empty()),
+        },
         since_time: match req.param("since_time") {
             None => None,
             Some(t) => Some(lounge_db::time::parse_since(t).ok_or_else(|| {
@@ -274,6 +280,9 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
         progress.0[shard] = c.seq;
         // changes are timed in sequence order: those before since_time are passed over
         if a.since_time.is_some_and(|t| c.time < t) {
+            return true;
+        }
+        if a.folder.as_ref().is_some_and(|p| !c.id.starts_with(p.as_str())) {
             return true;
         }
         let keep = match &a.filter {
@@ -533,6 +542,7 @@ pub async fn db_updates(couch: Arc<Couch>, req: Req) -> Result<Response, ApiErro
             conflicts: false,
             times: false,
             since_time: None,
+            folder: None,
             style: ChangesStyle::MainOnly,
             filter: Filter::DbEvents,
             heartbeat,
