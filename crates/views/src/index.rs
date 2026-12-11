@@ -443,7 +443,41 @@ fn walk_size(v: &JValue, n: &mut usize, limit: usize) -> Result<(), ()> {
     Ok(())
 }
 
-/// Threads mapping documents in a view update: `LOUNGEDB_VIEW_THREADS`, else the cores (at most 8).
+/// Changes per worker: an update with fewer pending maps on one thread (starting more costs
+/// more than it saves), and takes one more per this many, up to the budget.
+const CHANGES_PER_WORKER: u64 = 64;
+
+/// The view workers running now, in every update: together at most [`view_threads`], so
+/// that many busy views do not each take every core (and its memory) at once.
+static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Workers taken from the shared budget, given back when dropped.
+struct Workers(usize);
+
+impl Workers {
+    /// For `pending` changes: one, and more as the work and the budget allow. One is always
+    /// granted (an update never waits for another to finish).
+    fn take(pending: u64) -> Workers {
+        use std::sync::atomic::Ordering;
+        let budget = view_threads();
+        let want = (pending.div_ceil(CHANGES_PER_WORKER) as usize).clamp(1, budget);
+        let mut got = 1;
+        let _ = WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            got = want.min(budget.saturating_sub(used)).max(1);
+            Some(used + got)
+        });
+        Workers(got)
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        WORKERS.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Threads mapping documents in view updates, all together: `LOUNGEDB_VIEW_THREADS`, else the
+/// cores (at most 8).
 fn view_threads() -> usize {
     std::env::var("LOUNGEDB_VIEW_THREADS")
         .ok()
@@ -739,7 +773,13 @@ impl ViewIndex {
         }
         // the map functions run on worker threads, each with its own context; documents go to
         // them as they come, and their rows are written in the order of the changes
-        let threads = if has_js { view_threads() } else { 0 };
+        // workers by the work pending and what other updates leave of the budget
+        let taken = if has_js {
+            Some(Workers::take(db.pending_changes(meta.seq).unwrap_or(u64::MAX)))
+        } else {
+            None
+        };
+        let threads = taken.as_ref().map_or(0, |w| w.0);
         std::thread::scope(|scope| -> Result<(), Error> {
             let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, String)>(threads * 4 + 1);
             let job_rx = Arc::new(Mutex::new(job_rx));

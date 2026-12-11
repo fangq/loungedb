@@ -354,6 +354,21 @@ same JSON alone took 24.0 s in QuickJS, 4.3 s in V8 (Node 12) and 5.7 s in Pytho
   of the changes.
 - **A map that walks every member gains only from the threads.** Its cost is the walk
   itself.
+- **Busy servers.**
+  - **Workers in proportion to the work:** one for fewer than 64 pending changes, one more
+    per 64.
+  - **One budget for all view updates together:** at most `LOUNGEDB_VIEW_THREADS` workers
+    (default: the cores, up to 8). An update finding the budget used up still runs, with one
+    worker.
+  - **Measured on 16 cores:** 8 views of 40,000 documents built at once in 0.48 s, then 8
+    clients each wrote 20 documents and queried their own view, 40 times over.
+    - With the budget (8), the server peaked at 45 threads (21 at rest). Plain document reads
+      stayed at p99 0.19 ms during the builds and 0.44 ms during the updates (0.21 ms idle).
+      View queries after a write took p50 7.0 ms, p99 23 ms.
+    - With a budget of 64, threads peaked at 101 and the builds were no faster (0.47 s),
+      but view queries after a write reached p99 78 ms.
+    - A single-document update followed by a view query costs 1.3 ms with 8 workers, against
+      1.2 ms with 1.
 
 ### Reading inside encoded files
 
