@@ -27,6 +27,7 @@
 - [Document times](#document-times)
 - [Folders](#folders)
 - [Original files](#original-files)
+- [Bundles](#bundles)
 - [Snapshots](#snapshots)
 - [Document sizes](#document-sizes)
 - [Usage counts](#usage-counts)
@@ -160,6 +161,8 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Original files from a content store**: a dataset digest's `_DataLink_`s and `manifest.tsv`
   index its files by content hash. `/{db}/{doc}/_raw/<path>` serves them from a store
   outside the database, or redirects to where they live ([Original files](#original-files)).
+- **Selective downloads**: `/{db}/{doc}/_bundle` packs the files picked by path, pattern or
+  metadata into one zip, or lists them for a download manager ([Bundles](#bundles)).
 - **Snapshots for citation (DOIs)**: `POST /{db}/{doc}/_snapshot` freezes a digest and its
   file list, with an identifier anyone can check with `sha256sum`
   ([Snapshots](#snapshots)).
@@ -553,6 +556,44 @@ curl "$H/io/cas.cgi?db=openneuro&doc=ds000001&hash=...&file=..."   # the links a
 - **Usage counts:** downloads are counted (`raw_reads`, `raw_read_bytes`, and
   `raw_redirects` for ones sent elsewhere) per database and per file.
 - **The index** is cached per document revision, so a new revision is indexed again.
+
+## Bundles
+
+`/{db}/{doc}/_bundle` picks files from a dataset digest's file index ([Original files](#original-files))
+and sends them together:
+
+```sh
+# the T1-weighted images, as one zip of the original files under their paths
+curl -X POST "$H/openneuro/ds000001/_bundle" -o t1.zip -d '{"include": ["sub-*/anat/*T1w*"]}'
+# the 4-D images (by the header each file has in the digest), as a list for aria2c
+curl -X POST "$H/openneuro/ds000001/_bundle" -d '{"selector": {"NIFTIHeader.Dim.0": 4}, "format": "aria2"}' > list.txt
+aria2c -i list.txt --check-integrity=true
+# GET works too; lists comma-separated
+curl "$H/openneuro/ds000001/_bundle?paths=sub-01/,participants.tsv&format=manifest"
+curl "$H/openneuro/ds000001/_snapshots/1.0.2/_bundle?include=**/*.tsv" -o tables.zip   # from a snapshot
+```
+
+- **Choosing files.** The criteria combine:
+  - `paths`: files, or folders ending in `/`.
+  - `include` and `exclude`: patterns on the path, where `*` matches within a folder, `**`
+    across folders, and `?` one character.
+  - `selector`: a Mango selector matched against each file's entry in the digest (the object
+    at its path, such as its NIfTI header).
+  - `encodings: true`: adds each file's derived encodings (`<path>_zlib.bnii`).
+- **`format: zip`** (the default) streams the zip as it is read. It holds:
+  - the files the store has, under their paths;
+  - the digest, as `<doc>.json`;
+  - `MANIFEST.tsv`: the files it holds, as a snapshot's `files.tsv` lists them;
+  - `MISSING.tsv`: path, size, hashes and URL of each file the store lacks.
+
+  Entries are stored, not deflated, since most data files are already compressed. ZIP64 is
+  used where sizes or offsets need it.
+- **`format: manifest`** (JSON) lists each file's path, size, hashes, URL and whether the
+  store has it.
+- **`format: aria2`** is an input file for `aria2c -i`, with each file's URL, output path and
+  checksum. URLs use the request's host, or `[loungedb] public_url`.
+- **Access and counts:** bundles follow the database's access, and are counted
+  (`bundles` per database, `bundled` per file).
 
 ## Snapshots
 

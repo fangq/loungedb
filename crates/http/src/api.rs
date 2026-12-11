@@ -149,6 +149,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_sizes"] => crate::sizes::db_sizes(&h, &req),
                 [id, "_raw", steps @ ..] if !id.starts_with('_') => crate::raw::raw_req(couch, &h, id, steps, &req),
                 [id, "_snapshot"] if !id.starts_with('_') => crate::snapshot::create(couch, &h, id, &req),
+                [id, "_bundle"] if !id.starts_with('_') => crate::bundle::doc_bundle(couch, &h, id, &req),
                 [id, "_snapshots", rest @ ..] if !id.starts_with('_') => {
                     crate::snapshot::snapshots_req(couch, &h, id, rest, &req)
                 }

@@ -252,6 +252,30 @@ fn bytes_response(data: Vec<u8>, ctype: &'static str, sid: &str, head: bool) -> 
 /// `/{db}/{doc}/_snapshots[/...]`.
 pub fn snapshots_req(couch: &Couch, h: &DbHandle, id: &str, rest: &[&str], req: &Req) -> ApiResult {
     let read = matches!(req.method, Method::GET | Method::HEAD);
+    if let [version, "_bundle"] = rest {
+        let (comp, doc) = snapshot_doc(couch, h, id, version)?;
+        let files = String::from_utf8_lossy(&att_bytes(&comp, &doc.id, "files.tsv")?).into_owned();
+        let index = parse_files_tsv(&files);
+        let digest = att_bytes(&comp, &doc.id, "digest.json")?;
+        let raw_base = format!(
+            "/{}/{}/_snapshots/{}/_raw",
+            crate::bundle::one_segment(h.db.name()),
+            crate::bundle::one_segment(id),
+            crate::bundle::one_segment(version)
+        );
+        return crate::bundle::bundle(
+            couch,
+            crate::bundle::Source {
+                db: h.db.name(),
+                id,
+                digest,
+                index: &index,
+                raw_base,
+                version: Some(version),
+            },
+            req,
+        );
+    }
     match rest {
         [] if read => list(couch, h, id, req),
         [version] if req.method == Method::DELETE => withdraw(couch, h, id, version, req),

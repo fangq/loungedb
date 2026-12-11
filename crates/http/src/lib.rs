@@ -7,6 +7,7 @@
 mod access;
 mod api;
 mod auth;
+mod bundle;
 mod changes;
 mod cluster;
 pub mod couch;
