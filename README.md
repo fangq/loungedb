@@ -146,6 +146,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **`_find` on views**: Mango selectors over a view's rows, with named key items
   (`{"age": {"$gte": 30}, "sex": "F", "visits": {"$gt": 5}}` on `emit([age, sex, visits])`),
   bookmarks, fields and sort ([Searching views](#searching-views)).
+- **Search across databases**: `POST /_find` runs one Mango query, or one view `_find`,
+  over many databases (`"dbs": ["study*"]`), only those the user may read
+  ([Searching views](#searching-views)).
 - **Document times**: when each document was created and each revision written, and when
   each change happened, on request (`?times=true`), with `_changes?since_time=`
   ([Document times](#document-times)). CouchDB keeps no times.
@@ -326,6 +329,35 @@ selector on `doc.*` reads each row's document, as `include_docs` would.
   and `sort` (`[{"visits": "desc"}, "id"]`, done in memory over every match).
 - It works on databases with several shards, and answers in BJData with
   `Accept: application/bjdata`.
+
+### Across databases
+
+`POST /_find` runs a `_find` (or, with `"view": "ddoc/view"`, a view `_find`) on many
+databases and gathers the answers. Each row gives the database it came from:
+
+```sh
+curl -X POST "$H/_find" -H 'Content-Type: application/json' -d '{
+  "dbs": ["study*", "atlas"], "selector": {"modality": "T1w", "age": {"$gt": 60}},
+  "fields": ["_id", "subject"], "limit": 20}'
+# {"rows":[{"db":"study1","doc":{"_id":"sub-07","subject":"07"}}, ...],
+#  "bookmark":"...","dbs":["study1","study2","atlas"]}
+
+curl -X POST "$H/_find" -d '{"dbs": ["study*"], "view": "q/subjects",
+  "selector": {"sex": "F", "visits": {"$gt": 5}}}'
+# {"rows":[{"db":"study1","id":"sub-07","key":[31,"F",8],"value":"boston"}, ...], ...}
+```
+
+- `dbs` lists names and patterns (`*`, `?`). Without it, every database is searched. Names
+  that start with `_` are searched only when given exactly.
+- A database matched by a pattern is skipped when the user may not read it, or, with
+  `view`, when it doesn't have that view. A database named exactly is an error in both
+  cases. `dbs` in the answer lists the databases searched.
+- Without `sort`, databases are searched in name order, one after another, until the page is
+  full. The `bookmark` carries on from there, across databases.
+- With `sort`, all databases are searched in parallel and the results merged. Page through
+  them with `skip`. Each database's own `_find` still needs an index for the sort, as in
+  CouchDB.
+- Per-database warnings, such as a missing index, are collected under `warnings`.
 
 ## Document times
 

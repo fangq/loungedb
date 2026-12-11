@@ -1079,6 +1079,11 @@ pub fn find(h: &DbHandle, req: &Req) -> ApiResult {
     if req.method != Method::POST {
         return Err(ApiError::method_not_allowed("POST"));
     }
+    Ok(req.reply(200, &find_value(h, req)?))
+}
+
+/// `_find`'s answer.
+pub fn find_value(h: &DbHandle, req: &Req) -> Result<JValue, ApiError> {
     let t0 = Instant::now();
     let f = parse_find(req)?;
     let (p, warning) = plan(h, &f)?;
@@ -1110,7 +1115,7 @@ pub fn find(h: &DbHandle, req: &Req) -> ApiResult {
             ]),
         ));
     }
-    Ok(req.reply(200, &obj(out)))
+    Ok(obj(out))
 }
 
 /// `POST /{db}/_explain`.

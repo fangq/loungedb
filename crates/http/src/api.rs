@@ -66,6 +66,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         ["_reshard", rest @ ..] => reshard_req(couch, rest, &req),
         ["_dbs_info"] => crate::node::dbs_info(couch, &req),
         ["_access"] => crate::levels::server_access(couch, &req),
+        ["_find"] => crate::crossfind::cross_find(couch, &req),
         ["_active_tasks"] | ["_scheduler", ..] => crate::replicate::scheduler(couch, &path, &req),
         ["_all_dbs"] => only(&req, &[Method::GET], || {
             access::check_server_admin(&req)?;
@@ -73,7 +74,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
             Ok(json(200, &JValue::Array(names.into_iter().map(s).collect())))
         }),
         // the global endpoints have nothing under them
-        ["_all_dbs" | "_dbs_info" | "_uuids" | "_up" | "_membership" | "_session" | "_replicate" | "_access", _, ..] => {
+        ["_all_dbs" | "_dbs_info" | "_uuids" | "_up" | "_membership" | "_session" | "_replicate" | "_access" | "_find", _, ..] => {
             Err(ApiError::not_found("missing"))
         }
         [first, ..] if first.starts_with('_') && validate_db_name(first).is_err() => {

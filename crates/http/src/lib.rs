@@ -10,6 +10,7 @@ mod auth;
 mod changes;
 mod cluster;
 pub mod couch;
+mod crossfind;
 mod db_updates;
 mod find;
 pub mod lenient;

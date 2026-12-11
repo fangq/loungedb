@@ -174,6 +174,16 @@ pub fn view_find(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
     if req.method != axum::http::Method::POST {
         return Err(ApiError::method_not_allowed("POST"));
     }
+    let out = view_find_value(h, ddoc, view, req)?;
+    Ok(if req.wants_bjdata() {
+        crate::util::bjdata(200, &out)
+    } else {
+        json(200, &out)
+    })
+}
+
+/// The view `_find`'s answer.
+pub fn view_find_value(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Result<JValue, ApiError> {
     let body = req.json_object()?;
     let sel_json = body
         .get("selector")
@@ -379,12 +389,7 @@ pub fn view_find(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
         ("end_key", p.end.unwrap_or(JValue::Null)),
     ]);
     members.push(("range", range));
-    let out = obj(members);
-    Ok(if req.wants_bjdata() {
-        crate::util::bjdata(200, &out)
-    } else {
-        json(200, &out)
-    })
+    Ok(obj(members))
 }
 
 #[cfg(test)]
