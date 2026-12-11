@@ -312,3 +312,112 @@ async fn snapshots() {
     assert_eq!(st, 400, "{v}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// The pinned list: every store object a snapshot cites, for a clean-up of the store to keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_hashes() {
+    let t = T {
+        app: router(
+            Couch::new(Config {
+                admins: vec![("adm".into(), "pass".into())],
+                iterations: 10,
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    };
+    let (adm, anon) = (basic("adm", "pass"), None);
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let (m1, m2, m3) = ("1".repeat(32), "2".repeat(32), "3".repeat(32));
+    let (raw, enc) = ("a".repeat(64), "b".repeat(64));
+    let with_manifest = |files: &str, link: bool| {
+        let mut d = json!({"_attachments": {"manifest.tsv": {"content_type": "text/plain", "data": b64(files)}}});
+        if link {
+            d["img"] = json!({"_DataLink_": format!("u?hash=sha256:{raw}&ehash=sha256:{enc}&enc=_zlib.bnii&file=img.nii.gz:$.NIFTIData")});
+        }
+        d
+    };
+    for db in ["/ds", "/other"] {
+        t.json("PUT", db, None, &adm).await;
+    }
+    // ds001 1.0.0: two files (the image with its encoding); then 1.0.1: the image only, and a new table
+    t.json(
+        "PUT",
+        "/ds/ds001",
+        Some(with_manifest(
+            &format!("md5:{m1}\t5\timg.nii.gz\nmd5:{m2}\t6\told.tsv\n"),
+            true,
+        )),
+        &adm,
+    )
+    .await;
+    t.json("POST", "/ds/ds001/_snapshot", Some(json!({"version": "1.0.0"})), &adm)
+        .await;
+    let (_, d) = t.json("GET", "/ds/ds001", None, &adm).await;
+    let mut next = with_manifest(&format!("md5:{m1}\t5\timg.nii.gz\nmd5:{m3}\t7\tnew.tsv\n"), true);
+    next["_rev"] = d["_rev"].clone();
+    t.json("PUT", "/ds/ds001", Some(next), &adm).await;
+    t.json("POST", "/ds/ds001/_snapshot", Some(json!({"version": "1.0.1"})), &adm)
+        .await;
+    // another database cites a file of ds001 too
+    t.json(
+        "PUT",
+        "/other/x",
+        Some(with_manifest(&format!("md5:{m2}\t6\tcopy.tsv\n"), false)),
+        &adm,
+    )
+    .await;
+    t.json("POST", "/other/x/_snapshot", Some(json!({"version": "1"})), &adm)
+        .await;
+    // a file only the current documents link
+    t.json(
+        "PUT",
+        "/other/y",
+        Some(with_manifest(&format!("md5:{}\t1\tlive.tsv\n", "4".repeat(32)), false)),
+        &adm,
+    )
+    .await;
+
+    let lines = |b: Vec<u8>| -> Vec<String> { String::from_utf8(b).unwrap().lines().map(String::from).collect() };
+    assert_eq!(t.raw("GET", "/_snapshots/_pinned", None, &anon).await.0, 401);
+    let (st, b, h) = t.raw("GET", "/_snapshots/_pinned", None, &adm).await;
+    assert_eq!(
+        (st, h["content-type"].to_str().unwrap()),
+        (200, "text/plain; charset=utf-8")
+    );
+    let all = lines(b);
+    let want = vec![
+        format!("md5:{m1}"),
+        format!("md5:{m2}"),
+        format!("md5:{m3}"),
+        format!("sha256:{raw}"),
+        format!("sha256:{enc}"),
+        format!("sha256:{enc}_zlib.bnii"),
+    ];
+    assert_eq!(all, want, "sorted, each once, across databases and versions");
+    // with what the documents link now
+    let (_, b, _) = t.raw("GET", "/_snapshots/_pinned?live=true", None, &adm).await;
+    let with_live = lines(b);
+    assert_eq!(with_live.len(), want.len() + 1);
+    assert!(with_live.contains(&format!("md5:{}", "4".repeat(32))));
+    // one database; who cites what
+    let (_, b, _) = t.raw("GET", "/_snapshots/_pinned?db=other", None, &adm).await;
+    assert_eq!(lines(b), [format!("md5:{m2}")]);
+    let (_, b, _) = t.raw("GET", "/_snapshots/_pinned?format=tsv", None, &adm).await;
+    let cites: Vec<String> = lines(b)
+        .into_iter()
+        .filter(|l| l.starts_with(&format!("md5:{m2}")))
+        .collect();
+    assert_eq!(
+        cites,
+        [format!("md5:{m2}\tds/ds001@1.0.0"), format!("md5:{m2}\tother/x@1")]
+    );
+    // withdrawn: no longer pinned, unless cited elsewhere
+    t.json("DELETE", "/ds/ds001/_snapshots/1.0.0", None, &adm).await;
+    t.json("DELETE", "/other/x/_snapshots/1", None, &adm).await;
+    let (_, b, _) = t.raw("GET", "/_snapshots/_pinned", None, &adm).await;
+    let after = lines(b);
+    assert!(!after.contains(&format!("md5:{m2}")), "{after:?}");
+    assert!(after.contains(&format!("md5:{m1}")) && after.contains(&format!("md5:{m3}")));
+    assert_eq!(t.raw("GET", "/_snapshots/_pinned?db=nope", None, &adm).await.0, 404);
+}

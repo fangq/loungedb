@@ -674,6 +674,25 @@ curl "$H/openneuro/ds000001/_snapshots/1.0.2/_verify?deep=true"
   copies fetched elsewhere.
 - **Cross-database search** leaves snapshot companions out of patterns, unless they are
   named.
+- **The pinned list.** `GET /_snapshots/_pinned` (server admins) lists the store objects that
+  snapshots cite, which a clean-up of the store must keep. It is plain text, one object per
+  line, sorted, each once:
+  - every hash of every original file (`md5:…`, `sha256:…`);
+  - every encoding under its own hash, both bare and with its suffix
+    (`sha256:…_zlib.bnii`), since a store may name it either way.
+
+  Options:
+  - `live=true` adds the objects the documents link now;
+  - `db=` keeps to one database;
+  - `format=tsv` gives each object with what cites it (`db/doc@version`, or `db/doc`).
+
+  A withdrawn snapshot's objects drop out of the list unless something else cites them.
+
+  ```sh
+  curl -u admin:pw "$H/_snapshots/_pinned?live=true" > keep.txt
+  find /data/store/objects -type f -printf 'sha256:%f\n' | sort > present.txt
+  comm -23 present.txt keep.txt > deletable.txt   # in the store, cited by nothing
+  ```
 
 ### Large responses
 

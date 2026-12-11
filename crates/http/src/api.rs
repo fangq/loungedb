@@ -68,6 +68,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         ["_access"] => crate::levels::server_access(couch, &req),
         ["_find"] => crate::crossfind::cross_find(couch, &req),
         ["_cas", spec] => crate::raw::cas_req(couch, &req, Some(spec)),
+        ["_snapshots", "_pinned"] => crate::snapshot::pinned(couch, &req),
         // the address NeuroJSON's digests link (`/io/cas.cgi?action=get&hash=...`)
         ["io", "cas.cgi"] => crate::raw::cas_req(couch, &req, None),
         ["_active_tasks"] | ["_scheduler", ..] => crate::replicate::scheduler(couch, &path, &req),

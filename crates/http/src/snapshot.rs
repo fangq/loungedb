@@ -448,6 +448,129 @@ fn verify(couch: &Couch, comp: &DbHandle, sid_doc: &str, snapshot: &str, req: &R
     ))
 }
 
+/// The store objects an index names: each hash of each original, and each encoding by its
+/// own hash, bare and with its suffix (a store may name it either way).
+fn objects_of(e: &FileEntry, out: &mut dyn FnMut(String)) {
+    for (a, h) in &e.hashes {
+        out(format!("{a}:{h}"));
+    }
+    for (x, a, h) in &e.encs {
+        out(format!("{a}:{h}"));
+        out(format!("{a}:{h}{x}"));
+    }
+}
+
+/// `GET /_snapshots/_pinned` (server admins): every store object a snapshot cites, one per
+/// line, sorted, once each: what a clean-up of the store must keep. `live=true` adds those
+/// the documents link now; `db=` keeps to one database; `format=tsv` lists each object with
+/// what cites it (`object TAB db/doc@version`, or `db/doc` for a document now).
+pub fn pinned(couch: &Couch, req: &Req) -> ApiResult {
+    if !matches!(req.method, Method::GET | Method::HEAD) {
+        return Err(ApiError::method_not_allowed("GET,HEAD"));
+    }
+    crate::access::check_server_admin(req)?;
+    let live = req.flag_or("live", false)?;
+    let tsv = match req.param("format") {
+        None | Some("txt") => false,
+        Some("tsv") => true,
+        Some(_) => return Err(ApiError::bad_request("format: txt or tsv")),
+    };
+    let dbs: Vec<String> = match req.param("db") {
+        Some(db) => {
+            couch.get_db(db)?;
+            vec![db.to_string()]
+        }
+        None => couch
+            .all_dbs()
+            .into_iter()
+            .filter(|n| !is_companion(n) && !n.starts_with('_'))
+            .collect(),
+    };
+    // (object, what cites it); deduplicated by object unless the citations are asked for
+    let mut cited: std::collections::BTreeSet<(String, String)> = Default::default();
+    let mut add = |obj: String, by: &str| {
+        cited.insert((obj, if tsv { by.to_string() } else { String::new() }));
+    };
+    let page = 500u64;
+    for db in &dbs {
+        // the snapshots: each one's files.tsv
+        if let Ok(comp) = couch.get_db(&companion(db)) {
+            let mut after: Option<String> = None;
+            loop {
+                let rows = comp
+                    .db
+                    .all_docs(&lounge_db::AllDocsQuery {
+                        start: after.clone(),
+                        skip: u64::from(after.is_some()),
+                        limit: Some(page),
+                        ..Default::default()
+                    })?
+                    .rows;
+                let Some(last) = rows.last() else { break };
+                after = Some(last.id.clone());
+                let more = rows.len() as u64 == page;
+                for row in rows {
+                    let Ok(files) = att_bytes(&comp, &row.id, "files.tsv") else {
+                        continue;
+                    };
+                    let by = format!("{db}/{}", row.id);
+                    for e in parse_files_tsv(&String::from_utf8_lossy(&files)).values() {
+                        objects_of(e, &mut |o| add(o, &by));
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+        // the documents as they are now
+        if live {
+            let h = couch.get_db(db)?;
+            let mut after: Option<String> = None;
+            loop {
+                let rows =
+                    h.db.all_docs(&lounge_db::AllDocsQuery {
+                        start: after.clone(),
+                        skip: u64::from(after.is_some()),
+                        limit: Some(page),
+                        ..Default::default()
+                    })?
+                    .rows;
+                let Some(last) = rows.last() else { break };
+                after = Some(last.id.clone());
+                let more = rows.len() as u64 == page;
+                for row in rows.iter().filter(|r| !r.id.starts_with("_design/")) {
+                    let Ok(index) = crate::raw::file_index(&h, &row.id) else {
+                        continue;
+                    };
+                    let by = format!("{db}/{}", row.id);
+                    for e in index.values() {
+                        objects_of(e, &mut |o| add(o, &by));
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(cited.len() * 80);
+    for (obj, by) in &cited {
+        out.push_str(obj);
+        if tsv {
+            out.push('\t');
+            out.push_str(by);
+        }
+        out.push('\n');
+    }
+    let mut r = Response::new(Body::from(if req.method == Method::HEAD { String::new() } else { out }));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    Ok(r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
