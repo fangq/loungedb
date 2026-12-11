@@ -76,6 +76,8 @@ struct Opts {
     selector: Option<lounge_mango::Selector>,
     encodings: bool,
     format: String,
+    /// `large=true`: past the zip size limit.
+    large: bool,
 }
 
 fn opts(req: &Req) -> Result<Opts, ApiError> {
@@ -125,7 +127,9 @@ fn opts(req: &Req) -> Result<Opts, ApiError> {
         Some(v) => v == "true",
         None => matches!(body.get("encodings"), Some(JValue::Bool(true))),
     };
+    let large = req.param("large") == Some("true") || matches!(body.get("large"), Some(JValue::Bool(true)));
     Ok(Opts {
+        large,
         paths: list("paths")?,
         include: globs("include")?,
         exclude: globs("exclude")?,
@@ -308,6 +312,15 @@ enum Part {
     File(std::path::PathBuf),
 }
 
+/// The most a zip may hold (`[loungedb] max_bundle_bytes`, default 4 GiB; 0: no limit), unless
+/// the request says `large=true`: a whole dataset is not zipped by accident.
+fn max_bundle(couch: &Couch) -> Option<u64> {
+    let n = crate::node::setting(couch, "loungedb", "max_bundle_bytes")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(4 << 30);
+    (n > 0).then_some(n)
+}
+
 fn zip_response(couch: &Couch, src: &Source<'_>, files: &[(&String, &FileEntry)], o: &Opts, base: &str) -> ApiResult {
     let mut parts: Vec<(String, Part)> = Vec::new();
     let mut held = FileIndex::new();
@@ -334,6 +347,25 @@ fn zip_response(couch: &Couch, src: &Source<'_>, files: &[(&String, &FileEntry)]
                     parts.push((format!("{p}{x}"), Part::File(path)));
                 }
             }
+        }
+    }
+    if let (Some(max), false) = (max_bundle(couch), o.large) {
+        let total: u64 = parts
+            .iter()
+            .map(|(_, p)| match p {
+                Part::File(f) => std::fs::metadata(f).map_or(0, |m| m.len()),
+                Part::Bytes(b) => b.len() as u64,
+            })
+            .sum();
+        if total > max {
+            return Err(ApiError::new(
+                413,
+                "response_too_large",
+                format!(
+                    "that zip would hold {total} bytes, more than the {max} allowed ([loungedb] max_bundle_bytes): \
+                     pick fewer files, take format=manifest or format=aria2 (a list to download from), or ask with large=true"
+                ),
+            ));
         }
     }
     let name = src.id.replace('/', "_");

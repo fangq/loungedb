@@ -65,6 +65,7 @@ pub fn query(q: &ViewQuery) -> JValue {
         ("attachments", b(q.attachments)),
         ("att_encoding_info", b(q.att_encoding_info)),
         ("times", b(q.times)),
+        ("max_inline", q.max_inline.map_or(JValue::Null, u)),
         ("reduce", q.reduce.map_or(JValue::Null, b)),
         ("group", b(q.group)),
         ("group_level", q.group_level.map_or(JValue::Null, u)),
@@ -119,6 +120,7 @@ pub fn query_of(v: &JValue) -> Result<ViewQuery, Error> {
         attachments: flag("attachments")?,
         att_encoding_info: flag("att_encoding_info")?,
         times: matches!(v.get("times"), Some(JValue::Bool(true))),
+        max_inline: opt(v, "max_inline").and_then(as_u64),
         reduce: match opt(v, "reduce") {
             Some(JValue::Bool(x)) => Some(*x),
             _ => None,

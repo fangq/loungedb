@@ -265,6 +265,7 @@ async fn handle_inner(
         headers: parts.headers,
         body,
         user: Default::default(),
+        max_inline: None,
     };
     let mut req = req;
     let internal = as_user.is_some();
@@ -284,6 +285,7 @@ async fn handle_inner(
         req.headers
             .insert(usage::INTERNAL, axum::http::HeaderValue::from_static("1"));
     }
+    req.max_inline = util::max_inline(&couch, &req);
     let seen = if couch.usage.enabled() { usage::seen(&req) } else { None };
     let usage = couch.usage.clone();
     let r = route(couch, req, via).await;

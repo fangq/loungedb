@@ -147,6 +147,7 @@ encoded.
 | Snapshots: `POST /{db}/{doc}/_snapshot`, `{db}$snapshots` (immutable), `digest.json` + `files.tsv` + `SHA256SUMS` with a checkable identifier, `_snapshots/{v}/_raw`, `_verify` (LoungeDB) | – | done | not in CouchDB |
 | Bundles: `/{db}/{doc}/_bundle` (and from snapshots) by paths, globs or a Mango selector on file entries; streamed ZIP64 zip with MANIFEST/MISSING, JSON manifest, aria2 input (LoungeDB) | – | done | not in CouchDB |
 | Inside stored JData files: `_raw/...?enc=&jpath=` and `&region=&r=`, decoding only the `_ArrayChunks_` tiles or `_ArrayZipOffsets_` zlib blocks needed (LoungeDB) | – | done | not in CouchDB |
+| Response budget: `[loungedb] max_inline_bytes` (413 `response_too_large` unless `large=true`; replicators exempt) on doc GET, `_bulk_get`, `include_docs`, `_find`; `max_bundle_bytes` for zips (LoungeDB) | – | done | not in CouchDB |
 | `[chttpd_auth] authentication_db` (any database, changed at runtime), `_design/_auth` made as CouchDB makes it | 6 | done | |
 | Admins added at runtime under `/_node/../_config/admins` (hashed) | 6 | done | |
 | `[chttpd_auth_lockout]`, `[couch_httpd_auth] password_regexp` | 6 | done | |

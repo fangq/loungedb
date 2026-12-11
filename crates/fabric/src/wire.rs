@@ -308,6 +308,7 @@ pub fn open_options(o: &OpenOptions) -> JValue {
         ("att_encoding_info", b(o.att_encoding_info)),
         ("times", b(o.times)),
         ("atts_under", o.atts_under.as_deref().map_or(JValue::Null, s)),
+        ("max_inline", o.max_inline.map_or(JValue::Null, u)),
     ])
 }
 
@@ -326,6 +327,7 @@ pub fn open_options_of(v: &JValue) -> R<OpenOptions> {
         att_encoding_info: get_bool(v, "att_encoding_info")?,
         times: matches!(opt(v, "times"), Some(JValue::Bool(true))),
         atts_under: opt(v, "atts_under").and_then(JValue::as_str).map(String::from),
+        max_inline: opt(v, "max_inline").and_then(as_u64),
     })
 }
 
@@ -357,6 +359,7 @@ pub fn all_docs_query(q: &AllDocsQuery) -> JValue {
         ("attachments", b(q.attachments)),
         ("att_encoding_info", b(q.att_encoding_info)),
         ("times", b(q.times)),
+        ("max_inline", q.max_inline.map_or(JValue::Null, u)),
     ])
 }
 
@@ -374,6 +377,7 @@ pub fn all_docs_query_of(v: &JValue) -> R<AllDocsQuery> {
         attachments: get_bool(v, "attachments")?,
         att_encoding_info: get_bool(v, "att_encoding_info")?,
         times: matches!(opt(v, "times"), Some(JValue::Bool(true))),
+        max_inline: opt(v, "max_inline").and_then(as_u64),
     })
 }
 

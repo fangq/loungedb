@@ -108,6 +108,19 @@ pub fn s(t: impl AsRef<str>) -> JValue {
     JValue::Str(t.as_ref().into())
 }
 
+/// The response budget of a request (`[loungedb] max_inline_bytes`, default 64 MiB; 0: none):
+/// how much attachment and array data one document may carry out. `large=true` lifts it, and
+/// replicators (which need the data) are not held to it.
+pub fn max_inline(couch: &crate::couch::Couch, req: &Req) -> Option<u64> {
+    if req.param("large") == Some("true") || crate::usage::is_replication(req) {
+        return None;
+    }
+    let n = crate::node::setting(couch, "loungedb", "max_inline_bytes")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(64 << 20);
+    (n > 0).then_some(n)
+}
+
 /// A request, taken apart.
 #[derive(Clone)]
 pub struct Req {
@@ -119,6 +132,8 @@ pub struct Req {
     pub body: axum::body::Bytes,
     /// Who sends it.
     pub user: lounge_auth::UserCtx,
+    /// The response budget ([`max_inline`]), set once the request is authenticated.
+    pub max_inline: Option<u64>,
 }
 
 impl Req {

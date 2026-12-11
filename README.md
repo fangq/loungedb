@@ -675,6 +675,37 @@ curl "$H/openneuro/ds000001/_snapshots/1.0.2/_verify?deep=true"
 - **Cross-database search** leaves snapshot companions out of patterns, unless they are
   named.
 
+### Large responses
+
+Datasets behind these documents can be many gigabytes. To keep a request from carrying all of
+it by accident, a document's response may hold at most `[loungedb] max_inline_bytes` (default
+64 MiB, `0` for no limit) of attachment data and N-D array data stored apart. The limit
+applies to:
+- `GET /{db}/{doc}` with `attachments=true` (JSON or multipart), and to documents holding
+  large arrays;
+- `_bulk_get`;
+- `include_docs` on `_all_docs`, `_changes` and views;
+- `_find`.
+
+A document over the limit is answered with `413 response_too_large`. The reason points to the
+ways to read it in parts:
+
+```json
+{"error":"response_too_large","reason":"v carries 6000 bytes of attachment and array data, more than the 4000 allowed ([loungedb] max_inline_bytes): read attachments one by one (/{db}/{doc}/{name}), arrays by region (_region, _jpath), files with _raw or _bundle; or ask with large=true"}
+```
+
+- **Asking for more.** `large=true` asks for the whole document anyway.
+- **Replicators** are not held to the limit, since they need the data. That covers CouchDB's
+  replicator, LoungeDB's own, `open_revs`, and `_bulk_get` with `revs=true`.
+- **In `_bulk_get`**, only the document over the limit gets the error.
+- **Not limited:** stubs (a plain `GET` lists attachments without their data), single
+  attachments, `_raw` files, `_region` and `_jpath`.
+- **Cheap to check.** The check uses the lengths stored for each attachment and array, so
+  nothing large is read to decide.
+- **Bundles.** A `_bundle` zip may hold at most `[loungedb] max_bundle_bytes` (default
+  4 GiB, `0` for no limit), unless it is asked for with `large=true`. Its `manifest` and
+  `aria2` lists are not limited.
+
 ## Document sizes
 
 ```sh

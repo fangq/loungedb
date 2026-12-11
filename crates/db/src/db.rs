@@ -223,6 +223,9 @@ pub struct OpenOptions {
     /// Only the attachments whose names start with this (LoungeDB's `atts_under`: one
     /// folder of a document's files).
     pub atts_under: Option<String>,
+    /// The most attachment and array data (bytes) a document may carry out (LoungeDB's
+    /// response budget): beyond it, the read fails (413) instead of building it.
+    pub max_inline: Option<u64>,
     /// Attachment data inline (base64) instead of stubs.
     pub attachments: bool,
     /// Data only for the attachments changed since the latest of these revisions found on
@@ -1051,6 +1054,29 @@ pub(crate) fn doc_json(
             if !c.is_empty() {
                 out.insert("_deleted_conflicts".into(), JValue::Array(c));
             }
+        }
+    }
+    if let Some(max) = o.max_inline {
+        let in_atts: u64 = doc
+            .atts
+            .iter()
+            .filter(|a| o.atts_under.as_deref().is_none_or(|p| a.name.starts_with(p)) && wants_data(doc, a, o))
+            .map(|a| a.length.unwrap_or(0))
+            .sum();
+        let mut in_arrays = 0u64;
+        crate::jdata::payload_lengths(&out, &mut in_arrays);
+        if in_atts + in_arrays > max {
+            return Err(Error::Other {
+                status: 413,
+                error: "response_too_large",
+                reason: format!(
+                    "{} carries {} bytes of attachment and array data, more than the {max} allowed \
+                     ([loungedb] max_inline_bytes): read attachments one by one (/{{db}}/{{doc}}/{{name}}), \
+                     arrays by region (_region, _jpath), files with _raw or _bundle; or ask with large=true",
+                    doc.id,
+                    in_atts + in_arrays
+                ),
+            });
         }
     }
     if !doc.atts.is_empty() {

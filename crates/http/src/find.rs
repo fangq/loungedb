@@ -437,6 +437,8 @@ fn create_index(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
 
 /// A parsed `_find` request.
 struct Find {
+    /// The response budget per document.
+    max_inline: Option<u64>,
     selector: Selector,
     selector_json: JValue,
     limit: u64,
@@ -606,6 +608,7 @@ fn parse_find(req: &Req) -> Result<Find, ApiError> {
         }
     };
     Ok(Find {
+        max_inline: req.max_inline,
         selector,
         selector_json,
         limit: uint("limit", 25)?,
@@ -964,6 +967,7 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
     let mut docs_examined = 0u64;
     let o = OpenOptions {
         conflicts: f.conflicts,
+        max_inline: f.max_inline,
         ..Default::default()
     };
     match p {

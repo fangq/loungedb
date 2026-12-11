@@ -34,6 +34,8 @@ pub struct AllDocsQuery {
     pub att_encoding_info: bool,
     /// With `include_docs`, add `_times` (LoungeDB).
     pub times: bool,
+    /// With `include_docs`: the response budget per document ([`OpenOptions::max_inline`]).
+    pub max_inline: Option<u64>,
 }
 
 impl Default for AllDocsQuery {
@@ -51,6 +53,7 @@ impl Default for AllDocsQuery {
             attachments: false,
             att_encoding_info: false,
             times: false,
+            max_inline: None,
         }
     }
 }
@@ -249,6 +252,7 @@ impl Database {
                 attachments: q.attachments,
                 att_encoding_info: q.att_encoding_info,
                 times: q.times,
+                max_inline: q.max_inline,
                 ..Default::default()
             };
             // in the same snapshot, with the infos already read

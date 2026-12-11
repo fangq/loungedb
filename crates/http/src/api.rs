@@ -778,6 +778,7 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         att_encoding_info: req.flag_or("att_encoding_info", false)?,
         times: req.flag_or("times", false)?,
         atts_under: req.param("atts_under").map(String::from),
+        max_inline: req.max_inline,
     };
     if let Some(open_revs) = req.param("open_revs") {
         let which = if open_revs == "all" {
@@ -1415,6 +1416,7 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
         att_encoding_info: req.flag_or("att_encoding_info", false)?,
         binary: req.wants_bjdata(),
         times: req.flag_or("times", false)?,
+        max_inline: req.max_inline,
         ..Default::default()
     };
     let latest = req.flag_or("latest", false)?;
@@ -1629,9 +1631,10 @@ fn key_param(req: &Req, body: &Object, names: &[&str]) -> Result<Option<String>,
 }
 
 fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
+    let max = req.max_inline;
     // LoungeDB: each row's size
     if req.flag_or("sizes", false)? {
-        let listed = all_docs_listed(h, req, listing, false)?;
+        let listed = all_docs_listed(h, req, listing, false, max)?;
         let mut v = listed.value(h)?;
         if let JValue::Object(o) = &mut v {
             if let Some(JValue::Array(rows)) = o.get_mut("rows") {
@@ -1640,7 +1643,7 @@ fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
         }
         return Ok(req.reply(200, &v));
     }
-    let listed = all_docs_listed(h, req, listing, !req.wants_bjdata())?;
+    let listed = all_docs_listed(h, req, listing, !req.wants_bjdata(), max)?;
     if req.wants_bjdata() {
         return Ok(req.reply(200, &listed.value(h)?));
     }
@@ -1654,6 +1657,7 @@ fn all_docs(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
 /// `POST /{db}/_all_docs/queries` (and `_design_docs`, `_local_docs`): one result per query
 /// object, which takes the parameters a body may have.
 fn all_docs_queries(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
+    let max = req.max_inline;
     if req.method != Method::POST {
         return Err(ApiError::method_not_allowed("POST"));
     }
@@ -1671,18 +1675,18 @@ fn all_docs_queries(h: &DbHandle, req: &Req, listing: Listing) -> ApiResult {
             body: serde_json::Value::from(q).to_string().into(),
             ..req.clone()
         };
-        results.push(all_docs_value(h, &one, listing)?);
+        results.push(all_docs_value(h, &one, listing, max)?);
     }
     Ok(req.reply(200, &obj(vec![("results", JValue::Array(results))])))
 }
 
 /// `_all_docs` as a value, for a list function to read.
 pub(crate) fn all_docs_result(h: &DbHandle, req: &Req) -> Result<JValue, ApiError> {
-    all_docs_value(h, req, Listing::All)
+    all_docs_value(h, req, Listing::All, None)
 }
 
-fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing) -> Result<JValue, ApiError> {
-    all_docs_listed(h, req, listing, false)?.value(h)
+fn all_docs_value(h: &DbHandle, req: &Req, listing: Listing, max: Option<u64>) -> Result<JValue, ApiError> {
+    all_docs_listed(h, req, listing, false, max)?.value(h)
 }
 
 /// The rows of a listing, and how they are shown.
@@ -1700,7 +1704,14 @@ struct Listed {
 
 /// With `as_text`, the documents (of `_all_docs` and `_design_docs`) are read as JSON text,
 /// for [`Listed::write_json`].
-fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing, as_text: bool) -> Result<Listed, ApiError> {
+/// `max_inline`: the response budget per document ([`crate::util::max_inline`]).
+fn all_docs_listed(
+    h: &DbHandle,
+    req: &Req,
+    listing: Listing,
+    as_text: bool,
+    max_inline: Option<u64>,
+) -> Result<Listed, ApiError> {
     let as_text = as_text && listing != Listing::Local;
     let body = match req.method {
         Method::GET | Method::HEAD => Object::new(),
@@ -1801,6 +1812,7 @@ fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing, as_text: bool) -> 
                 binary: req.wants_bjdata(),
                 attachments: bool_of("attachments", false)?,
                 att_encoding_info: bool_of("att_encoding_info", false)?,
+                max_inline,
                 ..Default::default()
             };
             let mut res = h.db.all_docs_keys_with(&ids, include_docs && !as_text, &o)?;
@@ -1833,6 +1845,7 @@ fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing, as_text: bool) -> 
         attachments: bool_of("attachments", false)?,
         att_encoding_info: bool_of("att_encoding_info", false)?,
         times: bool_of("times", false)?,
+        max_inline,
     };
     // LoungeDB: the documents under a folder (`folder=a/b`, `delimiter=` as for `_tree`)
     let folder = req
@@ -1869,6 +1882,7 @@ fn all_docs_listed(h: &DbHandle, req: &Req, listing: Listing, as_text: bool) -> 
             attachments: q.attachments,
             att_encoding_info: q.att_encoding_info,
             times: q.times,
+            max_inline: q.max_inline,
             ..Default::default()
         };
         texts = Some(doc_texts(h, &res, &o)?);

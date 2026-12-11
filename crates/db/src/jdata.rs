@@ -163,6 +163,22 @@ pub fn expand(r: &(impl Reader + ?Sized), v: &mut JValue, binary: bool) -> Resul
     }
 }
 
+/// Adds up the lengths of the array data stored apart that the members refer to.
+pub fn payload_lengths(o: &Object, total: &mut u64) {
+    fn walk(v: &JValue, total: &mut u64) {
+        if let Some((_, len)) = as_blob_ref(v) {
+            *total += len;
+            return;
+        }
+        match v {
+            JValue::Object(o) => o.values().for_each(|x| walk(x, total)),
+            JValue::Array(a) => a.iter().for_each(|x| walk(x, total)),
+            _ => {}
+        }
+    }
+    o.values().for_each(|x| walk(x, total));
+}
+
 /// The blobs a value refers to.
 pub fn blob_refs(v: &JValue, out: &mut HashSet<BlobId>) {
     if let Some((id, _)) = as_blob_ref(v) {

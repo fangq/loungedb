@@ -43,6 +43,8 @@ pub struct ViewQuery {
     pub att_encoding_info: bool,
     /// With `include_docs`: `_times` (LoungeDB).
     pub times: bool,
+    /// With `include_docs`: the response budget per document (LoungeDB).
+    pub max_inline: Option<u64>,
     /// `None`: reduce when the view has a reduce function.
     pub reduce: Option<bool>,
     pub group: bool,
@@ -110,6 +112,7 @@ impl Default for ViewQuery {
             attachments: false,
             att_encoding_info: false,
             times: false,
+            max_inline: None,
             reduce: None,
             group: false,
             group_level: None,
@@ -547,6 +550,7 @@ fn linked_doc(db: &Database, row: &Row, q: &ViewQuery) -> Result<JValue, Error> 
             attachments: q.attachments,
             att_encoding_info: q.att_encoding_info,
             times: q.times,
+            max_inline: q.max_inline,
             ..Default::default()
         },
     ) {

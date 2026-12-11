@@ -124,6 +124,7 @@ fn parse_query(req: &Req, body: &Object) -> Result<(ViewQuery, bool), ApiError> 
     q.attachments = flag(&["attachments"], false)?;
     q.att_encoding_info = flag(&["att_encoding_info"], false)?;
     q.times = flag(&["times"], false)?;
+    q.max_inline = req.max_inline;
     q.reduce = match get(&["reduce"])? {
         None => None,
         Some(JValue::Bool(b)) => Some(b),

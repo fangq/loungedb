@@ -270,6 +270,7 @@ fn linked(open: OpenDoc<'_>, row: &Row, q: &ViewQuery) -> Result<JValue, Error> 
         attachments: q.attachments,
         att_encoding_info: q.att_encoding_info,
         times: q.times,
+        max_inline: q.max_inline,
         ..Default::default()
     };
     match open(&id, &o) {

@@ -116,6 +116,7 @@ fn on_db(
         headers: Default::default(),
         body: JValue::Object(body.clone()).to_json_string().into_bytes().into(),
         user: req.user.clone(),
+        max_inline: req.max_inline,
     };
     let allowed = access::check_member(couch, &h, &sub)
         .and_then(|_| access::check_users_reading(couch, &h, &sub, view.is_some()));

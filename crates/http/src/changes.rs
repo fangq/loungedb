@@ -61,6 +61,8 @@ struct Args {
     since_time: Option<u64>,
     /// `folder` (LoungeDB): only the documents under this id prefix.
     folder: Option<String>,
+    /// The response budget per document.
+    max_inline: Option<u64>,
     style: ChangesStyle,
     filter: Filter,
     /// Heartbeat interval; with one, the feed runs until the client leaves.
@@ -201,6 +203,7 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
         att_encoding_info: req.flag_or("att_encoding_info", false)?,
         conflicts: req.flag_or("conflicts", false)?,
         times: req.flag_or("times", false)?,
+        max_inline: req.max_inline,
         folder: match req.param("folder") {
             None => None,
             Some(f) => Some(crate::tree::folder_prefix(f, &crate::tree::delimiter(req)?)).filter(|p| !p.is_empty()),
@@ -364,6 +367,7 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
             attachments: a.attachments,
             att_encoding_info: a.att_encoding_info,
             times: a.times,
+            max_inline: a.max_inline,
             ..Default::default()
         };
         let list: Vec<(String, Option<lounge_revtree::Rev>)> = found
@@ -378,7 +382,12 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
     for (seq, c) in found {
         let seq = seq.format();
         let doc = if a.include_docs {
-            docs.next().and_then(Result::ok)
+            match docs.next() {
+                Some(Ok(d)) => Some(d),
+                // over the response budget: said, not shown as a missing document
+                Some(Err(e @ lounge_db::Error::Other { status: 413, .. })) => return Err(e.into()),
+                _ => None,
+            }
         } else {
             None
         };
@@ -543,6 +552,7 @@ pub async fn db_updates(couch: Arc<Couch>, req: Req) -> Result<Response, ApiErro
             times: false,
             since_time: None,
             folder: None,
+            max_inline: None,
             style: ChangesStyle::MainOnly,
             filter: Filter::DbEvents,
             heartbeat,
