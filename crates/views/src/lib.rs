@@ -10,6 +10,7 @@ pub mod reduce;
 pub mod remote;
 pub mod shards;
 
+pub mod builtin;
 mod ddoc;
 pub use ddoc::validate_ddoc;
 pub use index::{

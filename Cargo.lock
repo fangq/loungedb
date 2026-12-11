@@ -1163,6 +1163,7 @@ dependencies = [
  "lounge-storage",
  "md-5",
  "proptest",
+ "regex",
  "serde_json",
  "thiserror",
 ]

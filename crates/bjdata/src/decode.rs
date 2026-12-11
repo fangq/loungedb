@@ -784,6 +784,68 @@ pub fn write_json_members(bytes: &[u8], o: &ReadOptions, out: &mut Vec<u8>) -> O
     done
 }
 
+/// The members of an object (`{...}`, not a typed one), each key with the byte range of its
+/// value, without decoding them. None when the bytes are not such an object, are malformed,
+/// or repeat a key (decoding keeps a repeated key's first place and last value).
+pub fn object_members(bytes: &[u8], o: &ReadOptions) -> Option<Vec<(String, std::ops::Range<usize>)>> {
+    let mut r = Reader::new(bytes, 0, o);
+    r.skip_noop();
+    if r.next().ok()? != b'{' || r.peek().ok()? == b'$' {
+        return None;
+    }
+    r.depth = 1;
+    let mut out: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut member = |r: &mut Reader<'_>, out: &mut Vec<(String, std::ops::Range<usize>)>| -> Option<()> {
+        let key = r.member_key(false).ok()?.to_string();
+        r.skip_noop();
+        let start = r.at;
+        r.skip_value().ok()?;
+        if !seen.insert(key.clone()) {
+            return None;
+        }
+        out.push((key, start..r.at));
+        Some(())
+    };
+    if r.peek().ok()? == b'#' {
+        r.at += 1;
+        let k = r.count().ok()?;
+        if k > r.remaining() as u64 {
+            return None;
+        }
+        for _ in 0..k {
+            member(&mut r, &mut out)?;
+        }
+    } else {
+        loop {
+            r.skip_noop();
+            if r.peek().ok()? == b'}' {
+                r.at += 1;
+                break;
+            }
+            member(&mut r, &mut out)?;
+        }
+    }
+    r.skip_noop();
+    (r.at == bytes.len()).then_some(out)
+}
+
+/// One value's bytes as JSON, as [`write_json_members`] writes a member's. None, with `out`
+/// as it was, when they hold what JSON shows another way or are malformed.
+pub fn write_json_value(bytes: &[u8], o: &ReadOptions, out: &mut Vec<u8>) -> Option<()> {
+    let mark = out.len();
+    let mut r = Reader::new(bytes, 0, o);
+    let done = (|| {
+        r.json_value(out)?;
+        r.skip_noop();
+        (r.at == bytes.len()).then_some(())
+    })();
+    if done.is_none() {
+        out.truncate(mark);
+    }
+    done
+}
+
 impl<'a> Reader<'a> {
     fn json_value(&mut self, out: &mut Vec<u8>) -> Option<()> {
         self.skip_noop();

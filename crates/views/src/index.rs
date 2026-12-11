@@ -4,9 +4,9 @@
 //! Tables, keyed by the index signature (16 bytes; databases written before indexes had files
 //! of their own kept every index in these tables of the database's file):
 //! - `view_rows`: signature, view number (2 bytes), the key's collation sort key, the document
-//!   id (escaped, terminated), the value's sort key, an emit counter (4 bytes) -> BJData
-//!   `[key, doc id, value]` (one document's rows of one key come in value order, as CouchDB
-//!   sorts them);
+//!   id (escaped, terminated), the value's sort key (only when the document emitted the key
+//!   more than once: its rows of one key come in value order, as CouchDB sorts them), an emit
+//!   counter (4 bytes) -> BJData `[key, doc id, value]`;
 //! - `view_ids`: signature, document id -> the row keys that document emitted;
 //! - `view_meta`: signature -> the update and purge sequences indexed, the collator, and the
 //!   row count of each view.
@@ -39,9 +39,9 @@ pub const GROUPS: Table = Table::new("view_groups");
 const BLOCK_MAX: u64 = 128;
 const GROUP_MAX: u64 = 64;
 
-/// Stored with the collator version: indexes made before count blocks (or their groups)
-/// are rebuilt.
-const LAYOUT: &str = "+blocks3";
+/// Stored with the collator version: indexes made before count blocks (or their groups), or
+/// before rows left out the value's sort key when it isn't needed, are rebuilt.
+const LAYOUT: &str = "+blocks4";
 
 /// Documents mapped per write transaction while indexing.
 const BATCH: usize = 500;
@@ -54,6 +54,8 @@ pub enum Map {
     /// Mango's json indexes: the key is the list of these fields' values, for documents that
     /// have them all (and match the partial filter, when there is one).
     Fields(Vec<Vec<String>>, Option<lounge_mango::Selector>),
+    /// A map computed in Rust ([`crate::builtin`]): `_datalinks`, or the source it stands for.
+    Builtin(crate::builtin::Builtin),
 }
 
 #[derive(Clone, Debug)]
@@ -149,7 +151,10 @@ impl ViewIndex {
                     };
                     Map::Fields(fields, partial)
                 }
-                (_, Some(JValue::Str(src))) => Map::Js(src.to_string()),
+                (_, Some(JValue::Str(src))) => match crate::builtin::Builtin::of(src) {
+                    Some(b) => Map::Builtin(b),
+                    None => Map::Js(src.to_string()),
+                },
                 _ => return Err(Error::BadRequest(format!("View {name} must have a map function"))),
             };
             let reduce = match v.get("reduce") {
@@ -363,6 +368,9 @@ pub fn push_doc_id(out: &mut Vec<u8>, id: &str) {
 /// The rows one document emits: per view, `(key, value)` pairs.
 type Emitted = Vec<Vec<(JValue, JValue)>>;
 
+/// A document's rows as stored: (view, storage key, encoded row).
+type Prepared = Vec<(usize, Vec<u8>, Vec<u8>)>;
+
 /// Documents this large (roughly, as JSON) reach the map functions member by member, parsed
 /// when read ([`lounge_js::Js::map_lazy`]); smaller ones whole, which is quicker for them.
 const LAZY_MIN: usize = 64 << 10;
@@ -549,38 +557,65 @@ impl ViewIndex {
         Ok(())
     }
 
-    fn add_doc(
-        &self,
-        w: &mut dyn Write,
-        id: &str,
-        emitted: &Emitted,
-        counts: &mut [u64],
-        fresh: bool,
-    ) -> Result<(), Error> {
-        let mut all = Vec::new();
+    /// A document's rows as stored: (view, storage key, encoded row). Pure work, done by the
+    /// workers that mapped the document.
+    fn prepare(&self, id: &str, emitted: &Emitted) -> Result<Prepared, Error> {
+        let mut rows = Vec::new();
         let mut n = 0u32;
-        for (vi, rows) in emitted.iter().enumerate() {
-            for (k, v) in rows {
+        for (vi, list) in emitted.iter().enumerate() {
+            let coll = self.views[vi].collation;
+            let sort_keys: Vec<Vec<u8>> = list
+                .iter()
+                .map(|(k, _)| {
+                    let mut s = Vec::new();
+                    write_sort_key(k, coll, &mut s);
+                    s
+                })
+                .collect();
+            // rows of one document with equal keys sort by value (as CouchDB's duplicates do):
+            // only they carry the value's sort key, which can be most of a row's size
+            let mut times: HashMap<&[u8], usize> = HashMap::new();
+            for s in &sort_keys {
+                *times.entry(s.as_slice()).or_insert(0) += 1;
+            }
+            for ((k, v), sk) in list.iter().zip(&sort_keys) {
                 let mut key = self.prefix(vi);
-                write_sort_key(k, self.views[vi].collation, &mut key);
+                key.extend_from_slice(sk);
                 push_doc_id(&mut key, id);
-                write_sort_key(v, self.views[vi].collation, &mut key);
+                if times[sk.as_slice()] > 1 {
+                    write_sort_key(v, coll, &mut key);
+                }
                 key.extend_from_slice(&n.to_be_bytes());
                 n += 1;
                 let row = JValue::Array(vec![k.clone(), JValue::Str(id.into()), v.clone()]);
                 let bytes = lounge_bjdata::encode(&row, &lounge_bjdata::WriteOptions::storage())
                     .map_err(|e| Error::BadRequest(e.to_string()))?;
-                w.put(ROWS, &key, &bytes)?;
-                if !fresh {
-                    block_add(w, &key)?;
-                }
-                counts[vi] += 1;
-                all.push(key);
+                rows.push((vi, key, bytes));
             }
         }
-        if !all.is_empty() {
+        Ok(rows)
+    }
+
+    /// Writes a document's prepared rows (and its entry in the id index).
+    fn add_doc(
+        &self,
+        w: &mut dyn Write,
+        id: &str,
+        rows: &Prepared,
+        counts: &mut [u64],
+        fresh: bool,
+    ) -> Result<(), Error> {
+        for (vi, key, bytes) in rows {
+            w.put(ROWS, key, bytes)?;
+            if !fresh {
+                block_add(w, key)?;
+            }
+            counts[*vi] += 1;
+        }
+        if !rows.is_empty() {
             let mut ik = self.sig.to_vec();
             ik.extend_from_slice(id.as_bytes());
+            let all: Vec<Vec<u8>> = rows.iter().map(|(_, k, _)| k.clone()).collect();
             w.put(IDS, &ik, &encode_keys(&all))?;
         }
         Ok(())
@@ -614,6 +649,56 @@ impl ViewIndex {
     /// What a document emits in each view.
     /// What a document emits in each view. A map function that throws leaves the document out
     /// of its view; one that runs out of time or memory fails the update.
+    /// What a large document emits, given member by member from its stored bytes
+    /// ([`lounge_db::Database::doc_members`]): a field is written as JSON only if a map
+    /// function reads it. The views are all JavaScript ones.
+    fn emit_members(
+        &self,
+        js: &(Js, Vec<Option<lounge_js::FnId>>),
+        id: &str,
+        m: lounge_db::DocMembers,
+        adapt: &mut Adapt,
+    ) -> Result<Emitted, Error> {
+        let (js, ids) = js;
+        let mut out = vec![Vec::new(); self.views.len()];
+        let js_views: Vec<usize> = (0..self.views.len()).collect();
+        let fns: Vec<lounge_js::FnId> = ids.iter().map(|f| f.expect("JavaScript views")).collect();
+        js.ensure_memory(m.fields.len().saturating_mul(24));
+        let text = |v: String| -> lounge_js::Member { Box::new(move || v.clone()) };
+        let mut members: Vec<(String, lounge_js::Member)> =
+            Vec::with_capacity(m.head.len() + m.members.len() + m.tail.len());
+        for (k, v) in m.head {
+            members.push((k, text(v)));
+        }
+        for (k, r) in m.members {
+            let fields = m.fields.clone();
+            members.push((
+                k,
+                Box::new(move || lounge_db::DocMembers::field_json(&fields[r.clone()])),
+            ));
+        }
+        for (k, v) in m.tail {
+            members.push((k, text(v)));
+        }
+        let n = members.len();
+        let r = js.map_lazy(&fns, members);
+        adapt.saw(js.lazy_reads(), n);
+        match r {
+            Ok(results) => {
+                for (i, r) in js_views.iter().zip(results) {
+                    if let Ok(rows) = r {
+                        out[*i] = rows.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+                    }
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                eprintln!("view {}: the map functions failed on document {id}: {e}", self.ddoc_id);
+                Err(e.into())
+            }
+        }
+    }
+
     /// How much of large documents the map functions read so far (`adapt`) decides whether
     /// the next is given to them member by member or whole.
     fn emit_with(
@@ -637,6 +722,10 @@ impl ViewIndex {
                     }
                 }
                 Map::Js(_) => js_views.push(i),
+                Map::Builtin(b) => {
+                    let JValue::Object(doc) = &doc_v else { unreachable!() };
+                    out[i] = b.map(doc);
+                }
             }
         }
         if let (Some((js, ids)), false) = (js, js_views.is_empty()) {
@@ -749,7 +838,8 @@ impl ViewIndex {
         if meta.seq > 0 && db.info()?.update_seq <= meta.seq {
             return Ok(meta.seq);
         }
-        let has_js = self.views.iter().any(|v| matches!(v.map, Map::Js(_)));
+        // views that read documents (not only some fields from the stored bytes)
+        let has_js = self.views.iter().any(|v| matches!(v.map, Map::Js(_) | Map::Builtin(_)));
         // a context with the design document's functions (one per worker)
         let make_js = || -> Result<(Js, Vec<Option<lounge_js::FnId>>), Error> {
             let js = self.js()?;
@@ -757,7 +847,7 @@ impl ViewIndex {
             for v in &self.views {
                 ids.push(match &v.map {
                     Map::Js(src) => Some(js.compile(src)?),
-                    Map::Fields(..) => None,
+                    Map::Fields(..) | Map::Builtin(_) => None,
                 });
             }
             Ok((js, ids))
@@ -783,7 +873,7 @@ impl ViewIndex {
         std::thread::scope(|scope| -> Result<(), Error> {
             let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, String)>(threads * 4 + 1);
             let job_rx = Arc::new(Mutex::new(job_rx));
-            let (res_tx, res_rx) = std::sync::mpsc::channel::<(usize, Result<Option<Emitted>, Error>)>();
+            let (res_tx, res_rx) = std::sync::mpsc::channel::<(usize, Result<Option<Prepared>, Error>)>();
             for _ in 0..threads {
                 let (rx, tx, make_js) = (job_rx.clone(), res_tx.clone(), &make_js);
                 scope.spawn(move || {
@@ -798,13 +888,26 @@ impl ViewIndex {
                     loop {
                         let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                         let Ok((slot, id)) = job else { return };
-                        // each worker reads (and decodes) the documents it maps
-                        let r = match (&js, db.open_doc(&id, &o)) {
+                        // each worker reads (and decodes) the documents it maps; a large one
+                        // member by member from its stored bytes, while its maps read little
+                        let all_js = self.views.iter().all(|v| matches!(v.map, Map::Js(_)));
+                        let members = match &js {
+                            Ok(_) if all_js && adapt.lazy() => db.doc_members(&id, &o, LAZY_MIN),
+                            _ => Ok(None),
+                        };
+                        let r = match (&js, members) {
                             (Err(e), _) => Err(e.clone()),
-                            (Ok(js), Ok(doc)) => self.emit_with(Some(js), &id, doc, &mut adapt).map(Some),
+                            (Ok(js), Ok(Some(m))) => self.emit_members(js, &id, m, &mut adapt).map(Some),
                             (_, Err(lounge_db::Error::NotFound(_))) => Ok(None),
                             (_, Err(e)) => Err(e.into()),
+                            (Ok(js), Ok(None)) => match db.open_doc(&id, &o) {
+                                Ok(doc) => self.emit_with(Some(js), &id, doc, &mut adapt).map(Some),
+                                Err(lounge_db::Error::NotFound(_)) => Ok(None),
+                                Err(e) => Err(e.into()),
+                            },
                         };
+                        // the rows' keys and bytes made here too, not on the writing thread
+                        let r = r.and_then(|e| e.map(|e| self.prepare(&id, &e)).transpose());
                         if tx.send((slot, r)).is_err() {
                             return;
                         }
@@ -820,7 +923,7 @@ impl ViewIndex {
                         batch.len() < BATCH
                     })?;
                     let Some(&(last, _, _)) = batch.last() else { break };
-                    let mut work: Vec<(String, Option<Emitted>)> = Vec::with_capacity(batch.len());
+                    let mut work: Vec<(String, Option<Prepared>)> = Vec::with_capacity(batch.len());
                     let mut pending = 0usize;
                     for (_, id, deleted) in batch {
                         let skip = deleted || (id.starts_with("_design/") && !self.include_design);
@@ -829,7 +932,8 @@ impl ViewIndex {
                         } else if !has_js {
                             // field indexes read only their fields, from the stored bytes
                             let e = db.raw_fields(&id)?.map(|raw| self.emit_fields(&id, &raw));
-                            work.push((id, e));
+                            let p = e.map(|e| self.prepare(&id, &e)).transpose()?;
+                            work.push((id, p));
                         } else {
                             job_tx
                                 .send((work.len(), id.clone()))

@@ -139,6 +139,7 @@ encoded.
 | `?times=true` (`_times`: created, modified), `_changes` `time` and `since_time`, times kept by LoungeDB-to-LoungeDB replication (LoungeDB) | – | done | not in CouchDB |
 | `POST /{db}/_design/{ddoc}/_view/{view}/_find`: Mango selectors over view rows, `key_names`, key range from leading conditions, bookmarks, fields, sort (LoungeDB) | – | done | not in CouchDB |
 | `POST /_find` across databases (`dbs` names and patterns, `view`, access-aware, bookmarks across databases, merged sort) (LoungeDB) | – | done | not in CouchDB |
+| Built-in `_DataLink_` map: `"map": "_datalinks"`, or NeuroJSON's `view_links.js` recognized by its source; same rows as the JavaScript (LoungeDB) | – | done | not in CouchDB |
 | Usage counts: `/{db}/_stats`, `/{db}/{doc}/_stats` (totals, daily, top), replication counted apart, `stats` visibility in `_access`, `loungedb_db_usage_total` in Prometheus (LoungeDB) | – | done | not in CouchDB |
 | Folders: `/{db}/_tree/...` path URLs, listings with counts, `folder` on `_all_docs`/`_find`/`_changes`/view `_find`, move, recursive delete, folder usage (LoungeDB) | – | done | not in CouchDB |
 | Folders of attachments: `/{db}/{doc}/_files/...` listings, `atts_under`, folder move (atomic, no data copied) and delete in one revision, folder usage (LoungeDB) | – | done | not in CouchDB |

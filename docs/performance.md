@@ -354,6 +354,29 @@ same JSON alone took 24.0 s in QuickJS, 4.3 s in V8 (Node 12) and 5.7 s in Pytho
   of the changes.
 - **A map that walks every member gains only from the threads.** Its cost is the walk
   itself.
+- **Members turned into JSON straight from the stored bytes.** A member a map reads is
+  written as JSON from its BJData bytes, with no decoded tree in between (members holding
+  attachment or tile references are decoded as before).
+- **A built-in `_DataLink_` index.** `"map": "_datalinks"`, or the unchanged source of
+  pyjdata's `qq/view_links.js`, runs in Rust instead of JavaScript and gives the same rows:
+  same keys and values, in the same order, checked on every document of the corpus.
+- **Smaller rows.** A row's storage key carries the value's sort key only when the document
+  emitted the same key more than once (to keep CouchDB's value order among them). Indexes
+  made before are rebuilt once.
+
+Measured later with all four views, on the same 16-core host as "Busy servers" below, the
+server pinned to 8 cores (`taskset -c 0-7`) with 8 view threads:
+
+| view | rows | build |
+|---|---:|---:|
+| one field | 1,177 | 0.4 s |
+| walks the whole document | 1,221 | 6.2 s |
+| NeuroJSON's link index, JavaScript | 1,220,032 | 18.7 s |
+| the same, `_datalinks` | 1,220,032 | 10.9 s |
+
+The link index is mostly writing: its 1.2 million rows took 13.9 s to build before rows
+lost the value's sort key, and mapping is about a tenth of it. Making a fresh build's
+intermediate commits skip their disk sync didn't change the time, so they still sync.
 - **Busy servers.**
   - **Workers in proportion to the work:** one for fewer than 64 pending changes, one more
     per 64.

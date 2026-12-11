@@ -1426,6 +1426,104 @@ fn prep_replicated(
     Ok(out)
 }
 
+/// A document opened member by member ([`Database::doc_members`]): what is not a field
+/// (`_id`, `_rev`, `_conflicts`, `_attachments`, ...) as JSON text, and the fields as the byte
+/// ranges of their stored BJData, decoded only when wanted.
+pub struct DocMembers {
+    /// `_id` and `_rev`, as JSON: (key, text).
+    pub head: Vec<(String, String)>,
+    /// The fields' BJData.
+    pub fields: std::sync::Arc<Vec<u8>>,
+    /// Each field: its key and where its value is in `fields`.
+    pub members: Vec<(String, std::ops::Range<usize>)>,
+    /// The other members after the fields (`_deleted`, `_conflicts`, `_attachments`, ...).
+    pub tail: Vec<(String, String)>,
+}
+
+impl DocMembers {
+    /// A field's JSON, as [`Database::open_doc`] would give it: written from the stored bytes,
+    /// or (what JSON shows another way: typed arrays, ...) decoded and rendered.
+    pub fn field_json(fields: &[u8]) -> String {
+        let mut out = Vec::with_capacity(fields.len() + 16);
+        if lounge_bjdata::write_json_value(fields, &lounge_bjdata::ReadOptions::default(), &mut out).is_some() {
+            return String::from_utf8(out).unwrap_or_default();
+        }
+        match lounge_bjdata::decode(fields) {
+            Ok(mut v) => {
+                crate::jdata::annotate(&mut v);
+                v.to_json_string()
+            }
+            Err(_) => "null".into(),
+        }
+    }
+}
+
+/// A body that holds array data stored apart (a blob reference): its members are not
+/// written from the bytes alone.
+fn holds_blob_refs(fields: &[u8]) -> bool {
+    let kind = crate::jdata::BLOB_REF.to_le_bytes();
+    fields.windows(kind.len()).any(|w| w == kind)
+}
+
+impl Database {
+    /// The winner of a document, member by member ([`DocMembers`]), when its fields take at
+    /// least `min` bytes stored and are of the kind this reads: None for smaller documents,
+    /// and for those holding array data stored apart (open those whole).
+    pub fn doc_members(&self, id: &str, o: &OpenOptions, min: usize) -> Result<Option<DocMembers>, Error> {
+        let r = self.store().read()?;
+        let info = load_info(&r, id)?.ok_or(Error::NotFound("missing"))?;
+        let rev = chosen_rev(&info, o)?;
+        let (found, _) = keytree::get_full_key_paths(&info.tree, &[(rev.pos, rev.id.clone())]);
+        let Some((_, path)) = found.into_iter().next() else {
+            return Err(Error::NotFound("missing"));
+        };
+        let RevValue::Leaf(leaf) = &path[0].1 else {
+            return Err(Error::NotFound("missing"));
+        };
+        let bytes = r
+            .get(BODIES, &body_key(&info.id, &rev))?
+            .ok_or(Error::NotFound("missing"))?;
+        let (fields, atts) = StoredBody::split(&bytes)?;
+        if fields.len() < min || holds_blob_refs(&fields) {
+            return Ok(None);
+        }
+        let Some(members) = lounge_bjdata::object_members(&fields, &lounge_bjdata::ReadOptions::default()) else {
+            return Ok(None);
+        };
+        // what is not a field, as open_doc gives it
+        let doc = Doc {
+            id: info.id.clone(),
+            revs: Revs {
+                start: rev.pos,
+                ids: path.iter().map(|(k, _)| k.clone()).collect(),
+            },
+            deleted: leaf.deleted,
+            body: Object::new(),
+            atts: atts.iter().map(StoredAtt::to_att).collect(),
+            times: Some(crate::DocTimes {
+                created: info.created,
+                modified: leaf.time,
+            }),
+        };
+        let meta = doc_json(&r, doc, &path, &info, o)?;
+        let (mut head, mut tail) = (Vec::new(), Vec::new());
+        for (k, v) in meta {
+            let pair = (k.to_string(), v.to_json_string());
+            if &*k == "_id" || &*k == "_rev" {
+                head.push(pair);
+            } else {
+                tail.push(pair);
+            }
+        }
+        Ok(Some(DocMembers {
+            head,
+            fields: std::sync::Arc::new(fields.into_owned()),
+            members,
+            tail,
+        }))
+    }
+}
+
 /// The closest stored ancestor of a replicated revision (`ids[1..]`), as a document.
 fn closest_ancestor(w: &dyn Write, doc: &Doc) -> Result<Option<Doc>, Error> {
     let Some(info) = load_info(w, &doc.id)? else {

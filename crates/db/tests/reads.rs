@@ -335,3 +335,76 @@ mod pending {
         }
     }
 }
+
+/// A document opened member by member reads back as the whole of it, byte for byte.
+#[test]
+fn documents_member_by_member() {
+    use lounge_db::DocMembers;
+    let db = Database::in_memory("t").unwrap();
+    let big = "x".repeat(70_000);
+    let body = serde_json::json!({
+        "_id": "d", "s": big, "n": 1, "f": 2.5, "neg": -3, "big": 12345678901234567890u64,
+        "list": [1, 2, 3, 4, 5, 6, 7, 8], "mixed": [1, "a", null, true, {"k": [1.5, 2.5]}],
+        "nested": {"a": {"b": {"c": "ünïcödé \u{1F600}"}}}, "empty": {}, "nil": null,
+        "_attachments": {"a.txt": {"content_type": "text/plain", "data": "aGVsbG8="}}
+    });
+    let d = lounge_db::Doc::from_json(body.into()).unwrap();
+    let rev = db
+        .update_docs(vec![d], UpdateOptions::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    // a conflict too
+    let c = lounge_db::Doc::from_json(
+        serde_json::json!({"_id": "d", "_rev": "1-00000000000000000000000000000000", "s": "other"}).into(),
+    )
+    .unwrap();
+    db.update_docs(
+        vec![c],
+        UpdateOptions {
+            new_edits: false,
+            all_or_nothing: false,
+        },
+    )
+    .unwrap();
+    for o in [
+        OpenOptions::default(),
+        OpenOptions {
+            conflicts: true,
+            local_seq: true,
+            ..Default::default()
+        },
+    ] {
+        let whole = lounge_jvalue::JValue::Object(db.open_doc("d", &o).unwrap()).to_json_string();
+        let m = db.doc_members("d", &o, 1024).unwrap().expect("large enough");
+        let mut parts: Vec<String> = Vec::new();
+        for (k, v) in &m.head {
+            parts.push(format!("{}:{v}", serde_json::to_string(k).unwrap()));
+        }
+        for (k, r) in &m.members {
+            parts.push(format!(
+                "{}:{}",
+                serde_json::to_string(k).unwrap(),
+                DocMembers::field_json(&m.fields[r.clone()])
+            ));
+        }
+        for (k, v) in &m.tail {
+            parts.push(format!("{}:{v}", serde_json::to_string(k).unwrap()));
+        }
+        let assembled = format!("{{{}}}", parts.join(","));
+        let a: serde_json::Value = serde_json::from_str(&assembled).unwrap();
+        let b: serde_json::Value = serde_json::from_str(&whole).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap(),
+            "same order"
+        );
+    }
+    // small documents are opened whole
+    assert!(db
+        .doc_members("d", &OpenOptions::default(), 10_000_000)
+        .unwrap()
+        .is_none());
+    let _ = rev;
+}

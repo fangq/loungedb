@@ -455,12 +455,19 @@ impl StoredBody {
     }
 
     pub fn decode(b: &[u8]) -> Result<StoredBody, Error> {
-        let bad = |e: String| Error::Corrupt(e);
-        let object = |bytes: &[u8]| match lounge_bjdata::decode(bytes) {
-            Ok(JValue::Object(o)) => Ok(o),
-            Ok(_) => Err(bad("a stored body that is not an object".into())),
-            Err(e) => Err(bad(e.to_string())),
+        let (fields, atts) = StoredBody::split(b)?;
+        let fields = match lounge_bjdata::decode(&fields) {
+            Ok(JValue::Object(o)) => o,
+            Ok(_) => return Err(Error::Corrupt("a stored body that is not an object".into())),
+            Err(e) => return Err(Error::Corrupt(e.to_string())),
         };
+        Ok(StoredBody { fields, atts })
+    }
+
+    /// The fields' BJData, not decoded (a compressed body decompressed), and the attachments.
+    pub fn split(b: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, Vec<StoredAtt>), Error> {
+        use std::borrow::Cow;
+        let bad = |e: String| Error::Corrupt(e);
         match b.first() {
             Some(v @ (3 | 5)) => {
                 let mut r = ByteReader { b, at: 1 };
@@ -473,16 +480,16 @@ impl StoredBody {
                 if plain.len() != n + 1 {
                     return Err(bad("a compressed body of the wrong size".into()));
                 }
-                StoredBody::decode(&plain)
+                let (fields, atts) = StoredBody::split(&plain)?;
+                Ok((Cow::Owned(fields.into_owned()), atts))
             }
-            Some(1) => Ok(StoredBody {
-                fields: object(&b[1..])?,
-                atts: Vec::new(),
-            }),
+            Some(1) => Ok((Cow::Borrowed(&b[1..]), Vec::new())),
             Some(v @ (2 | 4)) => {
                 let mut r = ByteReader { b, at: 1 };
                 let n = r.varint()? as usize;
-                let fields = object(r.bytes(n)?)?;
+                let start = r.at;
+                r.bytes(n)?;
+                let fields = &b[start..start + n];
                 let count = r.varint()?;
                 let mut atts = Vec::new();
                 for _ in 0..count {
@@ -519,7 +526,7 @@ impl StoredBody {
                 if r.at != b.len() {
                     return Err(bad("trailing bytes in a stored body".into()));
                 }
-                Ok(StoredBody { fields, atts })
+                Ok((Cow::Borrowed(fields), atts))
             }
             _ => Err(bad("unknown body version".into())),
         }

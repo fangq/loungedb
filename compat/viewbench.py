@@ -17,6 +17,10 @@ ts = [threading.Thread(target=load) for _ in range(4)]; [t.start() for t in ts];
 views = {
  "one field": "function(doc){ var d = doc['dataset_description.json']; if (d && d.Name) emit(d.Name, null); }",
  "whole doc (all _DataLink_)": "function(doc){ var n = 0; (function walk(v){ if (v && typeof v === 'object') { if (typeof v._DataLink_ === 'string') n++; for (var k in v) walk(v[k]); } })(doc); emit(doc._id, n); }",
+ # NeuroJSON's link index (pyjdata qq/view_links.js); the comment keeps it from being
+ # recognized, so it runs as JavaScript
+ "links, JavaScript": "// js\n" + open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../crates/views/src/view_links.js")).read(),
+ "links, _datalinks": "_datalinks",
 }
 for i, (name, m) in enumerate(views.items()):
     req(c, "PUT", f"/d/_design/v{i}", json.dumps({"views": {"v": {"map": m}}}).encode())

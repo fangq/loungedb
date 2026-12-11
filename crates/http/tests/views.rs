@@ -194,3 +194,56 @@ async fn map_failures() {
         .collect();
     assert_eq!(ids, ["a"]);
 }
+
+/// The built-in `_datalinks` map, and NeuroJSON's `view_links.js` recognized by its source,
+/// emit what that JavaScript emits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn datalinks_builtin_matches_the_javascript() {
+    let app = router(Couch::in_memory());
+    call(&app, "PUT", "/db", None).await;
+    let l = |f: &str, extra: &str| {
+        format!(
+            "https://neurojson.io/io/cas.cgi?action=get&db=d&doc=x&hash=sha256:{}{extra}&size=123&file={f}",
+            "ab".repeat(32)
+        )
+    };
+    let mut deep = json!({"_DataLink_": l("deep/a.nii.gz", "")});
+    for i in 0..12 {
+        deep = json!({ format!("l{i}"): deep });
+    }
+    let docs = json!({"docs": [
+        {"_id": "ds1",
+         "sub-01": {"anat": {"sub-01_T1w.nii.gz": {
+             "NIFTIData": {"_DataLink_": format!("{}:$.NIFTIData", l("sub-01/anat/sub-01_T1w.nii.gz", "&enc=_zlib.bnii"))},
+             "NIFTIExtension": {"_DataLink_": format!("{}:$.NIFTIExtension", l("sub-01/anat/sub-01_T1w.nii.gz", "&enc=_zlib.bnii"))}}}},
+         "10": {"_DataLink_": l("ten.tsv", "")},
+         "2": {"_DataLink_": l("two.tsv", "")},
+         "a.b": [{"_DataLink_": l("in/array.json", "")}, {"x": {"_DataLink_": l("in/array2.edf", "")}}],
+         "nolink": {"_DataLink_": "couch:other/ds1"},
+         "nosuffix": {"_DataLink_": "https://x.org/f?file=README"},
+         "plain": {"_DataLink_": "https://x.org/data/sub.mat"},
+         "deep": deep},
+        {"_id": "ds2", "x": {"_DataLink_": l("x.snirf", "")}, "y": [1, 2, {"z": {"_DataLink_": l("y.tsv.gz", "")}}]}
+    ]});
+    call(&app, "POST", "/db/_bulk_docs", Some(docs)).await;
+    let src = include_str!("../../views/src/view_links.js");
+    let ddoc = json!({"views": {
+        "builtin": {"map": "_datalinks"},
+        "recognized": {"map": src},
+        "javascript": {"map": format!("{src}\n// changed, so it runs as JavaScript")}
+    }});
+    let (st, v) = call(&app, "PUT", "/db/_design/q", Some(ddoc)).await;
+    assert_eq!(st, 201, "{v}");
+    let rows = |name: &'static str| {
+        let app = app.clone();
+        async move {
+            let (st, v) = call(&app, "GET", &format!("/db/_design/q/_view/{name}"), None).await;
+            assert_eq!(st, 200, "{v}");
+            v["rows"].clone()
+        }
+    };
+    let js = rows("javascript").await;
+    assert!(js.as_array().unwrap().len() >= 7, "{js}");
+    assert_eq!(rows("builtin").await, js);
+    assert_eq!(rows("recognized").await, js);
+}

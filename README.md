@@ -23,6 +23,7 @@
 - [Getting started](#getting-started)
 - [Storing and reading N-D arrays](#storing-and-reading-n-d-arrays)
 - [Access levels](#access-levels)
+- [Indexing `_DataLink_` URLs](#indexing-_datalink_-urls)
 - [Searching views](#searching-views)
 - [Document times](#document-times)
 - [Folders](#folders)
@@ -147,8 +148,13 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Fast view builds over large documents**: map functions run on several threads (up to
   8, or `LOUNGEDB_VIEW_THREADS`, shared by all view updates at once, and fewer for small
   updates). A large document's members are parsed only when a map
-  reads them. Over 2.67 GB of OpenNeuro digests a one-field view builds in 1.2 s, against
-  31 s before and 27 s in CouchDB ([measurements](docs/performance.md#building-views-over-large-documents)).
+  reads them, as JSON written straight from the stored bytes. Over 2.67 GB of OpenNeuro
+  digests a one-field view builds in 0.4-1.2 s, against 31 s before and 27 s in CouchDB
+  ([measurements](docs/performance.md#building-views-over-large-documents)).
+- **Built-in `_DataLink_` index**: a view with `"map": "_datalinks"` (or the unchanged
+  source of pyjdata's `qq/view_links.js`) indexes every `_DataLink_` URL of a document in
+  Rust, with the same rows as the JavaScript; 1.2 million links build in 10.9 s against
+  18.7 s.
 - **Group commit**: concurrent writers share one transaction and one disk sync, as
   `couch_db_updater` gathers the updates waiting for it.
 - **Access levels**: public read-only, listed readers, members, or admins only, set with
@@ -319,6 +325,23 @@ write gets 401 (anonymous) or 403, as a CouchDB validation function would answer
 still write `_local` documents, where replicators keep their checkpoints, so a public
 database can be replicated from by anyone. Design documents, as in CouchDB, need a database
 admin. The `_users` database keeps its own rules.
+
+## Indexing `_DataLink_` URLs
+
+NeuroJSON's link index (pyjdata's `qq/view_links.js`) walks each document for `_DataLink_`
+URLs. LoungeDB runs it in Rust when a view's map is `"_datalinks"` or that function's
+source, unchanged, so a design document written for CouchDB keeps working on both:
+
+```sh
+curl -X PUT http://adm:pass@127.0.0.1:5984/openneuro/_design/qq \
+     -d '{"views": {"links": {"map": "_datalinks"}}}'
+curl 'http://adm:pass@127.0.0.1:5984/openneuro/_design/qq/_view/links?startkey=["ds000001"]&endkey=["ds000001",{}]'
+```
+
+Each URL (once per document, ignoring a `:$` path after it) gives a row
+`[doc id, file suffix, size]` -> `{path, url, file, suffix, ref, algo, hash}`, in the order
+and with the values the JavaScript gives. Reduces, queries and view `_find` work as on any
+view.
 
 ## Searching views
 
