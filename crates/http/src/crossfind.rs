@@ -4,7 +4,8 @@
 //! `dbs` lists names and patterns (`*` any run of characters, `?` one); none means every
 //! database. A database matched only by a pattern is passed over when the request may not
 //! read it, or (with `view`) when it has no such view; one named outright is an error then.
-//! Databases whose names begin with `_` are only searched when named.
+//! Databases whose names begin with `_`, and snapshot companions (`{db}$snapshots`), are only
+//! searched when named.
 //!
 //! Without `sort`, databases are searched in name order and a page is filled from the first
 //! with matches on; its `bookmark` says where the next page starts. With `sort`, every
@@ -72,7 +73,11 @@ fn databases(couch: &Couch, dbs: Option<&JValue>) -> Result<Vec<(String, bool)>,
     let mut out: Vec<(String, bool)> = Vec::new();
     for name in all {
         let named = patterns.contains(&name);
-        let matched = named || (!name.starts_with('_') && patterns.iter().any(|p| glob(p, &name)));
+        // system databases and snapshot companions only when named
+        let matched = named
+            || (!name.starts_with('_')
+                && !crate::snapshot::is_companion(&name)
+                && patterns.iter().any(|p| glob(p, &name)));
         if matched {
             out.push((name, named));
         }

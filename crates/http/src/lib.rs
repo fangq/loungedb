@@ -26,6 +26,7 @@ mod reshard;
 mod shardmap;
 mod sizes;
 mod smoosh;
+mod snapshot;
 mod stats;
 mod tree;
 mod updates;

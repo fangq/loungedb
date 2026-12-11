@@ -417,11 +417,16 @@ pub fn raw_req(couch: &Couch, h: &DbHandle, id: &str, steps: &[&str], req: &Req)
         return Err(ApiError::method_not_allowed("GET,HEAD"));
     }
     let index = file_index(h, id)?;
+    serve_index(couch, h.db.name(), id, &index, steps, req)
+}
+
+/// A file (or a folder's list) of an index: a document's, or a snapshot's.
+pub fn serve_index(couch: &Couch, db: &str, id: &str, index: &FileIndex, steps: &[&str], req: &Req) -> ApiResult {
     let folder = steps.is_empty() || steps.last().is_some_and(|l| l.is_empty());
     let path: Vec<&str> = steps.iter().copied().filter(|x| !x.is_empty()).collect();
     let path = path.join("/");
     if folder {
-        return list(couch, h, id, &index, &path, req);
+        return list(couch, db, id, index, &path, req);
     }
     let e = index
         .get(&path)
@@ -448,7 +453,7 @@ pub fn raw_req(couch: &Couch, h: &DbHandle, id: &str, steps: &[&str], req: &Req)
     };
     match found {
         Some((p, tag)) => serve_file(req, &p, &tag, Some(&filename)),
-        None if enc.is_none() => match fallback(couch, h.db.name(), id, &path, e) {
+        None if enc.is_none() => match fallback(couch, db, id, &path, e) {
             Some(url) => redirect(&url),
             None => Err(ApiError::not_found(format!("{path} ({}) is not stored here", e.hash()))),
         },
@@ -460,7 +465,7 @@ pub fn raw_req(couch: &Couch, h: &DbHandle, id: &str, steps: &[&str], req: &Req)
 }
 
 /// The files under a folder of the dataset (`path` empty: all of them).
-fn list(couch: &Couch, h: &DbHandle, id: &str, index: &FileIndex, path: &str, req: &Req) -> ApiResult {
+fn list(couch: &Couch, db: &str, id: &str, index: &FileIndex, path: &str, req: &Req) -> ApiResult {
     let prefix = if path.is_empty() {
         String::new()
     } else {
@@ -501,7 +506,7 @@ fn list(couch: &Couch, h: &DbHandle, id: &str, index: &FileIndex, path: &str, re
     Ok(req.reply(
         200,
         &obj(vec![
-            ("db", s(h.db.name())),
+            ("db", s(db)),
             ("id", s(id)),
             ("path", s(&prefix)),
             ("files", JValue::UInt(n)),

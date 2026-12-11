@@ -148,6 +148,10 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_access"] => crate::levels::db_access(couch, &h, &req),
                 ["_sizes"] => crate::sizes::db_sizes(&h, &req),
                 [id, "_raw", steps @ ..] if !id.starts_with('_') => crate::raw::raw_req(couch, &h, id, steps, &req),
+                [id, "_snapshot"] if !id.starts_with('_') => crate::snapshot::create(couch, &h, id, &req),
+                [id, "_snapshots", rest @ ..] if !id.starts_with('_') => {
+                    crate::snapshot::snapshots_req(couch, &h, id, rest, &req)
+                }
                 ["_tree", steps @ ..] => crate::tree::tree_req(couch, &h, steps, &req),
                 ["_revs_limit"] => revs_limit(&h, &req),
                 ["_ensure_full_commit"] => only(&req, &[Method::POST], || {

@@ -238,6 +238,16 @@ pub fn update(
     docs: Vec<Doc>,
     opts: UpdateOptions,
 ) -> Result<Vec<Result<Rev, lounge_db::Error>>, ApiError> {
+    // snapshots do not change: a server admin may withdraw one, or replicate them to a mirror
+    if crate::snapshot::is_companion(h.db.name())
+        && !(req.user.is_admin() && (!opts.new_edits || docs.iter().all(|d| d.deleted)))
+    {
+        return Err(ApiError::new(
+            403,
+            "forbidden",
+            "Snapshots do not change: make a new one with POST /{db}/{doc}/_snapshot.",
+        ));
+    }
     if !couch.usage.enabled() {
         return update_inner(couch, h, req, docs, opts);
     }

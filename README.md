@@ -27,6 +27,7 @@
 - [Document times](#document-times)
 - [Folders](#folders)
 - [Original files](#original-files)
+- [Snapshots](#snapshots)
 - [Document sizes](#document-sizes)
 - [Usage counts](#usage-counts)
 - [Configuration](#configuration)
@@ -159,6 +160,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Original files from a content store**: a dataset digest's `_DataLink_`s and `manifest.tsv`
   index its files by content hash. `/{db}/{doc}/_raw/<path>` serves them from a store
   outside the database, or redirects to where they live ([Original files](#original-files)).
+- **Snapshots for citation (DOIs)**: `POST /{db}/{doc}/_snapshot` freezes a digest and its
+  file list, with an identifier anyone can check with `sha256sum`
+  ([Snapshots](#snapshots)).
 - **Document sizes**: `/{db}/{doc}/_size` gives a document's body, attachments and array data,
   as data and as stored; `sizes=true` on listings; `/{db}/_sizes` lists the largest
   ([Document sizes](#document-sizes)).
@@ -549,6 +553,56 @@ curl "$H/io/cas.cgi?db=openneuro&doc=ds000001&hash=...&file=..."   # the links a
 - **Usage counts:** downloads are counted (`raw_reads`, `raw_read_bytes`, and
   `raw_redirects` for ones sent elsewhere) per database and per file.
 - **The index** is cached per document revision, so a new revision is indexed again.
+
+## Snapshots
+
+A DOI must point at something that never changes. CouchDB keeps no old revisions: compaction
+drops them. A snapshot freezes a document together with the list of every file it describes,
+by content hash:
+
+```sh
+curl -X POST "$H/openneuro/ds000001/_snapshot" -d '{"version": "1.0.2", "note": "OpenNeuro 1.0.2"}'
+# {"ok":true,"doc":"ds000001","version":"1.0.2",
+#  "snapshot":"sha256:6f1c…","source_rev":"7-…","created":"2026-12-11T…","files":133,"bytes":2416199965}
+
+curl "$H/openneuro/ds000001/_snapshots"                     # the versions
+curl "$H/openneuro/ds000001/_snapshots/1.0.2"               # the document, byte for byte as it was
+curl "$H/openneuro/ds000001/_snapshots/1.0.2/files.tsv"     # path, size, hashes, encodings
+curl "$H/openneuro/ds000001/_snapshots/1.0.2/SHA256SUMS"
+curl "$H/openneuro/ds000001/_snapshots/1.0.2/_raw/sub-01/anat/sub-01_T1w.nii.gz"   # a file as listed then
+curl "$H/openneuro/ds000001/_snapshots/1.0.2/_verify?deep=true"
+```
+
+- **What is frozen.** A snapshot is a document `ds000001@1.0.2` in the companion database
+  `openneuro$snapshots`, with three attachments:
+  - `digest.json`: the document's exact bytes;
+  - `files.tsv`: one line per file, sorted by path, giving the path, size, the original's
+    hashes (`md5:…,sha256:…`) and the encodings with their own hashes
+    (`_zlib.bnii=sha256:…`);
+  - `SHA256SUMS`: the checksums of those two files.
+- **The identifier** is the SHA-256 of `SHA256SUMS`. It fixes the document's bytes and,
+  through `files.tsv`, every file's. Checking it needs nothing from LoungeDB:
+  `sha256sum -c SHA256SUMS && sha256sum SHA256SUMS`.
+- **The original's hash is required.** Every listed file must have one, from a link's
+  `hash` or a `manifest.tsv` line. Otherwise the snapshot is refused, since a file without
+  one could not be cited.
+- **Snapshots never change.**
+  - The companion database takes no edits over HTTP, even from admins.
+  - A server admin may withdraw a snapshot (`DELETE …/_snapshots/1.0.2`), or replicate the
+    companion database to a mirror.
+  - Its access is admins-only by default. Readers of `openneuro` read snapshots through
+    `/openneuro/{doc}/_snapshots/…`.
+- **Making a snapshot** takes a database admin.
+- **Checking a snapshot.** `_verify` reports:
+  - whether the snapshot is intact;
+  - which files are in the store with the right size, and with `deep=true` the right
+    hashes, which means reading them;
+  - which files the store doesn't hold.
+
+  Files the store doesn't hold are listed with their hashes, so a downloader can check
+  copies fetched elsewhere.
+- **Cross-database search** leaves snapshot companions out of patterns, unless they are
+  named.
 
 ## Document sizes
 

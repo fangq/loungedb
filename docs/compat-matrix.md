@@ -144,6 +144,7 @@ encoded.
 | Folders of attachments: `/{db}/{doc}/_files/...` listings, `atts_under`, folder move (atomic, no data copied) and delete in one revision, folder usage (LoungeDB) | – | done | not in CouchDB |
 | Document sizes: `/{db}/{doc}/_size` (body, attachments, arrays, revisions; `json=true`), `sizes=true` on `_all_docs`/`_tree`/`_find`, `/{db}/_sizes?top=` (LoungeDB) | – | done | not in CouchDB |
 | Original files: `_DataLink_`/`manifest.tsv` file index, `/{db}/{doc}/_raw/...` from an external content store (ranges, ETags) or redirected, `/_cas/...`, `/io/cas.cgi` (LoungeDB) | – | done | not in CouchDB |
+| Snapshots: `POST /{db}/{doc}/_snapshot`, `{db}$snapshots` (immutable), `digest.json` + `files.tsv` + `SHA256SUMS` with a checkable identifier, `_snapshots/{v}/_raw`, `_verify` (LoungeDB) | – | done | not in CouchDB |
 | `[chttpd_auth] authentication_db` (any database, changed at runtime), `_design/_auth` made as CouchDB makes it | 6 | done | |
 | Admins added at runtime under `/_node/../_config/admins` (hashed) | 6 | done | |
 | `[chttpd_auth_lockout]`, `[couch_httpd_auth] password_regexp` | 6 | done | |
