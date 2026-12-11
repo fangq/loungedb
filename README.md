@@ -26,6 +26,7 @@
 - [Searching views](#searching-views)
 - [Document times](#document-times)
 - [Folders](#folders)
+- [Original files](#original-files)
 - [Document sizes](#document-sizes)
 - [Usage counts](#usage-counts)
 - [Configuration](#configuration)
@@ -155,6 +156,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Folders**: ids as paths (`study1/sub-01/T1w`), addressed as `/{db}/_tree/study1/sub-01/T1w`,
   listed folder by folder with document counts, filtered by folder in `_find`, `_changes` and
   `_all_docs`, and moved or deleted whole ([Folders](#folders)).
+- **Original files from a content store**: a dataset digest's `_DataLink_`s and `manifest.tsv`
+  index its files by content hash. `/{db}/{doc}/_raw/<path>` serves them from a store
+  outside the database, or redirects to where they live ([Original files](#original-files)).
 - **Document sizes**: `/{db}/{doc}/_size` gives a document's body, attachments and array data,
   as data and as stored; `sizes=true` on listings; `/{db}/_sizes` lists the largest
   ([Document sizes](#document-sizes)).
@@ -493,6 +497,58 @@ list of attachments, so uploads slow down as the list grows (about 0.6 ms each a
 attachments, 2.4 ms at 3,000). Uploads to one document can't run in parallel: each needs the
 latest revision. A multipart `PUT` stores many files in one revision. Large or concurrently
 written collections are better as one document per file, in the document folders above.
+
+## Original files
+
+A dataset digest (NeuroJSON's conversion of a folder of files into one JSON document) keeps
+metadata inline and points to each data file with a `_DataLink_`:
+
+```
+https://neurojson.io/io/cas.cgi?action=get&db=<db>&doc=<ds>
+   &hash=<algo>:<hex>                      the original file's content hash: its identity
+   [&ehash=<algo>:<hex>&enc=_zlib.bnii]    a derived encoding (JData), and its own hash
+   &size=<bytes>&file=<path>[:$.<key>]     its path in the dataset (last)
+```
+
+A digest may also carry its full file list as an attachment, `manifest.tsv`, with one
+`<algo>:<hex> TAB <size> TAB <path>` line per file. That covers files that have no link, such
+as tables converted inline.
+
+LoungeDB indexes these per document and serves the files from a content-addressed store
+outside the database. The store is read, never written, and nothing is copied into the
+database:
+
+```ini
+[loungedb]
+cas = sha256:/data/store/objects, md5:/data/cas-md5/objects   ; <root>/<h0:2>/<h2:4>/<hex>
+[raw_fallback]
+openneuro = https://s3.amazonaws.com/openneuro.org/{doc}/{file}   ; or [loungedb] raw_fallback
+```
+
+```sh
+curl "$H/openneuro/ds000001/_raw/sub-01/anat/sub-01_T1w.nii.gz"              # the original file
+curl "$H/openneuro/ds000001/_raw/sub-01/anat/sub-01_T1w.nii.gz?enc=_zlib.bnii" # its JData encoding
+curl -r 0-351 "$H/openneuro/ds000001/_raw/sub-01/anat/sub-01_T1w.nii.gz"     # a byte range
+curl "$H/openneuro/ds000001/_raw/sub-01/?local=true"   # files under a folder: path, hashes, size, encodings, stored here?
+curl "$H/_cas/sha256:<hex>"                            # by hash (server admins, or [loungedb] cas_public = true)
+curl "$H/io/cas.cgi?db=openneuro&doc=ds000001&hash=...&file=..."   # the links as written
+```
+
+- **Original files** are looked up under every hash known for them: the manifest's (MD5 in
+  git-annex mirrors) and the link's. When the store has none of them, the request is
+  redirected to `raw_fallback`, a template with `{db}`, `{doc}`, `{file}` and `{hash}`.
+- **Encodings** are looked up under their own hash (`ehash`), or as `<hash><enc>` for links
+  written before `ehash` existed. In those older links `hash` names the encoding, so it is
+  not taken as the original's hash.
+- **Who can read them:** files follow the database's access. `/io/cas.cgi` with `db` and
+  `doc` serves an object if the request may read that document and the document lists the
+  object. By hash alone, it serves only server admins, unless the store is public.
+- **How they're served:** responses support byte ranges, conditional GETs on the
+  content-hash ETag, and `Cache-Control: immutable`, with the file's name in
+  `Content-Disposition`.
+- **Usage counts:** downloads are counted (`raw_reads`, `raw_read_bytes`, and
+  `raw_redirects` for ones sent elsewhere) per database and per file.
+- **The index** is cached per document revision, so a new revision is indexed again.
 
 ## Document sizes
 

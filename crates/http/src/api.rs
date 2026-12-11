@@ -67,6 +67,9 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         ["_dbs_info"] => crate::node::dbs_info(couch, &req),
         ["_access"] => crate::levels::server_access(couch, &req),
         ["_find"] => crate::crossfind::cross_find(couch, &req),
+        ["_cas", spec] => crate::raw::cas_req(couch, &req, Some(spec)),
+        // the address NeuroJSON's digests link (`/io/cas.cgi?action=get&hash=...`)
+        ["io", "cas.cgi"] => crate::raw::cas_req(couch, &req, None),
         ["_active_tasks"] | ["_scheduler", ..] => crate::replicate::scheduler(couch, &path, &req),
         ["_all_dbs"] => only(&req, &[Method::GET], || {
             access::check_server_admin(&req)?;
@@ -74,7 +77,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
             Ok(json(200, &JValue::Array(names.into_iter().map(s).collect())))
         }),
         // the global endpoints have nothing under them
-        ["_all_dbs" | "_dbs_info" | "_uuids" | "_up" | "_membership" | "_session" | "_replicate" | "_access" | "_find", _, ..] => {
+        ["_all_dbs" | "_dbs_info" | "_uuids" | "_up" | "_membership" | "_session" | "_replicate" | "_access" | "_find", _, ..] | ["_cas", _, _, ..] => {
             Err(ApiError::not_found("missing"))
         }
         [first, ..] if first.starts_with('_') && validate_db_name(first).is_err() => {
@@ -144,6 +147,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_security"] => security(couch, &h, &req),
                 ["_access"] => crate::levels::db_access(couch, &h, &req),
                 ["_sizes"] => crate::sizes::db_sizes(&h, &req),
+                [id, "_raw", steps @ ..] if !id.starts_with('_') => crate::raw::raw_req(couch, &h, id, steps, &req),
                 ["_tree", steps @ ..] => crate::tree::tree_req(couch, &h, steps, &req),
                 ["_revs_limit"] => revs_limit(&h, &req),
                 ["_ensure_full_commit"] => only(&req, &[Method::POST], || {

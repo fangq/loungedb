@@ -28,7 +28,7 @@ lounge-mango = { path = "crates/mango" }
 lounge-changes = { path = "crates/changes" }
 lounge-fabric = { path = "crates/fabric" }
 lounge-http = { path = "crates/http" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 axum = "0.8"
 indexmap = "2"
 serde = "1"

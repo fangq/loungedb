@@ -283,6 +283,8 @@ pub struct Seen {
 
 enum What {
     DocRead(String),
+    /// An original file of a digest (`_raw`), by its path.
+    RawRead(String, String),
     AttRead(String, String),
     AttWrite(String, String),
     Region(String),
@@ -331,6 +333,14 @@ pub fn seen(req: &crate::util::Req) -> Option<Seen> {
             What::DocRead(id)
         }
         ["_tree", ..] => return None,
+        [id, "_raw", steps @ .., last] if get && !id.starts_with('_') && !last.is_empty() => {
+            let mut path = steps.join("/");
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(last);
+            What::RawRead(id.to_string(), path)
+        }
         ["_all_docs" | "_design_docs", ..] => What::Query("all_docs_queries"),
         ["_find"] => What::Query("find_queries"),
         ["_changes"] => What::Query("changes_requests"),
@@ -367,7 +377,8 @@ pub fn seen(req: &crate::util::Req) -> Option<Seen> {
 impl Seen {
     /// Counts the request, answered with `status` and `len` bytes (when known).
     pub fn record(self, u: &Usage, status: u16, len: Option<u64>) {
-        if !(200..300).contains(&status) && status != 304 {
+        let redirected = status == 302 && matches!(self.what, What::RawRead(..));
+        if !(200..300).contains(&status) && status != 304 && !redirected {
             return;
         }
         let db = self.db.as_str();
@@ -388,6 +399,18 @@ impl Seen {
                     rep("read_bytes", "replicated_read_bytes"),
                     bytes,
                 );
+            }
+            What::RawRead(id, path) if redirected => {
+                // fetched from elsewhere: counted, its bytes unknown here
+                u.add(db, Scope::Db, rep("raw_redirects", "replicated_raw_redirects"), 1);
+                u.add(db, Scope::Att(id, path), "raw_redirects", 1);
+            }
+            What::RawRead(id, path) => {
+                let bytes = if status == 304 { 0 } else { len.unwrap_or(0) };
+                u.add(db, Scope::Db, "raw_reads", 1);
+                u.add(db, Scope::Db, "raw_read_bytes", bytes);
+                u.add(db, Scope::Att(id, path), "raw_reads", 1);
+                u.add(db, Scope::Att(id, path), "raw_read_bytes", bytes);
             }
             What::AttWrite(id, name) => {
                 u.add(db, Scope::Db, "att_writes", 1);
