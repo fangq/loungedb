@@ -155,3 +155,42 @@ async fn staleness_info_and_errors() {
     assert_eq!(v["rows"][0]["key"], -100);
     assert_eq!(call(&app, "POST", "/db/_view_cleanup", Some(json!({}))).await.0, 202);
 }
+
+/// A map function that runs out of time on a document fails the query (500), as in
+/// CouchDB; one that throws leaves the document out; the next query, after the document is
+/// gone, builds the view in a new context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn map_failures() {
+    let app = router(Couch::in_memory());
+    call(&app, "PUT", "/db", None).await;
+    let docs =
+        json!({"docs": [{"_id": "a", "n": 1}, {"_id": "b", "n": 2, "spin": true}, {"_id": "c", "n": 3, "bad": true}]});
+    call(&app, "POST", "/db/_bulk_docs", Some(docs)).await;
+    let map = "function(doc){ if (doc.spin) { while (true) {} } if (doc.bad) { throw 'no'; } emit(doc.n, null); }";
+    call(
+        &app,
+        "PUT",
+        "/db/_design/d",
+        Some(json!({"views": {"v": {"map": map}}})),
+    )
+    .await;
+    let (st, v) = call(&app, "GET", "/db/_design/d/_view/v", None).await;
+    assert_eq!(st, 500, "{v}");
+    let (_, b) = call(&app, "GET", "/db/b", None).await;
+    call(
+        &app,
+        "DELETE",
+        &format!("/db/b?rev={}", b["_rev"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    let (st, v) = call(&app, "GET", "/db/_design/d/_view/v", None).await;
+    assert_eq!(st, 200, "{v}");
+    let ids: Vec<&str> = v["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["a"]);
+}

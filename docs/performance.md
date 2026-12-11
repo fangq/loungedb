@@ -292,6 +292,41 @@ client's parse (serde_json to `Value`, lounge-bjdata to `JValue`), median.
 - Floats with 3 decimals are 7-8 bytes as text and 8 as float64: BJData lists of them are
   larger, but parse 2.6 times faster.
 
+### Large documents: the OpenNeuro digests (2026-12-10)
+
+`compat/bigdocs.py` loads the 1,221 OpenNeuro dataset digests produced by NeuroJSON's
+converter into CouchDB 3.5.3 and into LoungeDB. That's 2.67 GB of JSON: median 0.69 MB, 92
+documents over 8 MB, the largest 35 MB. Both servers had `max_document_size` raised to
+64 MiB and ran in the same image on the same 8 CPUs, with the client on the host.
+
+| test | CouchDB 3.5.3 | LoungeDB |
+|---|---:|---:|
+| load all, 4 clients (warm file cache) | 15.1 s (177 MB/s) | 12.5 s (214 MB/s) |
+| GET a whole document: 10 KB / 700 KB / 3 MB | 0.45 / 2.2 / 10.6 ms | 0.17 / 1.7 / 4.7 ms |
+| GET a whole document: 8 / 17 / 35 MB | 33 / 57 / 127 ms | 26 / 41 / 45 ms |
+| one member of the 35 MB document | 31 ms (`_find` with `fields`) | 4.0 ms (`_jpath`) |
+| GET, change and PUT the 35 MB document | 684 ms | 519 ms |
+| build a JS view over every document | 27.3 s | 31.3 s |
+| `_find` over every document, no index, `fields: ["_id"]` | 2.0 s | 0.63 s |
+| small-document GETs, 8 clients | 14.8k/s, p99 0.9 ms | 19.3k/s, p99 2.1 ms |
+| the same, beside 4 clients reading the 35 MB one | 6.9k/s, p99 8.0 ms (16 big/s) | 8.7k/s, p99 8.7 ms (61 big/s) |
+| disk after loading | 417 MB | 213 MB |
+
+- **Large documents do cost.** Whole reads and writes take time in proportion to size on
+  both servers. While big documents are being read, small reads run at about half speed and
+  their p99 latency reaches 8–9 ms. Partial reads avoid most of this: `_jpath`, `fields`,
+  and views or `_find` matched against the stored bytes.
+- **The view built with JavaScript takes about as long on both servers.** It runs every
+  document through the map function: 2.67 GB of JSON parsed by QuickJS in LoungeDB, by
+  SpiderMonkey in CouchDB.
+- **Two fixes came from this run.**
+  - QuickJS's 64 MiB limit failed on the 35 MB digest, and that one failure stopped the whole
+    view. Now the limit grows with the document, up to 2 GiB. A map function that still runs
+    out of memory or time fails the query, as it does in CouchDB; one that throws leaves its
+    document out.
+  - A `_find` scan with `fields` decoded every matching document in full, which took
+    8.9 s. It now reads the fields from the stored bytes.
+
 ### Usage counting
 
 What usage counting costs (`examples/usagecost.rs`). The same requests went to two servers

@@ -489,7 +489,14 @@ impl ViewIndex {
     }
 
     /// What a document emits in each view.
-    fn emit(&self, js: Option<&(Js, Vec<Option<lounge_js::FnId>>)>, doc_v: &JValue) -> Result<Emitted, Error> {
+    /// What a document emits in each view. A map function that throws leaves the document out
+    /// of its view; one that runs out of time or memory fails the update.
+    fn emit(
+        &self,
+        js: Option<&(Js, Vec<Option<lounge_js::FnId>>)>,
+        id: &str,
+        doc_v: &JValue,
+    ) -> Result<Emitted, Error> {
         let JValue::Object(doc) = doc_v else {
             return Ok(vec![Vec::new(); self.views.len()]);
         };
@@ -509,11 +516,23 @@ impl ViewIndex {
         }
         if let (Some((js, ids)), false) = (js, js_views.is_empty()) {
             let text = doc_v.to_json_string();
+            // room for the parsed document: a large one needs more than the default
+            js.ensure_memory(text.len().saturating_mul(24));
             let fns: Vec<lounge_js::FnId> = js_views.iter().map(|&i| ids[i].expect("compiled")).collect();
-            for (i, r) in js_views.iter().zip(js.map(&fns, &text)?) {
-                // a function that throws leaves the document out of its view
-                if let Ok(rows) = r {
-                    out[*i] = rows.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+            match js.map(&fns, &text) {
+                Ok(results) => {
+                    for (i, r) in js_views.iter().zip(results) {
+                        // a function that throws leaves the document out of its view
+                        if let Ok(rows) = r {
+                            out[*i] = rows.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+                        }
+                    }
+                }
+                // out of time or memory: the query fails, as CouchDB's does (an exception
+                // only leaves the document out, above); the context is not used again
+                Err(e) => {
+                    eprintln!("view {}: the map functions failed on document {id}: {e}", self.ddoc_id);
+                    return Err(e.into());
                 }
             }
         }
@@ -641,7 +660,7 @@ impl ViewIndex {
                     db.raw_fields(&id)?.map(|raw| self.emit_fields(&id, &raw))
                 } else {
                     match opened.next().expect("one per document not skipped") {
-                        Ok(doc) => Some(self.emit(js.as_ref(), &JValue::Object(doc))?),
+                        Ok(doc) => Some(self.emit(js.as_ref(), &id, &JValue::Object(doc))?),
                         Err(lounge_db::Error::NotFound(_)) => None,
                         Err(e) => return Err(e.into()),
                     }

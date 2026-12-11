@@ -202,7 +202,12 @@ pub struct Js {
     deadline: Arc<AtomicU64>,
     epoch: Instant,
     timeout: Duration,
+    /// The runtime's memory limit now.
+    memory_limit: std::cell::Cell<usize>,
 }
+
+/// The most memory a context is given for a large document (2 GiB).
+pub const MAX_MEMORY: usize = 2 << 30;
 
 impl Js {
     /// A context with a memory limit (bytes) and a time limit per call.
@@ -223,6 +228,7 @@ impl Js {
             deadline,
             epoch,
             timeout,
+            memory_limit: std::cell::Cell::new(memory_limit),
         };
         // sloppy mode, as CouchDB's query server runs functions (strict is rquickjs's default)
         js.run(|ctx| {
@@ -237,6 +243,16 @@ impl Js {
             ctx.eval_with_options::<(), _>(RENDER_GLUE, sloppy())
         })?;
         Ok(js)
+    }
+
+    /// Raises the memory limit to at least `bytes` (at most [`MAX_MEMORY`]): room for a large
+    /// document.
+    pub fn ensure_memory(&self, bytes: usize) {
+        let want = bytes.min(MAX_MEMORY);
+        if want > self.memory_limit.get() {
+            self._rt.set_memory_limit(want);
+            self.memory_limit.set(want);
+        }
     }
 
     /// With CouchDB's defaults: 64 MiB, 5 s per call (`[query_server_config] os_process_timeout`).

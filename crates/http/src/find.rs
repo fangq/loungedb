@@ -862,28 +862,50 @@ fn project(doc: &Object, fields: &[String]) -> Object {
     let mut out = Object::new();
     for f in fields {
         let path = lounge_mango::split_field(f);
-        let whole = JValue::Object(doc.clone());
-        let Some(v) = lounge_mango::get(&whole, &path).cloned() else {
+        // the first step in the document, the rest in its value (no copy of the document)
+        let Some((first, rest)) = path.split_first() else {
             continue;
         };
-        // rebuild the nesting
-        let mut cur = &mut out;
-        for (i, p) in path.iter().enumerate() {
-            if i + 1 == path.len() {
-                cur.insert(p.as_str().into(), v.clone());
-            } else {
-                let next = cur
-                    .entry(p.as_str().into())
-                    .or_insert_with(|| JValue::Object(Object::new()));
-                if !matches!(next, JValue::Object(_)) {
-                    *next = JValue::Object(Object::new());
-                }
-                let JValue::Object(n) = next else { unreachable!() };
-                cur = n;
-            }
-        }
+        let Some(v) = doc
+            .get(first.as_str())
+            .and_then(|x| lounge_mango::get(x, rest))
+            .cloned()
+        else {
+            continue;
+        };
+        put_nested(&mut out, &path, v);
     }
     out
+}
+
+/// Puts `v` at `path` in `out`, making the objects on the way.
+fn put_nested(out: &mut Object, path: &[String], v: JValue) {
+    let mut cur = out;
+    for (i, p) in path.iter().enumerate() {
+        if i + 1 == path.len() {
+            cur.insert(p.as_str().into(), v);
+            return;
+        }
+        let next = cur
+            .entry(p.as_str().into())
+            .or_insert_with(|| JValue::Object(Object::new()));
+        if !matches!(next, JValue::Object(_)) {
+            *next = JValue::Object(Object::new());
+        }
+        let JValue::Object(n) = next else { unreachable!() };
+        cur = n;
+    }
+}
+
+/// A value read from the stored bytes that renders as it is: no N-D arrays or array data
+/// stored apart (those render as JData, which reading the document does).
+fn renders_as_is(v: &JValue) -> bool {
+    match v {
+        JValue::NdArray(_) | JValue::Ext { .. } => false,
+        JValue::Array(a) => a.iter().all(renders_as_is),
+        JValue::Object(o) => o.values().all(renders_as_is),
+        _ => true,
+    }
 }
 
 /// `mango_idx_view:covers/2`: the fields asked for and selected on are all in the index (or
@@ -1058,6 +1080,21 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
             // the stored fields are matched as they are; only matches are rendered
             let mut hits: Vec<(String, Option<Rev>)> = Vec::new();
             let ro = lounge_bjdata::ReadOptions::default();
+            // with `fields`, the matches' fields are read from the stored bytes too, rather
+            // than rendering each whole document to keep a few of its fields (a field that
+            // holds array data, or a step that may index an array, is rendered as before)
+            let raw_paths: Option<Vec<Vec<String>>> = f
+                .fields
+                .as_ref()
+                .filter(|fs| !fs.is_empty())
+                .map(|fs| fs.iter().map(|x| lounge_mango::split_field(x)).collect::<Vec<_>>())
+                .filter(|ps: &Vec<Vec<String>>| {
+                    ps.iter().all(|p| {
+                        !p.is_empty() && p.iter().all(|s| s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()))
+                    })
+                });
+            // (position among the hits, the projected document)
+            let mut projected: Vec<(usize, Object)> = Vec::new();
             h.db.scan_docs_raw(
                 first.as_deref(),
                 last.as_ref().map(|(e, inc)| (e.as_str(), *inc)),
@@ -1087,12 +1124,38 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                     if !f.selector.matches_with(&mut lookup) {
                         return true;
                     }
+                    if let Some(paths) = &raw_paths {
+                        let mut out = Object::new();
+                        let mut ok = true;
+                        for p in paths {
+                            if let Some(v) = lookup(p) {
+                                ok &= renders_as_is(&v);
+                                put_nested(&mut out, p, v);
+                            }
+                        }
+                        if ok {
+                            projected.push((hits.len(), out));
+                        }
+                    }
                     hits.push((id.to_string(), None));
                     (hits.len() as u64) < want
                 },
             )?;
-            // the matches are rendered together, in one snapshot
-            for ((id, _), doc) in hits.iter().zip(h.db.open_docs(&hits, &o)?) {
+            // the matches are rendered together, in one snapshot (those projected already
+            // are not)
+            let mut ready: std::collections::HashMap<usize, Object> = projected.into_iter().collect();
+            let rest: Vec<(String, Option<Rev>)> = hits
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !ready.contains_key(i))
+                .map(|(_, h)| h.clone())
+                .collect();
+            let mut opened = h.db.open_docs(&rest, &o)?.into_iter();
+            for (i, (id, _)) in hits.iter().enumerate() {
+                let doc = match ready.remove(&i) {
+                    Some(d) => Ok(d),
+                    None => opened.next().expect("one per document opened"),
+                };
                 match doc {
                     Ok(doc) => matched.push((JValue::Array(vec![s(id)]), JValue::Object(doc))),
                     Err(lounge_db::Error::NotFound(_)) => {}
