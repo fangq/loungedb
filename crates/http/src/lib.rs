@@ -12,6 +12,7 @@ mod cluster;
 pub mod couch;
 mod crossfind;
 mod db_updates;
+mod files;
 mod find;
 pub mod lenient;
 mod levels;

@@ -220,6 +220,9 @@ pub struct OpenOptions {
     pub local_seq: bool,
     /// `_times` (LoungeDB): when the document was created and the revision written.
     pub times: bool,
+    /// Only the attachments whose names start with this (LoungeDB's `atts_under`: one
+    /// folder of a document's files).
+    pub atts_under: Option<String>,
     /// Attachment data inline (base64) instead of stubs.
     pub attachments: bool,
     /// Data only for the attachments changed since the latest of these revisions found on
@@ -1051,7 +1054,10 @@ pub(crate) fn doc_json(
         }
     }
     if !doc.atts.is_empty() {
-        out.insert("_attachments".into(), JValue::Object(atts_json(r, doc, o)?));
+        let atts = atts_json(r, doc, o)?;
+        if !atts.is_empty() || o.atts_under.is_none() {
+            out.insert("_attachments".into(), JValue::Object(atts));
+        }
     }
     // array payloads stored apart read back as the base64 they came as
     let mut v = JValue::Object(out);
@@ -1089,6 +1095,9 @@ fn atts_json(r: &(impl Reader + ?Sized), doc: &Doc, o: &OpenOptions) -> Result<O
     let mut m = Object::new();
     for a in &doc.atts {
         let AttData::Stored(blob) = &a.data else { continue };
+        if o.atts_under.as_deref().is_some_and(|p| !a.name.starts_with(p)) {
+            continue;
+        }
         let mut p = Object::new();
         p.insert("content_type".into(), JValue::Str(a.content_type.as_str().into()));
         p.insert("revpos".into(), JValue::Int(a.revpos.unwrap_or(0) as i64));

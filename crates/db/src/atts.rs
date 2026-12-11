@@ -308,10 +308,11 @@ pub fn resolve(
                     encoded_length: stored.len() as u64,
                 }
             }
+            // data stored already; no revpos (a renamed attachment): the new revision's
             AttData::Stored(blob) => StoredAtt {
                 name: a.name.clone(),
                 content_type: a.content_type.clone(),
-                revpos: a.revpos.unwrap_or(0),
+                revpos: a.revpos.or(new_revpos).unwrap_or(0),
                 length: a.length.unwrap_or(0),
                 digest: a.digest.unwrap_or_default(),
                 blob: *blob,

@@ -459,6 +459,37 @@ curl "$H/atlas/_tree/study1/?depth=2&limit=100&include_docs=true"
 - Folders exist only as id prefixes, so there are no empty folders. Writes and reads follow
   the database's access level; there is no per-folder access.
 
+### Folders of attachments
+
+Attachment names can be paths too: `PUT /{db}/scan/func/run-1/bold.nii.gz` stores the
+attachment `func/run-1/bold.nii.gz`, as in CouchDB. LoungeDB treats them as a tree inside
+the document:
+
+```sh
+curl "$H/atlas/scan/_files/func/"            # subfolders (files, bytes) and files (size, type, digest)
+curl "$H/atlas/scan/_files/?depth=2"
+curl "$H/atlas/scan?atts_under=func/run-1/"  # the document with only those attachments
+                                             # (with attachments=true: only their data)
+curl -X POST "$H/atlas/scan/_files/func/" -d '{"move_to": "old/func", "rev": "3-..."}'
+curl -X DELETE "$H/atlas/scan/_files/anat/?rev=4-..."
+curl "$H/atlas/scan/_files/func/?stats=true" # usage counts of the files, summed
+```
+
+- A move or delete is one new revision, so it's atomic. A move doesn't copy any data: the
+  stored files are shared by content, and only their names change.
+- Moved files take the new revision as their `revpos`. Replicas therefore receive them as new
+  attachments, data included, while unchanged files still travel as stubs.
+- A move onto names that already exist is refused with `409 file_exists`. Both a move and a
+  delete need the document's current `rev` (`?rev=`, `If-Match`, or `"rev"` in a move's body).
+- `delimiter=` works as for `_tree`.
+
+Attachment folders fit files that belong together and change together, such as one scan's
+files, up to a few thousand per document. Each upload is a new revision carrying the whole
+list of attachments, so uploads slow down as the list grows (about 0.6 ms each at 100
+attachments, 2.4 ms at 3,000). Uploads to one document can't run in parallel: each needs the
+latest revision. A multipart `PUT` stores many files in one revision. Large or concurrently
+written collections are better as one document per file, in the document folders above.
+
 ## Usage counts
 
 LoungeDB counts how each database is used:

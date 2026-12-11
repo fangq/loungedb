@@ -88,6 +88,13 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_stats"] => return crate::usage::db_stats(couch, &h, &req),
                 [id, "_stats"] if !id.starts_with('_') => return crate::usage::doc_stats(couch, &h, id, &req),
                 ["_design", d, "_stats"] => return crate::usage::doc_stats(couch, &h, &format!("_design/{d}"), &req),
+                // a folder of files' counts
+                [id, "_files", steps @ ..] if !id.starts_with('_') && req.param("stats").is_some() => {
+                    return crate::files::files_req(couch, &h, id, steps, &req);
+                }
+                ["_design", d, "_files", steps @ ..] if req.param("stats").is_some() => {
+                    return crate::files::files_req(couch, &h, &format!("_design/{d}"), steps, &req);
+                }
                 // a folder's counts: seen as the database's are
                 ["_tree", steps @ ..]
                     if req.param("stats").is_some() && steps.last().is_none_or(|l| l.is_empty()) =>
@@ -235,9 +242,13 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                     crate::updates::list(couch, &h, &format!("_design/{name}"), rest, &req)
                 }
                 ["_design", name, "_jpath", p @ ..] => crate::ndarray::jpath(&h, &format!("_design/{name}"), &p.join("/"), &req),
+                ["_design", name, "_files", steps @ ..] => {
+                    crate::files::files_req(couch, &h, &format!("_design/{name}"), steps, &req)
+                }
                 ["_design", name, att @ ..] if !att[0].starts_with('_') => {
                     att_req(couch, &h, &format!("_design/{name}"), &att.join("/"), &req)
                 }
+                [id, "_files", steps @ ..] if !id.starts_with('_') => crate::files::files_req(couch, &h, id, steps, &req),
                 [id, att @ ..] if !id.starts_with('_') => att_req(couch, &h, id, &att.join("/"), &req),
                 _ => Err(ApiError::not_found("design document handlers are not supported yet")),
             }
@@ -754,6 +765,7 @@ fn get_doc(couch: &Couch, h: &DbHandle, id: &str, req: &Req) -> ApiResult {
         binary: req.wants_bjdata(),
         att_encoding_info: req.flag_or("att_encoding_info", false)?,
         times: req.flag_or("times", false)?,
+        atts_under: req.param("atts_under").map(String::from),
     };
     if let Some(open_revs) = req.param("open_revs") {
         let which = if open_revs == "all" {

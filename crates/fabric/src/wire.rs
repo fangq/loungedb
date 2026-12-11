@@ -307,6 +307,7 @@ pub fn open_options(o: &OpenOptions) -> JValue {
         ("binary", b(o.binary)),
         ("att_encoding_info", b(o.att_encoding_info)),
         ("times", b(o.times)),
+        ("atts_under", o.atts_under.as_deref().map_or(JValue::Null, s)),
     ])
 }
 
@@ -324,6 +325,7 @@ pub fn open_options_of(v: &JValue) -> R<OpenOptions> {
         binary: get_bool(v, "binary")?,
         att_encoding_info: get_bool(v, "att_encoding_info")?,
         times: matches!(opt(v, "times"), Some(JValue::Bool(true))),
+        atts_under: opt(v, "atts_under").and_then(JValue::as_str).map(String::from),
     })
 }
 
