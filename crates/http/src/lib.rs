@@ -13,6 +13,7 @@ pub mod couch;
 mod db_updates;
 mod find;
 pub mod lenient;
+mod levels;
 mod multipart;
 mod ndarray;
 mod node;

@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoungeDB access</title>
+<style>
+  :root { --fg:#1d2430; --muted:#5f6b7a; --line:#d8dee6; --bg:#f6f8fa; --accent:#2f6fde; --bad:#b42318; --good:#137333; }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); margin: 0; background: #fff; }
+  header { display:flex; align-items:center; justify-content:space-between; padding: 12px 24px; border-bottom: 1px solid var(--line); background: var(--bg); }
+  header h1 { font-size: 18px; margin: 0; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 24px; display: grid; grid-template-columns: 340px 1fr; gap: 24px; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  input[type=text], input[type=password] { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  .dbs { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; max-height: 70vh; overflow: auto; }
+  .dbs li { padding: 8px 12px; border-bottom: 1px solid var(--line); cursor: pointer; display:flex; justify-content:space-between; gap: 8px; }
+  .dbs li:last-child { border-bottom: 0; }
+  .dbs li:hover { background: var(--bg); }
+  .dbs li.sel { background: #e8f0fe; }
+  .tag { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: var(--bg); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .levels { display: grid; gap: 8px; margin-bottom: 16px; }
+  .levels label { display: grid; grid-template-columns: 20px 1fr; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+  .levels label:has(input:checked) { border-color: var(--accent); background: #f3f7ff; }
+  .levels b { display:block; }
+  .levels span { color: var(--muted); font-size: 13px; }
+  fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 12px; margin: 0 0 12px; }
+  legend { font-weight: 600; padding: 0 4px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .row label { font-size: 13px; color: var(--muted); }
+  .hint { font-size: 13px; color: var(--muted); }
+  .msg { margin: 10px 0; font-size: 14px; }
+  .msg.bad { color: var(--bad); } .msg.good { color: var(--good); }
+  .stack > * + * { margin-top: 8px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>LoungeDB access levels</h1>
+  <div id="who" class="hint">…</div>
+</header>
+<main>
+  <section>
+    <form id="login" class="stack hidden">
+      <h2>Log in</h2>
+      <input type="text" id="name" placeholder="name" autocomplete="username">
+      <input type="password" id="password" placeholder="password" autocomplete="current-password">
+      <button class="primary" type="submit">Log in</button>
+      <div id="loginmsg" class="msg bad"></div>
+    </form>
+    <div id="side" class="hidden">
+      <h2>Databases you administer</h2>
+      <ul id="dbs" class="dbs"></ul>
+      <form id="create" class="stack hidden" style="margin-top:12px">
+        <div class="hint">New database (server admins)</div>
+        <div style="display:flex; gap:8px"><input type="text" id="newdb" placeholder="name"><button type="submit">Create</button></div>
+      </form>
+    </div>
+  </section>
+  <section id="editor" class="hidden">
+    <h2 id="dbtitle"></h2>
+    <form id="form">
+      <div class="levels" id="levels"></div>
+      <fieldset id="readset"><legend>Who may read</legend>
+        <div class="row">
+          <div><label for="rnames">User names (comma separated)</label><input type="text" id="rnames"></div>
+          <div><label for="rroles">Roles</label><input type="text" id="rroles"></div>
+        </div>
+      </fieldset>
+      <fieldset id="writeset"><legend id="writelegend">Who may write</legend>
+        <div class="row">
+          <div><label for="wnames">User names</label><input type="text" id="wnames"></div>
+          <div><label for="wroles">Roles</label><input type="text" id="wroles"></div>
+        </div>
+        <div class="hint" id="writehint"></div>
+      </fieldset>
+      <fieldset><legend>Database admins</legend>
+        <div class="row">
+          <div><label for="anames">User names</label><input type="text" id="anames"></div>
+          <div><label for="aroles">Roles</label><input type="text" id="aroles"></div>
+        </div>
+        <div class="hint">Database admins read and write everything, edit design documents and change this page's settings. Server admins always may.</div>
+      </fieldset>
+      <button class="primary" type="submit" id="save">Save</button>
+      <div id="msg" class="msg"></div>
+    </form>
+  </section>
+</main>
+<script>
+"use strict";
+const LEVELS = [
+  ["public", "Public, read-only", "Anyone can read, without logging in. Only admins and the users listed below can write."],
+  ["readers", "Listed readers", "Only the users listed can read. Only admins and the writers listed can write."],
+  ["members", "Listed members", "The users listed can read and write (CouchDB's members)."],
+  ["admin_only", "Admins only", "Only server and database admins can read or write (CouchDB's default)."],
+  ["open", "Open", "Anyone can read and write, without logging in. Use with care."],
+];
+const $ = (id) => document.getElementById(id);
+let current = null, user = null;
+
+async function call(method, path, body) {
+  const opts = { method, credentials: "same-origin", headers: { "Accept": "application/json" } };
+  if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  const r = await fetch(path, opts);
+  let data = null;
+  try { data = await r.json(); } catch (e) { data = {}; }
+  if (!r.ok) throw new Error(data.reason || data.error || r.statusText);
+  return data;
+}
+const split = (t) => t.split(",").map((x) => x.trim()).filter(Boolean);
+const join = (a) => (a || []).join(", ");
+const dbpath = (db) => "/" + encodeURIComponent(db);
+
+function levelsForm() {
+  const box = $("levels");
+  for (const [key, title, text] of LEVELS) {
+    const l = document.createElement("label");
+    const i = document.createElement("input");
+    i.type = "radio"; i.name = "level"; i.value = key;
+    i.addEventListener("change", showFields);
+    const d = document.createElement("div");
+    const b = document.createElement("b"); b.textContent = title;
+    const s = document.createElement("span"); s.textContent = text;
+    d.append(b, s); l.append(i, d); box.append(l);
+  }
+}
+function level() { const c = document.querySelector("input[name=level]:checked"); return c && c.value; }
+function showFields() {
+  const lv = level();
+  $("readset").classList.toggle("hidden", lv !== "readers");
+  $("writeset").classList.toggle("hidden", !["public", "readers", "members"].includes(lv));
+  $("writelegend").textContent = lv === "members" ? "Members (read and write)" : "Who may write, besides admins";
+  $("writehint").textContent = lv === "members" ? "At least one user or role." : "Leave empty for admins only.";
+}
+
+async function whoami() {
+  const s = await call("GET", "/_session");
+  user = s.userCtx || { name: null, roles: [] };
+  const admin = user.roles.includes("_admin");
+  if (user.name || admin) {
+    $("who").textContent = "";
+    $("who").append((user.name || "admin") + (admin ? " (server admin) " : " "));
+    const out = document.createElement("button");
+    out.textContent = "Log out";
+    out.onclick = async () => { await call("DELETE", "/_session"); location.reload(); };
+    $("who").append(out);
+    $("login").classList.add("hidden");
+    $("side").classList.remove("hidden");
+    $("create").classList.toggle("hidden", !admin);
+    await loadDbs();
+  } else {
+    $("who").textContent = "not logged in";
+    $("login").classList.remove("hidden");
+  }
+}
+
+async function loadDbs(select) {
+  const r = await call("GET", "/_access");
+  const ul = $("dbs");
+  ul.textContent = "";
+  if (!r.dbs.length) { const li = document.createElement("li"); li.textContent = "None."; ul.append(li); }
+  for (const d of r.dbs) {
+    const li = document.createElement("li");
+    const n = document.createElement("span"); n.textContent = d.db;
+    const t = document.createElement("span"); t.className = "tag"; t.textContent = d.fixed ? "fixed" : d.level.replace("_", " ");
+    li.append(n, t);
+    li.onclick = () => edit(d, li);
+    ul.append(li);
+    if (select === d.db) edit(d, li);
+  }
+}
+
+function edit(d, li) {
+  document.querySelectorAll(".dbs li").forEach((x) => x.classList.remove("sel"));
+  li.classList.add("sel");
+  current = d.db;
+  $("editor").classList.remove("hidden");
+  $("dbtitle").textContent = d.db;
+  $("msg").textContent = "";
+  const r = document.querySelector(`input[name=level][value=${d.level}]`);
+  if (r) r.checked = true;
+  $("rnames").value = join(d.read.names); $("rroles").value = join(d.read.roles);
+  $("wnames").value = join(d.write.names); $("wroles").value = join(d.write.roles);
+  $("anames").value = join(d.admins.names); $("aroles").value = join(d.admins.roles);
+  $("save").disabled = !!d.fixed;
+  if (d.fixed) { $("msg").className = "msg"; $("msg").textContent = "The users database guards its documents itself; its level cannot change."; }
+  showFields();
+}
+
+$("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const lv = level();
+  const body = { level: lv, admins: { names: split($("anames").value), roles: split($("aroles").value) } };
+  if (lv === "readers") body.read = { names: split($("rnames").value), roles: split($("rroles").value) };
+  if (["public", "readers", "members"].includes(lv)) body.write = { names: split($("wnames").value), roles: split($("wroles").value) };
+  try {
+    await call("PUT", dbpath(current) + "/_access", body);
+    $("msg").className = "msg good"; $("msg").textContent = "Saved.";
+    const keep = current;
+    await loadDbs(keep);
+    $("msg").className = "msg good"; $("msg").textContent = "Saved.";
+  } catch (err) { $("msg").className = "msg bad"; $("msg").textContent = err.message; }
+});
+
+$("login").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await call("POST", "/_session", { name: $("name").value, password: $("password").value });
+    $("loginmsg").textContent = "";
+    await whoami();
+  } catch (err) { $("loginmsg").textContent = err.message; }
+});
+
+$("create").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = $("newdb").value.trim();
+  if (!name) return;
+  try { await call("PUT", dbpath(name)); $("newdb").value = ""; await loadDbs(name); }
+  catch (err) { alert(err.message); }
+});
+
+levelsForm();
+whoami().catch((e) => { $("who").textContent = e.message; });
+</script>
+</body>
+</html>

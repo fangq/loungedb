@@ -22,6 +22,7 @@
 - [Installation](#installation)
 - [Getting started](#getting-started)
 - [Storing and reading N-D arrays](#storing-and-reading-n-d-arrays)
+- [Access levels](#access-levels)
 - [Configuration](#configuration)
 - [Compatibility with CouchDB](#compatibility-with-couchdb)
 - [Performance](#performance)
@@ -137,6 +138,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
   4 KiB probe and stored as it is.
 - **Group commit**: concurrent writers share one transaction and one disk sync, as
   `couch_db_updater` gathers the updates waiting for it.
+- **Access levels**: public read-only, listed readers, members, or admins only, set with
+  `PUT /{db}/_access` or on a web page at `/_access`
+  ([Access levels](#access-levels)). CouchDB has only members, who both read and write.
 - **Compaction alongside reads and writes, started by itself** after CouchDB's smoosh
   (`[smoosh]`), with progress in `/_active_tasks`.
 
@@ -239,6 +243,43 @@ curl -X PUT "$H/scans/sub-02/_region/\$.vol?rev=1-...&r=40:56,40:56,40:56" \
 A region write takes raw bytes of the array's type in its order (or a BJData typed array) and
 answers with the new revision, as a document write does. Old revisions read as they were
 (`?rev=`) until compaction, and replication carries the arrays to CouchDB as ordinary JData.
+
+## Access levels
+
+CouchDB's `_security` names a database's admins and members, and members both read and
+write. LoungeDB adds read-only access, so these common settings need no validation function:
+
+| level | who reads | who writes |
+|---|---|---|
+| `public` | everyone, without logging in | admins, and the users and roles in `write` |
+| `readers` | the users and roles in `read` (and writers) | admins, and the users and roles in `write` |
+| `members` | the users and roles in `write` | the same (CouchDB's members) |
+| `admin_only` | admins | admins (CouchDB's default for a new database) |
+| `open` | everyone | everyone (CouchDB's empty members) |
+
+"Admins" are the server admins and the database's own admins (`admins`, kept as it is unless
+given).
+
+```sh
+# anyone reads; server admins and bob write
+curl -X PUT "$H/atlas/_access" -d '{"level": "public", "write": {"names": ["bob"]}}'
+# ann and the "lab" role read; only admins write
+curl -X PUT "$H/study1/_access" -d '{"level": "readers", "read": {"names": ["ann"], "roles": ["lab"]}}'
+curl "$H/study1/_access"
+# {"db":"study1","level":"readers","read":{"public":false,"names":["ann"],"roles":["lab"]},
+#  "write":{"names":[],"roles":[]},"admins":{"names":[],"roles":[]}}
+```
+
+Open `http://127.0.0.1:5984/_access` in a browser for the same as a page: log in, pick a
+database (the ones you administer are listed), choose a level, and list users and roles.
+`GET /_access` with `Accept: application/json` gives that list.
+
+The level is kept in `_security`: `public` and `readers` add a `readers` object there
+(`{"public": true}`, or names and roles), and writers are the members. A reader who tries to
+write gets 401 (anonymous) or 403, as a CouchDB validation function would answer. Readers may
+still write `_local` documents, where replicators keep their checkpoints, so a public
+database can be replicated from by anyone. Design documents, as in CouchDB, need a database
+admin. The `_users` database keeps its own rules.
 
 ## Configuration
 

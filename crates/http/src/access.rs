@@ -238,6 +238,35 @@ pub fn update(
     opts: UpdateOptions,
 ) -> Result<Vec<Result<Rev, lounge_db::Error>>, ApiError> {
     let v = Checked(validator(couch, h, req)?);
+    // who may write: members (LoungeDB's readers only read); `_users` has its own rules
+    if !couch.is_users_db(h.db.name()) {
+        if let Err(e) = v.0.security.check_write(&req.user) {
+            // each document refused (design documents: their own check, for admins)
+            let refused = |d: &Doc| !d.id.starts_with("_local/") && !d.id.starts_with("_design/");
+            if docs.iter().any(refused) {
+                let errs: Vec<Option<lounge_db::Error>> = docs.iter().map(|d| refused(d).then(|| e.clone())).collect();
+                if opts.all_or_nothing {
+                    return Ok(errs
+                        .into_iter()
+                        .map(|e| Err(e.unwrap_or(lounge_db::Error::Aborted)))
+                        .collect());
+                }
+                let keep: Vec<Doc> = docs.into_iter().filter(|d| !refused(d)).collect();
+                let mut done = if keep.is_empty() {
+                    Vec::new().into_iter()
+                } else {
+                    h.db.update_docs_with(keep, opts, &v)?.into_iter()
+                };
+                return Ok(errs
+                    .into_iter()
+                    .map(|e| match e {
+                        Some(e) => Err(e),
+                        None => done.next().expect("one result per document"),
+                    })
+                    .collect());
+            }
+        }
+    }
     // [attachments]: which attachments are stored gzip-encoded
     h.db.set_att_compression(lounge_db::AttCompression::from_settings(
         crate::node::setting(couch, "attachments", "compression_level").as_deref(),

@@ -292,3 +292,166 @@ async fn require_valid_user() {
     assert_eq!(t.call("GET", "/_up", None, &Who::Anon).await.0, 200);
     assert_eq!(t.call("GET", "/_uuids", None, &admin()).await.0, 200);
 }
+
+/// LoungeDB's access levels (`/{db}/_access`): who reads and who writes, at each level.
+#[tokio::test]
+async fn access_levels() {
+    let t = T::new();
+    let anon = Who::Anon;
+    t.call("PUT", "/_users", None, &admin()).await;
+    for (n, p) in [("ann", "a"), ("bob", "b"), ("cy", "c")] {
+        t.call(
+            "PUT",
+            &format!("/_users/org.couchdb.user:{n}"),
+            Some(signup(n, p)),
+            &anon,
+        )
+        .await;
+    }
+    let (ann, bob, cy) = (user("ann", "a"), user("bob", "b"), user("cy", "c"));
+    assert_eq!(t.call("PUT", "/db", None, &admin()).await.0, 201);
+    // a new database: admins only, as CouchDB's default_security
+    let (st, v) = t.call("GET", "/db/_access", None, &admin()).await;
+    assert_eq!((st, v["level"].as_str()), (200, Some("admin_only")));
+    let n = std::cell::Cell::new(0);
+    // can this request read the database, and write a document to it?
+    let can = |who: Who| {
+        n.set(n.get() + 1);
+        let t = &t;
+        let id = format!("d{}", n.get());
+        async move {
+            let read = t.call("GET", "/db/_all_docs", None, &who).await.0;
+            let write = t.call("PUT", &format!("/db/{id}"), Some(json!({"v": 1})), &who).await.0;
+            (read, write)
+        }
+    };
+    let set = |body: Value| {
+        let t = &t;
+        async move { t.call("PUT", "/db/_access", Some(body), &admin()).await }
+    };
+
+    // 1. public, read-only: anyone reads, admins (and the listed) write
+    let (st, v) = set(json!({"level": "public"})).await;
+    assert_eq!((st, v["level"].as_str()), (200, Some("public")), "{v}");
+    assert_eq!(can(anon.clone()).await, (200, 401));
+    assert_eq!(can(ann.clone()).await, (200, 403));
+    assert_eq!(can(admin()).await, (200, 201));
+    // ... with listed writers
+    set(json!({"level": "public", "write": {"names": ["bob"]}})).await;
+    assert_eq!(can(anon.clone()).await, (200, 401));
+    assert_eq!(can(ann.clone()).await, (200, 403));
+    assert_eq!(can(bob.clone()).await, (200, 201));
+    let (_, v) = t.call("GET", "/db/_access", None, &anon).await;
+    assert_eq!(v["write"]["names"], json!(["bob"]));
+    assert_eq!(v["read"]["public"], json!(true));
+    // a reader may not write design documents nor change the level, but may write _local
+    // documents (a replicator's checkpoints)
+    assert_eq!(t.call("PUT", "/db/_design/x", Some(json!({})), &ann).await.0, 403);
+    assert_eq!(
+        t.call("PUT", "/db/_access", Some(json!({"level": "open"})), &ann)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(t.call("PUT", "/db/_local/ck", Some(json!({"a": 1})), &ann).await.0, 201);
+    // _bulk_docs: each document refused
+    let (st, v) = t
+        .call("POST", "/db/_bulk_docs", Some(json!({"docs": [{"_id": "b1"}]})), &ann)
+        .await;
+    assert_eq!((st, v[0]["error"].as_str()), (201, Some("forbidden")), "{v}");
+
+    // 2. listed readers, admins write
+    set(json!({"level": "readers", "read": {"names": ["ann"]}})).await;
+    assert_eq!(can(anon.clone()).await, (401, 401));
+    assert_eq!(can(ann.clone()).await, (200, 403));
+    assert_eq!(can(bob.clone()).await, (403, 403));
+    assert_eq!(can(admin()).await, (200, 201));
+    // ... with a writer
+    set(json!({"level": "readers", "read": {"names": ["ann"]}, "write": {"names": ["cy"]}})).await;
+    assert_eq!(can(ann.clone()).await, (200, 403));
+    assert_eq!(can(cy.clone()).await, (200, 201));
+    assert_eq!(can(bob.clone()).await, (403, 403));
+
+    // 3. members read and write
+    let (_, v) = set(json!({"level": "members", "write": {"names": ["ann", "bob"]}})).await;
+    assert_eq!(v["read"], v["write"]);
+    assert_eq!(can(ann.clone()).await, (200, 201));
+    assert_eq!(can(bob.clone()).await, (200, 201));
+    assert_eq!(can(cy.clone()).await, (403, 403));
+    assert_eq!(can(anon.clone()).await, (401, 401));
+    // stored as CouchDB has it
+    let (_, sec) = t.call("GET", "/db/_security", None, &admin()).await;
+    assert_eq!(sec["members"]["names"], json!(["ann", "bob"]));
+    assert!(sec.get("readers").is_none());
+
+    // 4. admins only; a database admin counts
+    set(json!({"level": "admin_only", "admins": {"names": ["cy"]}})).await;
+    assert_eq!(can(ann.clone()).await, (403, 403));
+    assert_eq!(can(anon.clone()).await, (401, 401));
+    assert_eq!(can(cy.clone()).await, (200, 201));
+    assert_eq!(can(admin()).await, (200, 201));
+    // the database admin may change the level
+    let (st, v) = t.call("PUT", "/db/_access", Some(json!({"level": "open"})), &cy).await;
+    assert_eq!((st, v["level"].as_str()), (200, Some("open")));
+    assert_eq!(v["admins"]["names"], json!(["cy"]));
+    assert_eq!(can(anon.clone()).await, (200, 201));
+
+    // what a level needs
+    for bad in [
+        json!({"level": "nope"}),
+        json!({}),
+        json!({"level": "readers"}),
+        json!({"level": "members"}),
+        json!({"level": "public", "read": {"names": ["x"]}}),
+        json!({"level": "open", "write": {"names": ["x"]}}),
+        json!({"level": "members", "write": {"names": [1]}}),
+    ] {
+        assert_eq!(set(bad.clone()).await.0, 400, "{bad}");
+    }
+    // "public" belongs to readers only: in admins it makes no one an admin
+    let sec = json!({"members": {"names": ["ann"]}, "admins": {"public": true}});
+    assert_eq!(t.call("PUT", "/db/_security", Some(sec), &admin()).await.0, 200);
+    assert_eq!(can(ann.clone()).await, (200, 201));
+    assert_eq!(
+        t.call("PUT", "/db/_access", Some(json!({"level": "open"})), &ann)
+            .await
+            .0,
+        403
+    );
+
+    // the users database keeps its own rules
+    assert_eq!(
+        t.call("PUT", "/_users/_access", Some(json!({"level": "open"})), &admin())
+            .await
+            .0,
+        403
+    );
+    // the list of what a user administers, and the page
+    let (st, v) = t.call("GET", "/_access", None, &cy).await;
+    assert_eq!(st, 200);
+    assert_eq!(v["dbs"].as_array().map(Vec::len), Some(0));
+    t.call(
+        "PUT",
+        "/db/_access",
+        Some(json!({"level": "admin_only", "admins": {"names": ["cy"]}})),
+        &admin(),
+    )
+    .await;
+    let (_, v) = t.call("GET", "/_access", None, &cy).await;
+    assert_eq!(v["dbs"][0]["db"], json!("db"));
+    assert_eq!(v["dbs"][0]["level"], json!("admin_only"));
+    let (_, v) = t.call("GET", "/_access", None, &admin()).await;
+    assert_eq!(v["dbs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(t.call("GET", "/_access", None, &anon).await.0, 401);
+    let page = Request::builder()
+        .uri("/_access")
+        .header("accept", "text/html,application/xhtml+xml")
+        .body(Body::empty())
+        .unwrap();
+    let resp = t.app.clone().oneshot(page).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert!(resp.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+}

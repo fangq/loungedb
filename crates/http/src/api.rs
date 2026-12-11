@@ -65,6 +65,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         ["_cluster_setup"] => crate::node::cluster_setup(couch, &req),
         ["_reshard", rest @ ..] => reshard_req(couch, rest, &req),
         ["_dbs_info"] => crate::node::dbs_info(couch, &req),
+        ["_access"] => crate::levels::server_access(couch, &req),
         ["_active_tasks"] | ["_scheduler", ..] => crate::replicate::scheduler(couch, &path, &req),
         ["_all_dbs"] => only(&req, &[Method::GET], || {
             access::check_server_admin(&req)?;
@@ -72,7 +73,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
             Ok(json(200, &JValue::Array(names.into_iter().map(s).collect())))
         }),
         // the global endpoints have nothing under them
-        ["_all_dbs" | "_dbs_info" | "_uuids" | "_up" | "_membership" | "_session" | "_replicate", _, ..] => {
+        ["_all_dbs" | "_dbs_info" | "_uuids" | "_up" | "_membership" | "_session" | "_replicate" | "_access", _, ..] => {
             Err(ApiError::not_found("missing"))
         }
         [first, ..] if first.starts_with('_') && validate_db_name(first).is_err() => {
@@ -116,6 +117,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_missing_revs"] => only(&req, &[Method::POST], || revs_diff(&h, &req, true)),
                 ["_bulk_get"] => only(&req, &[Method::POST], || bulk_get(&h, &req)),
                 ["_security"] => security(couch, &h, &req),
+                ["_access"] => crate::levels::db_access(couch, &h, &req),
                 ["_revs_limit"] => revs_limit(&h, &req),
                 ["_ensure_full_commit"] => only(&req, &[Method::POST], || {
                     Ok(json(201, &ok_with(vec![("instance_start_time", s("0"))])))

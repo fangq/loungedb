@@ -64,10 +64,12 @@ impl UserCtx {
 pub struct Access {
     pub names: Vec<String>,
     pub roles: Vec<String>,
+    /// Everyone, anonymous requests included (`"public": true`; LoungeDB's `readers` only).
+    pub public: bool,
 }
 
 impl Access {
-    fn from_json(v: Option<&JValue>) -> Access {
+    fn from_json(v: Option<&JValue>, may_be_public: bool) -> Access {
         let list = |k: &str| -> Vec<String> {
             v.and_then(|v| v.get(k))
                 .and_then(JValue::as_array)
@@ -77,30 +79,38 @@ impl Access {
         Access {
             names: list("names"),
             roles: list("roles"),
+            public: may_be_public && matches!(v.and_then(|v| v.get("public")), Some(JValue::Bool(true))),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.roles.is_empty()
+        self.names.is_empty() && self.roles.is_empty() && !self.public
     }
 
     fn admits(&self, u: &UserCtx) -> bool {
-        u.name.as_ref().is_some_and(|n| self.names.contains(n)) || u.roles.iter().any(|r| self.roles.contains(r))
+        self.public
+            || u.name.as_ref().is_some_and(|n| self.names.contains(n))
+            || u.roles.iter().any(|r| self.roles.contains(r))
     }
 }
 
 /// A database's `_security`: `couch_db:check_is_admin/1` and `check_is_member/1`.
+///
+/// LoungeDB adds `readers`: who may read but not write. With it, members are the writers
+/// (they read too), and no members means only admins write, not everyone.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Security {
     pub admins: Access,
     pub members: Access,
+    pub readers: Option<Access>,
 }
 
 impl Security {
     pub fn from_json(v: &JValue) -> Security {
         Security {
-            admins: Access::from_json(v.get("admins")),
-            members: Access::from_json(v.get("members")),
+            admins: Access::from_json(v.get("admins"), false),
+            members: Access::from_json(v.get("members"), false),
+            readers: v.get("readers").map(|r| Access::from_json(Some(r), true)),
         }
     }
 
@@ -109,9 +119,31 @@ impl Security {
         u.is_admin() || self.admins.admits(u)
     }
 
-    /// Admins; and members, or everyone when there are no members.
+    /// Who may read: admins; members, or everyone when there are no members (and no
+    /// `readers`); and readers.
     pub fn is_member(&self, u: &UserCtx) -> bool {
-        self.is_admin(u) || self.members.is_empty() || self.members.admits(u)
+        self.can_write(u) || self.readers.as_ref().is_some_and(|r| r.admits(u))
+    }
+
+    /// Who may write documents: admins; members, or everyone when there are no members and
+    /// no `readers`.
+    pub fn can_write(&self, u: &UserCtx) -> bool {
+        self.is_admin(u) || (self.members.is_empty() && self.readers.is_none()) || self.members.admits(u)
+    }
+
+    /// [`Security::can_write`] as an error.
+    pub fn check_write(&self, u: &UserCtx) -> Result<(), Error> {
+        if self.can_write(u) {
+            Ok(())
+        } else if u.name.is_none() {
+            Err(Error::Unauthorized(
+                "This database is read-only for you: log in to write.".into(),
+            ))
+        } else {
+            Err(Error::Forbidden(
+                "You may read this database but not write to it.".into(),
+            ))
+        }
     }
 
     /// `check_is_admin` as an error: 401 for anonymous requests, 403 otherwise.
