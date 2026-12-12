@@ -183,6 +183,22 @@ pub fn view_find(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
 }
 
 /// The view `_find`'s answer.
+/// The text of a selector's `$text` (at its top level), as a query of the view's default
+/// field.
+fn text_of(sel: &lounge_mango::Selector) -> Option<String> {
+    use lounge_mango::{Cond, Selector};
+    let text = |c: &Cond| match c {
+        Cond::Text(JValue::Str(s)) => Some(s.to_string()),
+        Cond::Text(v) => Some(v.to_json_string()),
+        _ => None,
+    };
+    match sel {
+        Selector::Field(p, c) if p.len() == 1 && p[0] == "$default" => text(c),
+        Selector::And(list) => list.iter().find_map(text_of),
+        _ => None,
+    }
+}
+
 pub fn view_find_value(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Result<JValue, ApiError> {
     let body = req.json_object()?;
     let sel_json = body
@@ -274,6 +290,10 @@ pub fn view_find_value(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Resul
         start_docid = Some(id.clone());
     }
     let sorted = !sort.is_empty();
+    // `$text`: the rows a full-text search of the view finds (LoungeDB); with it, as with a
+    // sort, every match is read and the page cut after
+    let text_q = text_of(&selector);
+    let whole = sorted || text_q.is_some();
     let filter = RowFilter {
         selector,
         key_names: names.clone(),
@@ -285,9 +305,9 @@ pub fn view_find_value(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Resul
         start_docid,
         end_key: end,
         descending,
-        // sorting needs every match
-        skip: if sorted { 0 } else { skip },
-        limit: if sorted { None } else { Some(limit) },
+        // sorting (and $text) need every match
+        skip: if whole { 0 } else { skip },
+        limit: if whole { None } else { Some(limit) },
         include_docs,
         conflicts: flag("conflicts")?,
         times: flag("times")?,
@@ -314,6 +334,10 @@ pub fn view_find_value(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Resul
         .filter(|r| readers.as_ref().is_none_or(|f| f.admits_id(h, &r.id)))
         .map(|r| (filter.row_json(&r.id, &r.key, &r.value, r.doc.as_ref()), r))
         .collect();
+    if let Some(q) = &text_q {
+        let found = crate::search::view_text_rows(h, req, ddoc, view, q)?;
+        rows.retain(|(_, r)| found.contains(&(r.id.clone(), r.key.to_json_string())));
+    }
     if sorted {
         rows.sort_by(|(a, _), (b, _)| {
             for (path, desc) in &sort {
@@ -330,6 +354,8 @@ pub fn view_find_value(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Resul
             }
             Ordering::Equal
         });
+    }
+    if whole {
         rows = rows
             .into_iter()
             .skip(skip as usize)
@@ -338,7 +364,7 @@ pub fn view_find_value(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Resul
     }
     // a full page in key order: where the next one starts
     let bookmark = match rows.last() {
-        Some((_, last)) if !sorted && rows.len() as u64 == limit => {
+        Some((_, last)) if !whole && rows.len() as u64 == limit => {
             let at = |r: &lounge_views::Row| r.id == last.id && lounge_collate::compare(&r.key, &last.key).is_eq();
             let mut n = rows.iter().rev().take_while(|(_, r)| at(r)).count() as u64;
             // the page did not move past the last bookmark's place

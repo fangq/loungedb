@@ -156,6 +156,13 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_index", rest @ ..] => crate::find::index_req(couch, &h, rest, &req),
                 ["_find"] => crate::find::find(&h, &req),
                 ["_aggregate"] => crate::aggregate::aggregate(couch, &h, &req),
+                ["_aggregate", "_explain"] => crate::aggregate::explain(couch, &h, &req),
+                ["_design", name, "_aggregate", a] => {
+                    crate::aggregate::named_aggregate(couch, &h, &format!("_design/{name}"), a, &req)
+                }
+                ["_design", name, "_view", v, "_search"] => {
+                    crate::search::view_search_req(couch, &h, &format!("_design/{name}"), v, &req)
+                }
                 ["_explain"] => crate::find::explain(&h, &req),
                 ["_revs_diff"] => only(&req, &[Method::POST], || revs_diff(&h, &req, false)),
                 ["_missing_revs"] => only(&req, &[Method::POST], || revs_diff(&h, &req, true)),

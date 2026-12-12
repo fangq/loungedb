@@ -502,6 +502,12 @@ CouchDB, so check optional fields first.
   `_search_info`, `_nouveau_info`, `/{db}/_index_info`, `_search_cleanup` and
   `_nouveau_cleanup` work as in CouchDB. On a database of several shards each shard is
   searched and the results merged.
+- **Views**: `GET|POST /{db}/_design/{ddoc}/_view/{view}/_search?q=...` searches a view's
+  rows: each row is indexed by its key (`key`, `key.0`, ...), value (`value`,
+  `value.title`, ...) and document id (`id`), every string also in the default field, and
+  answered as a view's row (`id`, `key`, `value`, and its score in `order`). `$text` in a
+  view's `_find` (`{"$text": "memory", "key": {"$gte": [...]}}`) and `$search` with
+  `"view"` in a pipeline use the same index.
 - **Mango** `text` and `nouveau` indexes (`POST /{db}/_index` with `"type": "text"`, of all
   fields or some, with `default_field`, `partial_filter_selector`, `index_array_lengths`)
   answer `_find` when no json index can, `$text` included: the selector becomes a Lucene
@@ -613,23 +619,44 @@ curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_aggregate -d '{"pipeline"
  "execution_stats": {"docs_examined": 1031, "fields_read": [...], "execution_time_ms": 372}}
 ```
 
-- **Stages**: `$match` (a Mango selector; MongoDB's `{"$text": {"$search": ...}}` too),
-  `$project`, `$addFields`/`$set`, `$unset`, `$group` (`$count`, `$sum`, `$avg`, `$min`,
-  `$max`, `$first`, `$last`, `$push`, `$addToSet`), `$unwind`, `$sort`, `$skip`, `$limit`,
-  `$count`, `$sortByCount`, `$facet`.
+- **Stages**: `$match` (a Mango selector, with `$expr`; MongoDB's
+  `{"$text": {"$search": ...}}` too), `$project`, `$addFields`/`$set`, `$unset`,
+  `$replaceRoot`/`$replaceWith`, `$group`, `$bucket`, `$bucketAuto`, `$unwind`, `$sort`,
+  `$skip`, `$limit`, `$count`, `$sortByCount`, `$sample`, `$facet`, `$redact`, `$lookup`
+  (equality, `let` + `pipeline`, or both), `$graphLookup`, `$unionWith`, `$setWindowFields`
+  (`$rank`, `$denseRank`, `$documentNumber`, `$shift`, `$locf`, `$linearFill`, any
+  accumulator over `documents` or `range` windows), `$fill`, `$documents`, and `$search` /
+  `$searchMeta` (below). `from` and `coll` name another database of the server.
+- **Accumulators**: `$count`, `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`,
+  `$addToSet`, `$mergeObjects`, `$stdDevPop`, `$stdDevSamp`, `$median`, `$percentile`,
+  `$top`, `$bottom`, `$topN`, `$bottomN`, `$firstN`, `$lastN`, `$maxN`, `$minN`.
 - **Expressions** as MongoDB's: `"$a.b"` (through arrays: `"$authors.name"` is the list of
-  names), `$$ROOT`, `$getField` for names with dots (or `\.` as in Mango), `$literal`,
-  arithmetic, strings (`$concat`, `$substr`, `$toLower`, `$split`, ...), comparisons,
-  `$cond`, `$ifNull`, `$in`, `$size`, `$arrayElemAt`, conversions.
-- **How it reads**: the leading `$match` is a `_find` (with the index `_find` would choose;
-  `use_index` passes through), over every shard, with per-document readers applied. Only
-  the fields later stages name are read, from the stored bytes, unless the output is whole
-  documents (`fields_read` says which).
+  names), variables (`$$ROOT`, `$$CURRENT`, `$$NOW`, `$let`, `$map`, `$filter`, `$reduce`,
+  `$lookup`'s `let`), `$getField` for names with dots (or `\.` as in Mango), arithmetic,
+  strings and regular expressions (`$regexMatch`, `$regexFind`, ...), arrays and sets
+  (`$slice`, `$zip`, `$sortArray`, `$setUnion`, ...), objects (`$mergeObjects`,
+  `$objectToArray`), dates (ISO 8601 strings or milliseconds: `$year`, `$dateToString`,
+  `$dateAdd`, `$dateDiff`, ...), conversions (`$convert`, `$toInt`, ...), `$cond`,
+  `$switch`, `$ifNull`, `$meta`.
+- **Full-text search** as the first stage, in MongoDB Atlas Search's syntax: `$search`
+  over a search index (`"index": "ddoc/name"`: `_search`, `_nouveau`, or a Mango text
+  index) or a view's rows (`"view": "ddoc/view"`), with `text`, `phrase`, `wildcard`,
+  `regex`, `range`, `equals`, `in`, `exists`, `queryString`/`lucene` and `compound`
+  (`must`, `filter`, `should`, `mustNot`); hits in score order, `{"$meta": "searchScore"}`
+  for their scores. `$searchMeta` counts them and their facets (`string` values,
+  `number` buckets).
+- **Kept in design documents**: `"aggregations": {"name": {"pipeline": [...], "vars":
+  {...}}}`, run with `GET|POST /{db}/_design/{ddoc}/_aggregate/{name}` (`vars` for its
+  `$$` variables).
+- **How it reads**: the leading `$match`es are one `_find` (with the index `_find` would
+  choose; `use_index` passes through), over every shard, with per-document readers
+  applied. Only the fields later stages name are read, from the stored bytes, unless the
+  output is whole documents (`fields_read` says which). `$sort` then `$limit` keeps only
+  the best. `POST /{db}/_aggregate/_explain` shows the plan.
 - **Limits**: values compare in CouchDB's collation (not BSON's). Stages that hold data
-  (`$group`, `$sort`, `$facet`) stop at `[aggregate] max_memory` (100 MiB). The result
-  obeys the response budget (`large=true`). Not yet: `$lookup`, `$bucket`, accumulators
-  like `$median`, `_explain`, pipelines saved in design documents. Not planned: `$out`
-  and `$merge`.
+  stop at `[aggregate] max_memory` (100 MiB). The result obeys the response budget
+  (`large=true`). Not done: `$densify`, `$geoNear`; not planned: `$out` and `$merge`
+  (they would write past revisions and validation).
 
 ## Document times
 

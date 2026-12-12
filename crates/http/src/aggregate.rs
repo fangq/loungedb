@@ -10,18 +10,27 @@
 //! ]}
 //! ```
 //!
-//! - **Stages**: `$match` (a Mango selector), `$project`, `$addFields`/`$set`, `$unset`,
-//!   `$group` (`$count`, `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`,
-//!   `$addToSet`), `$unwind`, `$sort`, `$skip`, `$limit`, `$count`, `$sortByCount`, `$facet`.
-//! - **Expressions**: `"$a.b"` (through arrays as MongoDB goes: `"$authors.name"` is the list
-//!   of names), `$$ROOT`, `$getField` (a name with dots), `$literal`, arithmetic, strings,
-//!   comparisons, `$cond`, `$ifNull`, `$size`, `$arrayElemAt`, `$in`, conversions.
-//! - **Reading**: the documents come from `_find` (the leading `$match` as its selector, so
-//!   with the index `_find` would use, per-document readers applied, every shard), and only
-//!   the fields the pipeline names are read, from the stored bytes, unless its output is
-//!   whole documents.
-//! - Values compare and sort in CouchDB's collation, not BSON's. Stages that hold data
-//!   (`$group`, `$sort`, `$facet`) are limited to `[aggregate] max_memory` bytes (100 MiB).
+//! - **Stages**: `$match` (a Mango selector, with `$expr`), `$project`, `$addFields`/`$set`,
+//!   `$unset`, `$replaceRoot`/`$replaceWith`, `$group`, `$bucket`, `$bucketAuto`, `$unwind`,
+//!   `$sort`, `$skip`, `$limit`, `$count`, `$sortByCount`, `$sample`, `$facet`, `$redact`,
+//!   `$lookup` (equality, `let` and `pipeline`, or both), `$graphLookup`, `$unionWith`,
+//!   `$setWindowFields`, `$fill`, `$documents`, `$search` and `$searchMeta` (full-text, over
+//!   a search index or a view: [`crate::aggregate_search`]). Other databases of the server
+//!   take a collection's place (`from`, `coll`).
+//! - **Accumulators**: `$count`, `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`,
+//!   `$addToSet`, `$mergeObjects`, `$stdDevPop`, `$stdDevSamp`, `$median`, `$percentile`,
+//!   `$top`, `$bottom`, `$topN`, `$bottomN`, `$firstN`, `$lastN`, `$maxN`, `$minN`.
+//! - **Expressions** as MongoDB's ([`eval`]): paths through arrays, variables (`$$ROOT`,
+//!   `$$CURRENT`, `$$NOW`, `$let`, `$map`, `$filter`, `$reduce`, `let`), arithmetic, strings,
+//!   regular expressions, arrays and sets, objects, dates (ISO 8601 strings, or milliseconds),
+//!   conversions, `$cond`, `$switch`, `$meta` (`searchScore`).
+//! - **Reading**: the leading `$match`es are one `_find` (with its index choice, every
+//!   shard, per-document readers), and only the fields the pipeline names are read, from the
+//!   stored bytes, unless its output is whole documents. `$sort` then `$limit` keeps only the
+//!   best, rather than sorting everything.
+//! - Values compare and sort in CouchDB's collation, not BSON's. Stages that hold data stop
+//!   at `[aggregate] max_memory` bytes (100 MiB). Not done: `$out`, `$merge` (they would
+//!   write past revisions and validation), `$densify`, `$geoNear`.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -30,19 +39,29 @@ use axum::http::Method;
 use lounge_jvalue::{JValue, Object};
 use lounge_mango::Selector;
 
-use crate::couch::DbHandle;
+use crate::couch::{Couch, DbHandle};
 use crate::util::{obj, s, ApiError, ApiResult, Req};
 
-fn bad(m: impl Into<String>) -> ApiError {
+pub(crate) fn bad(m: impl Into<String>) -> ApiError {
     ApiError::new(400, "invalid_pipeline", m.into())
 }
+
+/// The key a `$search` stage keeps a document's score under (read by `$meta`).
+pub(crate) const SCORE: &str = "\u{0}score";
 
 fn compare(a: &JValue, b: &JValue) -> Ordering {
     lounge_collate::compare(a, b)
 }
 
+fn eq(a: &JValue, b: &JValue) -> bool {
+    compare(a, b) == Ordering::Equal
+}
+
 fn truthy(v: &JValue) -> bool {
-    !matches!(v, JValue::Null | JValue::Bool(false)) && !matches!(v, JValue::Int(0)) && num(v) != Some(0.0)
+    match v {
+        JValue::Null | JValue::Bool(false) => false,
+        v => num(v) != Some(0.0),
+    }
 }
 
 fn num(v: &JValue) -> Option<f64> {
@@ -74,6 +93,10 @@ fn text(v: &JValue) -> String {
         JValue::Null => String::new(),
         v => v.to_json_string(),
     }
+}
+
+fn st(t: impl Into<String>) -> JValue {
+    JValue::Str(t.into().into())
 }
 
 /// The value at a path, as MongoDB reads `"$a.b"`: an array on the way gives the values of
@@ -126,39 +149,84 @@ fn remove_path(o: &mut Object, path: &[String]) {
     }
 }
 
-fn field_path(p: &str) -> Vec<String> {
+pub(crate) fn field_path(p: &str) -> Vec<String> {
     lounge_mango::split_field(p)
 }
 
-/// An expression's value for a document (`None`: missing, as MongoDB's "missing" differs
-/// from null in a few places).
-fn eval(e: &JValue, doc: &JValue) -> Result<Option<JValue>, ApiError> {
-    match e {
-        JValue::Str(s) if s.starts_with("$$") => match &s[2..] {
-            "ROOT" | "CURRENT" => Ok(Some(doc.clone())),
-            "REMOVE" => Ok(None),
-            v if v.starts_with("ROOT.") || v.starts_with("CURRENT.") => {
-                let rest = v.split_once('.').map(|x| x.1).unwrap_or("");
-                Ok(get_path(doc, &field_path(rest)))
-            }
-            v => Err(bad(format!("unknown variable $${v}"))),
+/// What an expression sees: the document (`$$ROOT`), the value at hand (`$$CURRENT`, which
+/// `"$a"` reads), and the variables in scope.
+#[derive(Clone)]
+pub(crate) struct Env<'a> {
+    root: &'a JValue,
+    cur: &'a JValue,
+    vars: &'a [(String, JValue)],
+}
+
+impl<'a> Env<'a> {
+    fn of(doc: &'a JValue, vars: &'a [(String, JValue)]) -> Env<'a> {
+        Env {
+            root: doc,
+            cur: doc,
+            vars,
+        }
+    }
+
+    fn var(&self, name: &str) -> Option<JValue> {
+        match name {
+            "ROOT" => Some(self.root.clone()),
+            "CURRENT" => Some(self.cur.clone()),
+            "NOW" => Some(st(iso(now_ms()))),
+            _ => self.vars.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.clone()),
+        }
+    }
+}
+
+fn eval_with(e: &JValue, env: &Env, extra: Vec<(String, JValue)>) -> Result<Option<JValue>, ApiError> {
+    let mut vars = env.vars.to_vec();
+    vars.extend(extra);
+    eval(
+        e,
+        &Env {
+            root: env.root,
+            cur: env.cur,
+            vars: &vars,
         },
-        JValue::Str(s) if s.starts_with('$') => Ok(get_path(doc, &field_path(&s[1..]))),
+    )
+}
+
+/// An expression's value (`None`: missing, which MongoDB tells from `null` in places).
+pub(crate) fn eval(e: &JValue, env: &Env) -> Result<Option<JValue>, ApiError> {
+    match e {
+        JValue::Str(s) if s.starts_with("$$") => {
+            let (name, rest) = match s[2..].split_once('.') {
+                Some((n, r)) => (n, Some(r)),
+                None => (&s[2..], None),
+            };
+            if name == "REMOVE" {
+                return Ok(None);
+            }
+            let v = env.var(name).ok_or_else(|| bad(format!("unknown variable $${name}")))?;
+            Ok(match rest {
+                None => Some(v),
+                Some(r) => get_path(&v, &field_path(r)),
+            })
+        }
+        JValue::Str(s) if s.starts_with('$') => Ok(get_path(env.cur, &field_path(&s[1..]))),
         JValue::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for x in items {
-                out.push(eval(x, doc)?.unwrap_or(JValue::Null));
+                out.push(eval(x, env)?.unwrap_or(JValue::Null));
             }
             Ok(Some(JValue::Array(out)))
         }
         JValue::Object(o) if o.len() == 1 && o.keys().next().is_some_and(|k| k.starts_with('$')) => {
             let (op, arg) = o.iter().next().expect("one");
-            operator(op, arg, doc)
+            operator(op, arg, env)
         }
         JValue::Object(o) => {
             let mut out = Object::new();
             for (k, v) in o {
-                if let Some(x) = eval(v, doc)? {
+                if let Some(x) = eval(v, env)? {
                     out.insert(k.clone(), x);
                 }
             }
@@ -168,305 +236,297 @@ fn eval(e: &JValue, doc: &JValue) -> Result<Option<JValue>, ApiError> {
     }
 }
 
-fn args(arg: &JValue, doc: &JValue) -> Result<Vec<JValue>, ApiError> {
+fn args(arg: &JValue, env: &Env) -> Result<Vec<JValue>, ApiError> {
     match arg {
         JValue::Array(items) => items
             .iter()
-            .map(|x| Ok(eval(x, doc)?.unwrap_or(JValue::Null)))
+            .map(|x| Ok(eval(x, env)?.unwrap_or(JValue::Null)))
             .collect(),
-        one => Ok(vec![eval(one, doc)?.unwrap_or(JValue::Null)]),
+        one => Ok(vec![eval(one, env)?.unwrap_or(JValue::Null)]),
     }
 }
 
-fn operator(op: &str, arg: &JValue, doc: &JValue) -> Result<Option<JValue>, ApiError> {
-    let a = || args(arg, doc);
-    let some = |v: JValue| Ok(Some(v));
-    let two = |op: &str| -> Result<(JValue, JValue), ApiError> {
-        let v = args(arg, doc)?;
-        match <[JValue; 2]>::try_from(v) {
-            Ok([x, y]) => Ok((x, y)),
-            Err(_) => Err(bad(format!("{op} takes two arguments"))),
-        }
-    };
-    let arith = |f: &dyn Fn(f64, f64) -> f64, start: Option<f64>| -> Result<Option<JValue>, ApiError> {
-        let v = args(arg, doc)?;
-        if v.iter().any(|x| matches!(x, JValue::Null)) {
-            return Ok(Some(JValue::Null));
-        }
-        let ints = v.iter().all(is_int);
-        let mut it = v.iter();
-        let mut acc = match start {
-            Some(s) => s,
-            None => match it.next().and_then(num) {
-                Some(x) => x,
-                None => return Ok(Some(JValue::Null)),
-            },
-        };
-        for x in it {
-            acc = f(
-                acc,
-                num(x).ok_or_else(|| bad("arithmetic on a value that is not a number"))?,
-            );
-        }
-        Ok(Some(number(acc, ints)))
-    };
-    match op {
-        "$literal" => some(arg.clone()),
-        "$getField" => {
-            let (field, input) = match arg {
-                JValue::Str(f) => (f.to_string(), doc.clone()),
-                JValue::Object(o) => {
-                    let f = o
-                        .get("field")
-                        .and_then(JValue::as_str)
-                        .ok_or_else(|| bad("$getField needs field"))?;
-                    let input = match o.get("input") {
-                        Some(i) => eval(i, doc)?.unwrap_or(JValue::Null),
-                        None => doc.clone(),
-                    };
-                    (f.to_string(), input)
-                }
-                _ => return Err(bad("$getField takes a field name")),
-            };
-            Ok(input.get(field.as_str()).cloned())
-        }
-        "$add" => arith(&|x, y| x + y, Some(0.0)),
-        "$multiply" => arith(&|x, y| x * y, Some(1.0)),
-        "$subtract" => arith(&|x, y| x - y, None),
-        "$divide" => {
-            let (x, y) = two(op)?;
-            match (num(&x), num(&y)) {
-                (Some(_), Some(0.0)) => Err(bad("can't $divide by zero")),
-                (Some(n), Some(d)) => some(JValue::Float(n / d)),
-                _ => some(JValue::Null),
-            }
-        }
-        "$mod" => {
-            let (x, y) = two(op)?;
-            match (num(&x), num(&y)) {
-                (Some(n), Some(d)) if d != 0.0 => some(number(n % d, is_int(&x) && is_int(&y))),
-                _ => some(JValue::Null),
-            }
-        }
-        "$abs" | "$floor" | "$ceil" | "$sqrt" | "$round" | "$trunc" => {
-            let v = a()?;
-            let Some(x) = v.first().and_then(num) else {
-                return some(JValue::Null);
-            };
-            let ints = v.first().is_some_and(is_int);
-            let r = match op {
-                "$abs" => x.abs(),
-                "$floor" => x.floor(),
-                "$ceil" => x.ceil(),
-                "$sqrt" => x.sqrt(),
-                "$trunc" => x.trunc(),
-                _ => {
-                    let places = v.get(1).and_then(num).unwrap_or(0.0) as i32;
-                    let m = 10f64.powi(places);
-                    (x * m).round() / m
-                }
-            };
-            some(number(
-                r,
-                ints || matches!(op, "$floor" | "$ceil" | "$trunc") || (op == "$round" && v.get(1).is_none()),
-            ))
-        }
-        "$concat" => {
-            let v = a()?;
-            if v.iter().any(|x| matches!(x, JValue::Null)) {
-                return some(JValue::Null);
-            }
-            some(JValue::Str(v.iter().map(text).collect::<String>().into()))
-        }
-        "$toLower" | "$toUpper" => {
-            let t = a()?.first().map(text).unwrap_or_default();
-            some(JValue::Str(
-                if op == "$toLower" {
-                    t.to_lowercase()
-                } else {
-                    t.to_uppercase()
-                }
-                .into(),
-            ))
-        }
-        "$substr" | "$substrCP" | "$substrBytes" => {
-            let v = a()?;
-            let t = v.first().map(text).unwrap_or_default();
-            let start = v.get(1).and_then(num).unwrap_or(0.0).max(0.0) as usize;
-            let len = v.get(2).and_then(num).unwrap_or(-1.0);
-            let out: String = if op == "$substrBytes" {
-                let b = t.as_bytes();
-                let end = if len < 0.0 {
-                    b.len()
-                } else {
-                    (start + len as usize).min(b.len())
-                };
-                String::from_utf8_lossy(b.get(start.min(b.len())..end).unwrap_or(&[])).into_owned()
-            } else {
-                let cs = t.chars().skip(start);
-                if len < 0.0 {
-                    cs.collect()
-                } else {
-                    cs.take(len as usize).collect()
-                }
-            };
-            some(JValue::Str(out.into()))
-        }
-        "$strLenCP" => some(JValue::Int(
-            a()?.first().map(text).unwrap_or_default().chars().count() as i64
-        )),
-        "$split" => {
-            let (x, y) = two(op)?;
-            match (x, y) {
-                (JValue::Str(t), JValue::Str(d)) if !d.is_empty() => {
-                    some(JValue::Array(t.split(&*d).map(|p| JValue::Str(p.into())).collect()))
-                }
-                _ => some(JValue::Null),
-            }
-        }
-        "$toString" => some(match a()?.into_iter().next().unwrap_or(JValue::Null) {
-            JValue::Null => JValue::Null,
-            v => JValue::Str(text(&v).into()),
-        }),
-        "$toInt" | "$toLong" | "$toDouble" | "$toDecimal" => {
-            let v = a()?.into_iter().next().unwrap_or(JValue::Null);
-            let x = match &v {
-                JValue::Str(t) => t.trim().parse::<f64>().ok(),
-                JValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-                v => num(v),
-            };
-            some(match x {
-                None => JValue::Null,
-                Some(x) if matches!(op, "$toInt" | "$toLong") => JValue::Int(x.trunc() as i64),
-                Some(x) => JValue::Float(x),
-            })
-        }
-        "$type" => some(JValue::Str(
-            match eval(arg, doc)? {
-                None => "missing",
-                Some(JValue::Null) => "null",
-                Some(JValue::Bool(_)) => "bool",
-                Some(JValue::Int(_) | JValue::UInt(_)) => "long",
-                Some(JValue::Float(_) | JValue::BigNum(_)) => "double",
-                Some(JValue::Str(_)) => "string",
-                Some(JValue::Array(_) | JValue::NdArray(_)) => "array",
-                Some(JValue::Object(_)) => "object",
-                Some(JValue::Ext { .. }) => "binData",
-            }
-            .into(),
-        )),
-        "$size" => match a()?.into_iter().next() {
-            Some(JValue::Array(items)) => some(JValue::Int(items.len() as i64)),
-            _ => Err(bad("$size needs an array")),
-        },
-        "$arrayElemAt" => {
-            let (x, i) = two(op)?;
-            match (x, num(&i)) {
-                (JValue::Array(items), Some(i)) => {
-                    let i = i as i64;
-                    let at = if i < 0 { items.len() as i64 + i } else { i };
-                    Ok(usize::try_from(at).ok().and_then(|k| items.get(k).cloned()))
-                }
-                _ => some(JValue::Null),
-            }
-        }
-        "$first" | "$last" => match a()?.into_iter().next() {
-            Some(JValue::Array(items)) => Ok(if op == "$first" { items.first() } else { items.last() }.cloned()),
-            _ => some(JValue::Null),
-        },
-        "$concatArrays" => {
-            let mut out = Vec::new();
-            for v in a()? {
-                match v {
-                    JValue::Array(items) => out.extend(items),
-                    JValue::Null => return some(JValue::Null),
-                    _ => return Err(bad("$concatArrays takes arrays")),
-                }
-            }
-            some(JValue::Array(out))
-        }
-        "$in" => {
-            let (x, list) = two(op)?;
-            match list {
-                JValue::Array(items) => some(JValue::Bool(items.iter().any(|i| compare(i, &x) == Ordering::Equal))),
-                _ => Err(bad("$in needs an array")),
-            }
-        }
-        "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte" | "$cmp" => {
-            let v = args(arg, doc)?;
-            let [x, y] = <[JValue; 2]>::try_from(v).map_err(|_| bad(format!("{op} takes two arguments")))?;
-            let o = compare(&x, &y);
-            some(match op {
-                "$eq" => JValue::Bool(o == Ordering::Equal),
-                "$ne" => JValue::Bool(o != Ordering::Equal),
-                "$gt" => JValue::Bool(o == Ordering::Greater),
-                "$gte" => JValue::Bool(o != Ordering::Less),
-                "$lt" => JValue::Bool(o == Ordering::Less),
-                "$lte" => JValue::Bool(o != Ordering::Greater),
-                _ => JValue::Int(o as i64),
-            })
-        }
-        "$and" => some(JValue::Bool(a()?.iter().all(truthy))),
-        "$or" => some(JValue::Bool(a()?.iter().any(truthy))),
-        "$not" => some(JValue::Bool(!a()?.first().is_some_and(truthy))),
-        "$cond" => {
-            let (c, t, f) = match arg {
-                JValue::Array(v) if v.len() == 3 => (&v[0], &v[1], &v[2]),
-                JValue::Object(o) => (
-                    o.get("if").ok_or_else(|| bad("$cond needs if"))?,
-                    o.get("then").ok_or_else(|| bad("$cond needs then"))?,
-                    o.get("else").ok_or_else(|| bad("$cond needs else"))?,
-                ),
-                _ => return Err(bad("$cond takes [if, then, else]")),
-            };
-            if eval(c, doc)?.as_ref().is_some_and(truthy) {
-                eval(t, doc)
-            } else {
-                eval(f, doc)
-            }
-        }
-        "$ifNull" => {
-            let JValue::Array(v) = arg else {
-                return Err(bad("$ifNull takes a list"));
-            };
-            for x in v {
-                match eval(x, doc)? {
-                    None | Some(JValue::Null) => continue,
-                    some_v => return Ok(some_v),
-                }
-            }
-            some(JValue::Null)
-        }
-        "$sum" | "$avg" | "$min" | "$max" => {
-            // over an array (or the arguments)
-            let mut v = a()?;
-            if let [JValue::Array(items)] = v.as_slice() {
-                v = items.clone();
-            }
-            let nums: Vec<&JValue> = v.iter().filter(|x| num(x).is_some()).collect();
-            some(match op {
-                "$sum" => number(nums.iter().filter_map(|x| num(x)).sum(), nums.iter().all(|x| is_int(x))),
-                "$avg" if nums.is_empty() => JValue::Null,
-                "$avg" => JValue::Float(nums.iter().filter_map(|x| num(x)).sum::<f64>() / nums.len() as f64),
-                "$min" => v
-                    .iter()
-                    .filter(|x| !matches!(x, JValue::Null))
-                    .min_by(|x, y| compare(x, y))
-                    .cloned()
-                    .unwrap_or(JValue::Null),
-                _ => v
-                    .iter()
-                    .filter(|x| !matches!(x, JValue::Null))
-                    .max_by(|x, y| compare(x, y))
-                    .cloned()
-                    .unwrap_or(JValue::Null),
-            })
-        }
-        other => Err(bad(format!("unknown expression operator {other}"))),
+fn named<'b>(arg: &'b JValue, op: &str) -> Result<&'b Object, ApiError> {
+    match arg {
+        JValue::Object(o) => Ok(o),
+        _ => Err(bad(format!("{op} takes an object"))),
     }
 }
 
-/// A `$group` accumulator's state.
+fn arg_of(o: &Object, k: &str, env: &Env) -> Result<JValue, ApiError> {
+    match o.get(k) {
+        Some(e) => Ok(eval(e, env)?.unwrap_or(JValue::Null)),
+        None => Ok(JValue::Null),
+    }
+}
+
+fn arr(v: JValue, op: &str) -> Result<Vec<JValue>, ApiError> {
+    match v {
+        JValue::Array(a) => Ok(a),
+        JValue::NdArray(a) => match a.to_nested() {
+            Some(JValue::Array(x)) => Ok(x),
+            _ => Err(bad(format!("{op} needs an array"))),
+        },
+        _ => Err(bad(format!("{op} needs an array"))),
+    }
+}
+
+// --- dates: ISO 8601 strings (UTC) or milliseconds since 1970 ---
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn iso(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3_600_000,
+        rem / 60_000 % 60,
+        rem / 1000 % 60,
+        rem % 1000
+    )
+}
+
+/// Milliseconds of a date: a number, or an ISO 8601 string (`2026-12-12`, with a time, `Z`
+/// or an offset).
+fn date_ms(v: &JValue) -> Option<i64> {
+    if let Some(x) = num(v) {
+        return Some(x as i64);
+    }
+    let JValue::Str(t) = v else { return None };
+    let t = t.trim();
+    let b = t.as_bytes();
+    let n = |a: usize, l: usize| -> Option<i64> { t.get(a..a + l)?.parse().ok() };
+    let (y, m, d) = (n(0, 4)?, n(5, 2)?, n(8, 2)?);
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let mut ms = days_from_civil(y, m, d) * 86_400_000;
+    if t.len() > 10 {
+        let rest = t.get(11..)?;
+        let (hh, mm) = (
+            rest.get(0..2)?.parse::<i64>().ok()?,
+            rest.get(3..5)?.parse::<i64>().ok()?,
+        );
+        let mut i = 5;
+        let mut secs = 0.0;
+        if rest.as_bytes().get(5) == Some(&b':') {
+            let end = rest[6..]
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .map_or(rest.len(), |k| k + 6);
+            secs = rest[6..end].parse::<f64>().ok()?;
+            i = end;
+        }
+        ms += hh * 3_600_000 + mm * 60_000 + (secs * 1000.0).round() as i64;
+        let zone = &rest[i..];
+        if let Some(sign) = zone.chars().next().filter(|c| *c == '+' || *c == '-') {
+            let z = zone[1..].replace(':', "");
+            let zh = z.get(0..2)?.parse::<i64>().ok()?;
+            let zm = z.get(2..4).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            let off = zh * 3_600_000 + zm * 60_000;
+            ms += if sign == '+' { -off } else { off };
+        }
+    }
+    Some(ms)
+}
+
+fn date_arg(arg: &JValue, env: &Env) -> Result<Option<i64>, ApiError> {
+    let v = match arg {
+        JValue::Object(o) if o.contains_key("date") => arg_of(o, "date", env)?,
+        e => eval(e, env)?.unwrap_or(JValue::Null),
+    };
+    Ok(date_ms(&v))
+}
+
+fn date_format(ms: i64, fmt: &str) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    let (y, m, d) = civil_from_days(days);
+    let jan1 = days_from_civil(y, 1, 1);
+    let mut out = String::new();
+    let mut it = fmt.chars();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('Y') => out.push_str(&format!("{y:04}")),
+            Some('m') => out.push_str(&format!("{m:02}")),
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('H') => out.push_str(&format!("{:02}", rem / 3_600_000)),
+            Some('M') => out.push_str(&format!("{:02}", rem / 60_000 % 60)),
+            Some('S') => out.push_str(&format!("{:02}", rem / 1000 % 60)),
+            Some('L') => out.push_str(&format!("{:03}", rem % 1000)),
+            Some('j') => out.push_str(&format!("{:03}", days - jan1 + 1)),
+            Some('w') => out.push_str(&format!("{}", (days + 4).rem_euclid(7) + 1)),
+            Some('u') => out.push_str(&format!("{}", (days + 3).rem_euclid(7) + 1)),
+            Some('z') => out.push_str("+0000"),
+            Some('Z') => out.push('0'),
+            Some('%') => out.push('%'),
+            Some(o) => {
+                out.push('%');
+                out.push(o);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+fn regex_of(o: &Object, env: &Env) -> Result<(String, regex::Regex), ApiError> {
+    let input = text(&arg_of(o, "input", env)?);
+    let pat = text(&arg_of(o, "regex", env)?);
+    let opts = text(&arg_of(o, "options", env)?);
+    let flags: String = opts.chars().filter(|c| "imsx".contains(*c)).collect();
+    let full = if flags.is_empty() {
+        pat
+    } else {
+        format!("(?{flags}){pat}")
+    };
+    let re = regex::Regex::new(&full).map_err(|e| bad(format!("bad regular expression: {e}")))?;
+    Ok((input, re))
+}
+
+fn regex_match_doc(input: &str, m: regex::Captures) -> JValue {
+    let whole = m.get(0).expect("a match");
+    let idx = input[..whole.start()].chars().count();
+    let caps: Vec<JValue> = m
+        .iter()
+        .skip(1)
+        .map(|c| c.map_or(JValue::Null, |c| st(c.as_str())))
+        .collect();
+    obj(vec![
+        ("match", st(whole.as_str())),
+        ("idx", JValue::Int(idx as i64)),
+        ("captures", JValue::Array(caps)),
+    ])
+}
+
+fn sort_values(list: &mut [JValue], by: &JValue) -> Result<(), ApiError> {
+    match by {
+        JValue::Object(spec) => {
+            let keys = sort_keys(spec)?;
+            list.sort_by(|a, b| cmp_by(a, b, &keys));
+        }
+        v => {
+            let desc = num(v) == Some(-1.0);
+            list.sort_by(|a, b| if desc { compare(b, a) } else { compare(a, b) });
+        }
+    }
+    Ok(())
+}
+
+fn obj_one(k: &str, v: JValue) -> Object {
+    let mut o = Object::new();
+    o.insert(k.into(), v);
+    o
+}
+
+fn rand01() -> f64 {
+    use std::sync::atomic::{AtomicU64, Ordering as O};
+    static S: AtomicU64 = AtomicU64::new(0);
+    let mut x = S.load(O::Relaxed);
+    if x == 0 {
+        x = now_ms() as u64 ^ 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    S.store(x, O::Relaxed);
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+fn percentiles(o: &Object, op: &str, env: &Env) -> Result<Vec<f64>, ApiError> {
+    if op == "$median" {
+        return Ok(vec![0.5]);
+    }
+    let p = arg_of(o, "p", env)?;
+    let ps: Vec<f64> = match p {
+        JValue::Array(l) => l
+            .iter()
+            .map(|x| num(x).ok_or_else(|| bad("$percentile's p are numbers")))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(bad("$percentile needs p, a list of numbers")),
+    };
+    if ps.iter().any(|x| !(0.0..=1.0).contains(x)) {
+        return Err(bad("$percentile's p are from 0 to 1"));
+    }
+    Ok(ps)
+}
+
+/// A percentile of sorted numbers, as MongoDB's `approximate` method gives exactly: the value
+/// at rank ceil(p * n).
+fn pctl(sorted: &[f64], p: f64) -> JValue {
+    if sorted.is_empty() {
+        return JValue::Null;
+    }
+    let rank = ((p * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
+    JValue::Float(sorted[rank - 1])
+}
+
+fn sort_keys(spec: &Object) -> Result<Vec<(Vec<String>, bool)>, ApiError> {
+    let keys: Vec<(Vec<String>, bool)> = spec
+        .iter()
+        .map(|(k, v)| match (num(v), v) {
+            (Some(1.0), _) => Ok((field_path(k), false)),
+            (Some(-1.0), _) => Ok((field_path(k), true)),
+            (_, JValue::Object(m)) if m.get("$meta").and_then(JValue::as_str).is_some() => {
+                Ok((vec![SCORE.to_string()], true))
+            }
+            _ => Err(bad("a sort takes 1 or -1 per field")),
+        })
+        .collect::<Result<_, _>>()?;
+    if keys.is_empty() {
+        return Err(bad("a sort needs a field"));
+    }
+    Ok(keys)
+}
+
+fn cmp_by(a: &JValue, b: &JValue, keys: &[(Vec<String>, bool)]) -> Ordering {
+    for (p, desc) in keys {
+        let x = get_path(a, p).unwrap_or(JValue::Null);
+        let y = get_path(b, p).unwrap_or(JValue::Null);
+        let o = compare(&x, &y);
+        if o != Ordering::Equal {
+            return if *desc { o.reverse() } else { o };
+        }
+    }
+    Ordering::Equal
+}
+
+#[path = "aggregate_ops.rs"]
+mod ops;
+use ops::operator;
+
+/// An accumulator's state.
 enum Acc {
     Count(i64),
     Sum(f64, bool),
@@ -477,10 +537,24 @@ enum Acc {
     Last(Option<JValue>),
     Push(Vec<JValue>),
     Set(Vec<JValue>),
+    Merge(Object),
+    StdDev(Vec<f64>, bool),
+    Pctl(Vec<f64>, Vec<f64>, bool),
+    /// `$top`/`$bottom`(`N`): (document, output) pairs, the sort, n, bottom, one value
+    Ranked(Vec<(JValue, JValue)>, Vec<(Vec<String>, bool)>, usize, bool, bool),
+    /// `$firstN`/`$lastN`/`$maxN`/`$minN`
+    Some_(Vec<JValue>, usize, &'static str),
 }
 
 impl Acc {
-    fn new(op: &str) -> Result<Acc, ApiError> {
+    /// An accumulator from its operator and argument (constants such as `n` read now).
+    fn new(op: &str, arg: &JValue, env: &Env) -> Result<Acc, ApiError> {
+        let n_of = |o: &Object| -> Result<usize, ApiError> {
+            num(&arg_of(o, "n", env)?)
+                .filter(|n| *n >= 1.0)
+                .map(|n| n as usize)
+                .ok_or_else(|| bad(format!("{op} needs n >= 1")))
+        };
         Ok(match op {
             "$count" => Acc::Count(0),
             "$sum" => Acc::Sum(0.0, true),
@@ -491,8 +565,42 @@ impl Acc {
             "$last" => Acc::Last(None),
             "$push" => Acc::Push(Vec::new()),
             "$addToSet" => Acc::Set(Vec::new()),
+            "$mergeObjects" => Acc::Merge(Object::new()),
+            "$stdDevPop" => Acc::StdDev(Vec::new(), false),
+            "$stdDevSamp" => Acc::StdDev(Vec::new(), true),
+            "$median" => Acc::Pctl(Vec::new(), vec![0.5], true),
+            "$percentile" => Acc::Pctl(Vec::new(), percentiles(named(arg, op)?, op, env)?, false),
+            "$top" | "$bottom" | "$topN" | "$bottomN" => {
+                let o = named(arg, op)?;
+                let sort = match o.get("sortBy") {
+                    Some(JValue::Object(s)) => sort_keys(s)?,
+                    _ => return Err(bad(format!("{op} needs sortBy"))),
+                };
+                let n = if op.ends_with('N') { n_of(o)? } else { 1 };
+                Acc::Ranked(Vec::new(), sort, n, op.starts_with("$bottom"), !op.ends_with('N'))
+            }
+            "$firstN" | "$lastN" | "$maxN" | "$minN" => {
+                let n = n_of(named(arg, op)?)?;
+                let kind = match op {
+                    "$firstN" => "first",
+                    "$lastN" => "last",
+                    "$maxN" => "max",
+                    _ => "min",
+                };
+                Acc::Some_(Vec::new(), n, kind)
+            }
             other => return Err(bad(format!("unknown accumulator {other}"))),
         })
+    }
+
+    /// The expression an accumulator reads of each document (`None` for `$count`).
+    fn input(op: &str, arg: &JValue) -> Option<JValue> {
+        match op {
+            "$count" => None,
+            "$median" | "$percentile" | "$firstN" | "$lastN" | "$maxN" | "$minN" => arg.get("input").cloned(),
+            "$top" | "$bottom" | "$topN" | "$bottomN" => arg.get("output").cloned(),
+            _ => Some(arg.clone()),
+        }
     }
 
     fn add(&mut self, v: Option<JValue>) {
@@ -537,10 +645,54 @@ impl Acc {
             }
             Acc::Set(list) => {
                 if let Some(x) = v {
-                    if !list.iter().any(|y| compare(y, &x) == Ordering::Equal) {
+                    if !list.iter().any(|y| eq(y, &x)) {
                         list.push(x);
                     }
                 }
+            }
+            Acc::Merge(o) => {
+                if let Some(JValue::Object(x)) = v {
+                    o.extend(x);
+                }
+            }
+            Acc::StdDev(xs, _) | Acc::Pctl(xs, _, _) => {
+                if let Some(x) = v.as_ref().and_then(num) {
+                    xs.push(x);
+                }
+            }
+            Acc::Ranked(..) => {}
+            Acc::Some_(list, n, kind) => {
+                if let Some(x) = v {
+                    if (*kind == "max" || *kind == "min") && matches!(x, JValue::Null) {
+                        return;
+                    }
+                    list.push(x);
+                    if *kind == "first" && list.len() > *n {
+                        list.pop();
+                    }
+                    if *kind == "last" && list.len() > *n {
+                        list.remove(0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `$top` and the like see the whole document (to sort by) with the output.
+    fn add_doc(&mut self, doc: &JValue, out: Option<JValue>) {
+        if let Acc::Ranked(list, sort, n, bottom, _) = self {
+            list.push((doc.clone(), out.unwrap_or(JValue::Null)));
+            if list.len() > 4 * *n + 64 {
+                let (sort, bottom) = (sort.clone(), *bottom);
+                list.sort_by(|a, b| {
+                    let o = cmp_by(&a.0, &b.0, &sort);
+                    if bottom {
+                        o.reverse()
+                    } else {
+                        o
+                    }
+                });
+                list.truncate(*n);
             }
         }
     }
@@ -553,18 +705,118 @@ impl Acc {
             Acc::Avg(s, n) => JValue::Float(s / n as f64),
             Acc::Min(m) | Acc::Max(m) | Acc::First(m) | Acc::Last(m) => m.unwrap_or(JValue::Null),
             Acc::Push(l) | Acc::Set(l) => JValue::Array(l),
+            Acc::Merge(o) => JValue::Object(o),
+            Acc::StdDev(xs, samp) => {
+                let n = xs.len() as f64;
+                if xs.is_empty() || (samp && xs.len() < 2) {
+                    return JValue::Null;
+                }
+                let mean = xs.iter().sum::<f64>() / n;
+                let ss: f64 = xs.iter().map(|x| (x - mean).powi(2)).sum();
+                JValue::Float((ss / if samp { n - 1.0 } else { n }).sqrt())
+            }
+            Acc::Pctl(mut xs, ps, median) => {
+                xs.sort_by(f64::total_cmp);
+                let out: Vec<JValue> = ps.iter().map(|p| pctl(&xs, *p)).collect();
+                if median {
+                    out.into_iter().next().unwrap_or(JValue::Null)
+                } else {
+                    JValue::Array(out)
+                }
+            }
+            Acc::Ranked(mut list, sort, n, bottom, single) => {
+                list.sort_by(|a, b| {
+                    let o = cmp_by(&a.0, &b.0, &sort);
+                    if bottom {
+                        o.reverse()
+                    } else {
+                        o
+                    }
+                });
+                list.truncate(n);
+                let outs: Vec<JValue> = list.into_iter().map(|(_, o)| o).collect();
+                if single {
+                    outs.into_iter().next().unwrap_or(JValue::Null)
+                } else {
+                    JValue::Array(outs)
+                }
+            }
+            Acc::Some_(mut list, n, kind) => {
+                match kind {
+                    "max" => list.sort_by(|a, b| compare(b, a)),
+                    "min" => list.sort_by(compare),
+                    _ => {}
+                }
+                list.truncate(n);
+                JValue::Array(list)
+            }
         }
     }
 }
 
-/// What a pipeline may hold in memory at once.
-struct Budget {
-    max: usize,
+/// Accumulators of a stage's spec (`{name: {$op: arg}}`), checked.
+fn accumulators(spec: &Object, skip: &[&str]) -> Result<Vec<(String, String, JValue)>, ApiError> {
+    spec.iter()
+        .filter(|(k, _)| !skip.contains(&&***k))
+        .map(|(k, v)| {
+            let o = named(v, "an accumulator")?;
+            let (op, e) = o
+                .iter()
+                .next()
+                .filter(|_| o.len() == 1)
+                .ok_or_else(|| bad(format!("{k} needs one accumulator")))?;
+            Ok((k.to_string(), op.to_string(), e.clone()))
+        })
+        .collect()
 }
 
-impl Budget {
+/// Runs accumulators over documents.
+fn accumulate(
+    accs: &[(String, String, JValue)],
+    docs: &[&JValue],
+    vars: &[(String, JValue)],
+) -> Result<Object, ApiError> {
+    let nothing = JValue::Null;
+    let mut states: Vec<Acc> = Vec::with_capacity(accs.len());
+    for (_, op, arg) in accs {
+        states.push(Acc::new(op, arg, &Env::of(&nothing, vars))?);
+    }
+    let inputs: Vec<Option<JValue>> = accs.iter().map(|(_, op, arg)| Acc::input(op, arg)).collect();
+    for d in docs {
+        let env = Env::of(d, vars);
+        for (i, input) in inputs.iter().enumerate() {
+            let v = match input {
+                Some(e) => eval(e, &env)?,
+                None => None,
+            };
+            if matches!(states[i], Acc::Ranked(..)) {
+                states[i].add_doc(d, v);
+            } else {
+                states[i].add(v);
+            }
+        }
+    }
+    let mut o = Object::new();
+    for ((name, _, _), a) in accs.iter().zip(states) {
+        o.insert(name.as_str().into(), a.finish());
+    }
+    Ok(o)
+}
+
+/// What the pipeline may hold, and where it reads from.
+pub(crate) struct Ctx<'a> {
+    pub couch: &'a Couch,
+    pub h: &'a DbHandle,
+    pub req: &'a Req,
+    pub max: usize,
+}
+
+impl Ctx<'_> {
+    pub(crate) fn check_docs(&self, docs: &[JValue]) -> Result<(), ApiError> {
+        self.check(docs)
+    }
+
     fn check(&self, docs: &[JValue]) -> Result<(), ApiError> {
-        // about: a value as JSON (sampled for long lists)
         let n = docs.len();
         if n == 0 {
             return Ok(());
@@ -584,6 +836,48 @@ impl Budget {
         }
         Ok(())
     }
+
+    /// The documents of another database of the server that match a selector, as the user may
+    /// read them.
+    fn docs_of(&self, db: &str, selector: JValue) -> Result<Vec<JValue>, ApiError> {
+        let h = self.couch.get_db(db)?;
+        crate::access::check_member(self.couch, &h, self.req)?;
+        Ok(find_with_stats(&h, self.req, selector, None, None)?.0)
+    }
+}
+
+fn find_with_stats(
+    h: &DbHandle,
+    req: &Req,
+    selector: JValue,
+    fields: Option<&[Vec<String>]>,
+    use_index: Option<&JValue>,
+) -> Result<(Vec<JValue>, JValue), ApiError> {
+    let mut find = Object::new();
+    find.insert("selector".into(), selector);
+    find.insert("limit".into(), JValue::Int(i64::MAX));
+    find.insert("execution_stats".into(), JValue::Bool(true));
+    if let Some(f) = fields {
+        find.insert(
+            "fields".into(),
+            JValue::Array(f.iter().map(|p| s(field_name(p))).collect()),
+        );
+    }
+    if let Some(u) = use_index {
+        find.insert("use_index".into(), u.clone());
+    }
+    let sub = Req {
+        method: Method::POST,
+        query: Vec::new(),
+        body: JValue::Object(find).to_json_string().into(),
+        ..req.clone()
+    };
+    let found = crate::find::find_value(h, &sub)?;
+    let docs = match found.get("docs") {
+        Some(JValue::Array(d)) => d.clone(),
+        _ => Vec::new(),
+    };
+    Ok((docs, found))
 }
 
 fn spec_object<'a>(v: &'a JValue, stage: &str) -> Result<&'a Object, ApiError> {
@@ -602,288 +896,31 @@ fn int_arg(v: &JValue, stage: &str) -> Result<usize, ApiError> {
     }
 }
 
-/// `$project`: an inclusion (fields named with 1 or true, or computed) or an exclusion (with 0
-/// or false); `_id` stays unless excluded.
-fn project(spec: &Object, docs: Vec<JValue>) -> Result<Vec<JValue>, ApiError> {
-    let excl = |v: &JValue| matches!(v, JValue::Int(0) | JValue::Bool(false)) || num(v) == Some(0.0);
-    let incl = |v: &JValue| matches!(v, JValue::Bool(true)) || (num(v).is_some_and(|x| x != 0.0));
-    let others: Vec<(&str, &JValue)> = spec
-        .iter()
-        .filter(|(k, _)| &***k != "_id")
-        .map(|(k, v)| (&**k, v))
-        .collect();
-    let exclusion = !others.is_empty() && others.iter().all(|(_, v)| excl(v));
-    if !exclusion && others.iter().any(|(_, v)| excl(v)) {
-        return Err(bad("$project cannot mix inclusion and exclusion (but of _id)"));
-    }
-    let drop_id = spec.get("_id").is_some_and(excl);
-    let mut out = Vec::with_capacity(docs.len());
-    for d in docs {
-        let JValue::Object(src) = &d else { continue };
-        if exclusion {
-            let mut o = src.clone();
-            for (k, _) in &others {
-                remove_path(&mut o, &field_path(k));
-            }
-            if drop_id {
-                o.shift_remove("_id");
-            }
-            out.push(JValue::Object(o));
-            continue;
-        }
-        let mut o = Object::new();
-        if !drop_id {
-            match spec.get("_id") {
-                Some(e) if !incl(e) && !excl(e) => {
-                    if let Some(v) = eval(e, &d)? {
-                        o.insert("_id".into(), v);
-                    }
-                }
-                _ => {
-                    if let Some(v) = src.get("_id") {
-                        o.insert("_id".into(), v.clone());
-                    }
-                }
-            }
-        }
-        for (k, v) in &others {
-            let path = field_path(k);
-            let val = if incl(v) { get_path(&d, &path) } else { eval(v, &d)? };
-            if let Some(val) = val {
-                set_path(&mut o, &path, val);
-            }
-        }
-        out.push(JValue::Object(o));
-    }
-    Ok(out)
-}
-
-fn group(spec: &Object, docs: Vec<JValue>) -> Result<Vec<JValue>, ApiError> {
-    let id_expr = spec.get("_id").ok_or_else(|| bad("$group needs an _id"))?;
-    let accs: Vec<(&str, &str, &JValue)> = spec
-        .iter()
-        .filter(|(k, _)| &***k != "_id")
-        .map(|(k, v)| {
-            let o = spec_object(v, "an accumulator")?;
-            let (op, e) = o
-                .iter()
-                .next()
-                .filter(|_| o.len() == 1)
-                .ok_or_else(|| bad(format!("{k} needs one accumulator")))?;
-            Ok((&**k, &**op, e))
-        })
-        .collect::<Result<_, ApiError>>()?;
-    // groups in the order first seen
-    let mut keys: Vec<JValue> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
-    let mut states: Vec<Vec<Acc>> = Vec::new();
-    for d in &docs {
-        let key = eval(id_expr, d)?.unwrap_or(JValue::Null);
-        let k = key.to_json_string();
-        let i = match at.get(&k) {
-            Some(i) => *i,
-            None => {
-                keys.push(key);
-                states.push(accs.iter().map(|(_, op, _)| Acc::new(op)).collect::<Result<_, _>>()?);
-                at.insert(k, keys.len() - 1);
-                keys.len() - 1
-            }
-        };
-        for (j, (_, op, e)) in accs.iter().enumerate() {
-            let v = if *op == "$count" { None } else { eval(e, d)? };
-            states[i][j].add(v);
-        }
-    }
-    Ok(keys
-        .into_iter()
-        .zip(states)
-        .map(|(k, st)| {
-            let mut o = Object::new();
-            o.insert("_id".into(), k);
-            for ((name, _, _), a) in accs.iter().zip(st) {
-                o.insert((*name).into(), a.finish());
-            }
-            JValue::Object(o)
-        })
-        .collect())
-}
-
-fn unwind(spec: &JValue, docs: Vec<JValue>) -> Result<Vec<JValue>, ApiError> {
-    let (path, keep_empty, index) = match spec {
-        JValue::Str(p) => (p.to_string(), false, None),
-        JValue::Object(o) => (
-            o.get("path")
-                .and_then(JValue::as_str)
-                .ok_or_else(|| bad("$unwind needs a path"))?
-                .to_string(),
-            matches!(o.get("preserveNullAndEmptyArrays"), Some(JValue::Bool(true))),
-            o.get("includeArrayIndex").and_then(JValue::as_str).map(String::from),
-        ),
-        _ => return Err(bad("$unwind takes a path")),
+/// A `$match`: its selector and its `$expr`.
+fn match_parts(spec: &JValue) -> Result<(Option<Selector>, Option<JValue>), ApiError> {
+    let o = spec_object(spec, "$match")?;
+    let mut rest = o.clone();
+    let expr = rest.shift_remove("$expr");
+    let sel = if rest.is_empty() && expr.is_some() {
+        None
+    } else {
+        Some(Selector::parse(&JValue::Object(rest)).map_err(|e| bad(e.0))?)
     };
-    let p = field_path(
-        path.strip_prefix('$')
-            .ok_or_else(|| bad("$unwind's path starts with $"))?,
-    );
-    let mut out = Vec::new();
-    for d in docs {
-        let JValue::Object(o) = &d else { continue };
-        match get_path(&d, &p) {
-            Some(JValue::Array(items)) if !items.is_empty() => {
-                for (i, x) in items.into_iter().enumerate() {
-                    let mut n = o.clone();
-                    set_path(&mut n, &p, x);
-                    if let Some(ix) = &index {
-                        n.insert(ix.as_str().into(), JValue::Int(i as i64));
-                    }
-                    out.push(JValue::Object(n));
-                }
-            }
-            Some(JValue::Array(_)) | Some(JValue::Null) | None => {
-                if keep_empty {
-                    let mut n = o.clone();
-                    if let Some(ix) = &index {
-                        n.insert(ix.as_str().into(), JValue::Null);
-                    }
-                    out.push(JValue::Object(n));
-                }
-            }
-            // a value that is not an array is one item
-            Some(_) => {
-                let mut n = o.clone();
-                if let Some(ix) = &index {
-                    n.insert(ix.as_str().into(), JValue::Null);
-                }
-                out.push(JValue::Object(n));
-            }
-        }
-    }
-    Ok(out)
+    Ok((sel, expr))
 }
 
-fn sort(spec: &Object, mut docs: Vec<JValue>) -> Result<Vec<JValue>, ApiError> {
-    let keys: Vec<(Vec<String>, bool)> = spec
-        .iter()
-        .map(|(k, v)| match num(v) {
-            Some(1.0) => Ok((field_path(k), false)),
-            Some(-1.0) => Ok((field_path(k), true)),
-            _ => Err(bad("$sort takes 1 or -1 per field")),
-        })
-        .collect::<Result<_, _>>()?;
-    if keys.is_empty() {
-        return Err(bad("$sort needs a field"));
+fn has_vars(v: &JValue) -> bool {
+    match v {
+        JValue::Str(s) => s.starts_with("$$"),
+        JValue::Array(l) => l.iter().any(has_vars),
+        JValue::Object(o) => o.iter().any(|(k, x)| &**k == "$expr" || has_vars(x)),
+        _ => false,
     }
-    docs.sort_by(|a, b| {
-        for (p, desc) in &keys {
-            let x = get_path(a, p).unwrap_or(JValue::Null);
-            let y = get_path(b, p).unwrap_or(JValue::Null);
-            let o = compare(&x, &y);
-            if o != Ordering::Equal {
-                return if *desc { o.reverse() } else { o };
-            }
-        }
-        Ordering::Equal
-    });
-    Ok(docs)
 }
 
-/// Runs stages on documents.
-fn run(stages: &[JValue], mut docs: Vec<JValue>, budget: &Budget) -> Result<Vec<JValue>, ApiError> {
-    for st in stages {
-        let o = spec_object(st, "a stage")?;
-        let (name, spec) = o
-            .iter()
-            .next()
-            .filter(|_| o.len() == 1)
-            .ok_or_else(|| bad("a stage is one {\"$name\": spec}"))?;
-        docs = match &**name {
-            "$match" => {
-                let sel = Selector::parse(spec).map_err(|e| bad(e.0))?;
-                docs.into_iter().filter(|d| sel.matches(d)).collect()
-            }
-            "$project" => project(spec_object(spec, "$project")?, docs)?,
-            "$addFields" | "$set" => {
-                let spec = spec_object(spec, name)?;
-                let mut out = Vec::with_capacity(docs.len());
-                for d in docs {
-                    let JValue::Object(mut o) = d.clone() else { continue };
-                    for (k, e) in spec {
-                        let p = field_path(k);
-                        match eval(e, &d)? {
-                            Some(v) => set_path(&mut o, &p, v),
-                            None => remove_path(&mut o, &p),
-                        }
-                    }
-                    out.push(JValue::Object(o));
-                }
-                out
-            }
-            "$unset" => {
-                let fields: Vec<Vec<String>> = match spec {
-                    JValue::Str(f) => vec![field_path(f)],
-                    JValue::Array(l) => l.iter().filter_map(JValue::as_str).map(field_path).collect(),
-                    _ => return Err(bad("$unset takes a field or a list")),
-                };
-                docs.into_iter()
-                    .map(|d| match d {
-                        JValue::Object(mut o) => {
-                            for f in &fields {
-                                remove_path(&mut o, f);
-                            }
-                            JValue::Object(o)
-                        }
-                        d => d,
-                    })
-                    .collect()
-            }
-            "$group" => {
-                budget.check(&docs)?;
-                group(spec_object(spec, "$group")?, docs)?
-            }
-            "$unwind" => unwind(spec, docs)?,
-            "$sort" => {
-                budget.check(&docs)?;
-                sort(spec_object(spec, "$sort")?, docs)?
-            }
-            "$skip" => docs.into_iter().skip(int_arg(spec, "$skip")?).collect(),
-            "$limit" => docs.into_iter().take(int_arg(spec, "$limit")?).collect(),
-            "$count" => {
-                let field = spec
-                    .as_str()
-                    .filter(|f| !f.is_empty() && !f.starts_with('$'))
-                    .ok_or_else(|| bad("$count takes a field name"))?;
-                if docs.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![obj(vec![(field, JValue::Int(docs.len() as i64))])]
-                }
-            }
-            "$sortByCount" => {
-                let mut g = Object::new();
-                g.insert("_id".into(), spec.clone());
-                g.insert("count".into(), obj(vec![("$sum", JValue::Int(1))]));
-                let grouped = group(&g, docs)?;
-                let mut by = Object::new();
-                by.insert("count".into(), JValue::Int(-1));
-                sort(&by, grouped)?
-            }
-            "$facet" => {
-                budget.check(&docs)?;
-                let spec = spec_object(spec, "$facet")?;
-                let mut o = Object::new();
-                for (k, sub) in spec {
-                    let JValue::Array(stages) = sub else {
-                        return Err(bad(format!("$facet {k} takes a pipeline")));
-                    };
-                    o.insert(k.clone(), JValue::Array(run(stages, docs.clone(), budget)?));
-                }
-                vec![JValue::Object(o)]
-            }
-            other => return Err(bad(format!("unknown or unsupported stage {other}"))),
-        };
-    }
-    Ok(docs)
-}
+#[path = "aggregate_stages.rs"]
+mod stages;
+pub(crate) use stages::run;
 
 /// The field paths an expression reads.
 fn expr_fields(e: &JValue, out: &mut Vec<Vec<String>>) {
@@ -900,7 +937,16 @@ fn expr_fields(e: &JValue, out: &mut Vec<Vec<String>>) {
                 out.push(vec![f.to_string()]);
                 return;
             }
-            o.values().for_each(|x| expr_fields(x, out));
+            for (k, x) in o {
+                // a sort names its fields as keys ($top's, $setWindowFields' sortBy)
+                if &**k == "sortBy" {
+                    if let JValue::Object(s) = x {
+                        out.extend(s.keys().map(|f| field_path(f)));
+                        continue;
+                    }
+                }
+                expr_fields(x, out);
+            }
         }
         _ => {}
     }
@@ -908,17 +954,22 @@ fn expr_fields(e: &JValue, out: &mut Vec<Vec<String>>) {
 
 /// The fields a pipeline reads of the documents, or `None` when it passes whole documents on
 /// (to its output, or to an expression of the whole document).
-fn needed_fields(stages: &[JValue]) -> Option<Vec<Vec<String>>> {
+pub(crate) fn needed_fields(stages: &[JValue]) -> Option<Vec<Vec<String>>> {
     let mut out: Vec<Vec<String>> = vec![vec!["_id".into()]];
     for st in stages {
         let JValue::Object(o) = st else { return None };
         let (name, spec) = o.iter().next()?;
         match &**name {
             "$match" => {
-                let sel = Selector::parse(spec).ok()?;
-                out.extend(sel.fields().iter().map(|f| field_path(f)));
+                let (sel, expr) = match_parts(spec).ok()?;
+                if let Some(sel) = sel {
+                    out.extend(sel.fields().iter().map(|f| field_path(f)));
+                }
+                if let Some(e) = expr {
+                    expr_fields(&e, &mut out);
+                }
             }
-            "$group" | "$sortByCount" => {
+            "$group" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$replaceRoot" | "$replaceWith" => {
                 expr_fields(spec, &mut out);
                 return finish(out);
             }
@@ -928,7 +979,7 @@ fn needed_fields(stages: &[JValue]) -> Option<Vec<Vec<String>>> {
                     .iter()
                     .filter(|(k, _)| &***k != "_id")
                     .all(|(_, v)| matches!(v, JValue::Int(0) | JValue::Bool(false)));
-                if exclusion && p.len() > usize::from(p.contains_key("_id")) {
+                if exclusion {
                     return None;
                 }
                 for (k, v) in p {
@@ -950,8 +1001,25 @@ fn needed_fields(stages: &[JValue]) -> Option<Vec<Vec<String>>> {
                 }
                 return finish(out);
             }
-            "$addFields" | "$set" | "$unwind" | "$sort" => expr_fields(spec, &mut out),
-            "$skip" | "$limit" | "$unset" => {}
+            "$sort" => {
+                let JValue::Object(s) = spec else { return None };
+                out.extend(s.keys().map(|f| field_path(f)));
+            }
+            "$addFields" | "$set" | "$unwind" | "$setWindowFields" | "$fill" => expr_fields(spec, &mut out),
+            "$lookup" => {
+                if let Some(JValue::Str(l)) = spec.get("localField") {
+                    out.push(field_path(l));
+                }
+                if let Some(l) = spec.get("let") {
+                    expr_fields(l, &mut out);
+                }
+            }
+            "$graphLookup" => {
+                if let Some(e) = spec.get("startWith") {
+                    expr_fields(e, &mut out);
+                }
+            }
+            "$skip" | "$limit" | "$unset" | "$sample" => {}
             _ => return None,
         }
     }
@@ -974,31 +1042,24 @@ fn finish(out: Vec<Vec<String>>) -> Option<Vec<Vec<String>>> {
 }
 
 /// A field path as `_find`'s `fields` names it.
-fn field_name(p: &[String]) -> String {
+pub(crate) fn field_name(p: &[String]) -> String {
     p.iter().map(|x| x.replace('.', "\\.")).collect::<Vec<_>>().join(".")
 }
 
-/// `POST /{db}/_aggregate` (and `GET` with `pipeline=`).
-pub fn aggregate(couch: &crate::couch::Couch, h: &DbHandle, req: &Req) -> ApiResult {
-    let t0 = std::time::Instant::now();
-    let body = match req.method {
-        Method::POST => req.json_object()?,
-        Method::GET => {
-            let mut o = Object::new();
-            if let Some(p) = req.json_param("pipeline")? {
-                o.insert("pipeline".into(), p);
-            }
-            o
+/// Leaves out what only the pipeline uses (a search score kept for `$meta`).
+fn strip(v: JValue) -> JValue {
+    match v {
+        JValue::Object(mut o) => {
+            o.shift_remove(SCORE);
+            JValue::Object(o)
         }
-        _ => return Err(ApiError::method_not_allowed("GET,POST")),
-    };
-    let stages = match body.get("pipeline") {
-        Some(JValue::Array(l)) => l.clone(),
-        _ => return Err(bad("the request needs a \"pipeline\": a list of stages")),
-    };
-    // MongoDB's form of $text in $match: {"$text": {"$search": "..."}}
-    let mut stages = stages;
-    for st in &mut stages {
+        v => v,
+    }
+}
+
+/// MongoDB's `{"$text": {"$search": ...}}` in a `$match`, as Mango's `{"$text": ...}`.
+fn mongo_text(stages: &mut [JValue]) {
+    for st in stages {
         if let JValue::Object(o) = st {
             if let Some(JValue::Object(m)) = o.get_mut("$match") {
                 if let Some(JValue::Object(t)) = m.get("$text").cloned() {
@@ -1009,66 +1070,135 @@ pub fn aggregate(couch: &crate::couch::Couch, h: &DbHandle, req: &Req) -> ApiRes
             }
         }
     }
-    // the leading $match goes to _find, with only the fields the pipeline reads
-    let (selector, rest) = match stages.first() {
-        Some(JValue::Object(o)) if o.len() == 1 && o.contains_key("$match") => (o["$match"].clone(), &stages[1..]),
-        _ => (JValue::Object(Object::new()), &stages[..]),
-    };
-    let fields = needed_fields(rest);
-    let mut find = Object::new();
-    find.insert("selector".into(), selector);
-    find.insert("limit".into(), JValue::Int(i64::MAX));
-    find.insert("execution_stats".into(), JValue::Bool(true));
-    if let Some(f) = &fields {
-        find.insert(
-            "fields".into(),
-            JValue::Array(f.iter().map(|p| s(field_name(p))).collect()),
-        );
+}
+
+/// What a pipeline starts from: documents, the stages after, how they were read.
+struct Input {
+    docs: Vec<JValue>,
+    rest: Vec<JValue>,
+    stats: Vec<(&'static str, JValue)>,
+    warning: Option<JValue>,
+}
+
+fn fields_json(f: &Option<Vec<Vec<String>>>) -> JValue {
+    match f {
+        Some(f) => JValue::Array(f.iter().map(|p| s(field_name(p))).collect()),
+        None => s("all"),
     }
-    if let Some(u) = body.get("use_index") {
-        find.insert("use_index".into(), u.clone());
+}
+
+fn input(ctx: &Ctx, stages: Vec<JValue>, use_index: Option<&JValue>, explain: bool) -> Result<Input, ApiError> {
+    if let Some(JValue::Object(o)) = stages.first() {
+        // $documents: literal documents
+        if let Some(d) = o.get("$documents") {
+            let nothing = JValue::Null;
+            let docs = match eval(d, &Env::of(&nothing, &[]))? {
+                Some(JValue::Array(l)) => l,
+                _ => return Err(bad("$documents takes a list of documents")),
+            };
+            return Ok(Input {
+                docs,
+                rest: stages[1..].to_vec(),
+                stats: vec![("input", s("$documents"))],
+                warning: None,
+            });
+        }
+        if o.contains_key("$search") || o.contains_key("$searchMeta") {
+            let fields = needed_fields(&stages[1..]);
+            let (docs, info) = crate::aggregate_search::search_stage(ctx, &stages[0], fields.as_deref(), explain)?;
+            return Ok(Input {
+                docs,
+                rest: stages[1..].to_vec(),
+                stats: info,
+                warning: None,
+            });
+        }
     }
-    let sub = Req {
-        method: Method::POST,
-        query: Vec::new(),
-        body: JValue::Object(find).to_json_string().into(),
-        ..req.clone()
+    // the leading $matches (without $expr) are one _find
+    let mut selectors = Vec::new();
+    let mut k = 0;
+    while let Some(JValue::Object(o)) = stages.get(k) {
+        match o.get("$match") {
+            Some(JValue::Object(m)) if o.len() == 1 && !m.contains_key("$expr") => {
+                selectors.push(JValue::Object(m.clone()));
+                k += 1;
+            }
+            _ => break,
+        }
+    }
+    let selector = match selectors.len() {
+        0 => JValue::Object(Object::new()),
+        1 => selectors.pop().expect("one"),
+        _ => obj(vec![("$and", JValue::Array(selectors))]),
     };
-    let found = crate::find::find_value(h, &sub)?;
-    let docs = match found.get("docs") {
-        Some(JValue::Array(d)) => d.clone(),
-        _ => Vec::new(),
-    };
+    let rest = stages[k..].to_vec();
+    let fields = needed_fields(&rest);
+    if explain {
+        let mut find = Object::new();
+        find.insert("selector".into(), selector.clone());
+        if let Some(u) = use_index {
+            find.insert("use_index".into(), u.clone());
+        }
+        let sub = Req {
+            method: Method::POST,
+            query: Vec::new(),
+            body: JValue::Object(find).to_json_string().into(),
+            ..ctx.req.clone()
+        };
+        let plan = crate::find::explain_value(ctx.h, &sub)?;
+        return Ok(Input {
+            docs: Vec::new(),
+            rest,
+            stats: vec![
+                ("input", s("_find")),
+                ("selector", selector),
+                ("index", plan.get("index").cloned().unwrap_or(JValue::Null)),
+                ("fields_read", fields_json(&fields)),
+            ],
+            warning: None,
+        });
+    }
+    let (docs, found) = find_with_stats(ctx.h, ctx.req, selector, fields.as_deref(), use_index)?;
     let examined = found
         .get("execution_stats")
         .and_then(|s| s.get("total_docs_examined"))
         .cloned()
         .unwrap_or(JValue::Int(0));
-    let max = crate::node::setting(couch, "aggregate", "max_memory")
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(100 << 20);
-    let out = run(rest, docs, &Budget { max })?;
+    Ok(Input {
+        docs,
+        rest,
+        stats: vec![("docs_examined", examined), ("fields_read", fields_json(&fields))],
+        warning: found.get("warning").cloned(),
+    })
+}
+
+/// Runs a request's pipeline.
+pub(crate) fn execute(ctx: &Ctx, body: &Object) -> Result<JValue, ApiError> {
+    let t0 = std::time::Instant::now();
+    let mut stages = match body.get("pipeline") {
+        Some(JValue::Array(l)) => l.clone(),
+        _ => return Err(bad("the request needs a \"pipeline\": a list of stages")),
+    };
+    mongo_text(&mut stages);
+    let vars: Vec<(String, JValue)> = match body.get("vars").or_else(|| body.get("let")) {
+        Some(JValue::Object(v)) => v.iter().map(|(k, x)| (k.to_string(), x.clone())).collect(),
+        _ => Vec::new(),
+    };
+    let inp = input(ctx, stages, body.get("use_index"), false)?;
+    let out: Vec<JValue> = run(ctx, &inp.rest, inp.docs, &vars)?.into_iter().map(strip).collect();
     let mut resp = vec![("docs", JValue::Array(out))];
-    if let Some(w) = found.get("warning") {
-        resp.push(("warning", w.clone()));
+    if let Some(w) = inp.warning {
+        resp.push(("warning", w));
     }
     if matches!(body.get("execution_stats"), Some(JValue::Bool(true))) {
-        resp.push((
-            "execution_stats",
-            obj(vec![
-                ("docs_examined", examined),
-                (
-                    "fields_read",
-                    match &fields {
-                        Some(f) => JValue::Array(f.iter().map(|p| s(field_name(p))).collect()),
-                        None => s("all"),
-                    },
-                ),
-                ("execution_time_ms", JValue::Float(t0.elapsed().as_secs_f64() * 1000.0)),
-            ]),
-        ));
+        let mut stats = inp.stats;
+        stats.push(("execution_time_ms", JValue::Float(t0.elapsed().as_secs_f64() * 1000.0)));
+        resp.push(("execution_stats", obj(stats)));
     }
-    let v = obj(resp);
+    Ok(obj(resp))
+}
+
+fn reply(req: &Req, v: JValue) -> ApiResult {
     if let Some(max) = req.max_inline {
         let n = v.to_json_string().len() as u64;
         if n > max {
@@ -1082,6 +1212,107 @@ pub fn aggregate(couch: &crate::couch::Couch, h: &DbHandle, req: &Req) -> ApiRes
     Ok(req.reply(200, &v))
 }
 
+fn ctx<'a>(couch: &'a Couch, h: &'a DbHandle, req: &'a Req) -> Ctx<'a> {
+    let max = crate::node::setting(couch, "aggregate", "max_memory")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(100 << 20);
+    Ctx { couch, h, req, max }
+}
+
+fn request_body(req: &Req) -> Result<Object, ApiError> {
+    match req.method {
+        Method::POST => req.json_object(),
+        Method::GET => {
+            let mut o = Object::new();
+            for k in ["pipeline", "vars", "use_index"] {
+                if let Some(p) = req.json_param(k)? {
+                    o.insert(k.into(), p);
+                }
+            }
+            if req.param("execution_stats") == Some("true") {
+                o.insert("execution_stats".into(), JValue::Bool(true));
+            }
+            Ok(o)
+        }
+        _ => Err(ApiError::method_not_allowed("GET,POST")),
+    }
+}
+
+/// `POST /{db}/_aggregate` (and `GET` with `pipeline=`).
+pub fn aggregate(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
+    let body = request_body(req)?;
+    reply(req, execute(&ctx(couch, h, req), &body)?)
+}
+
+/// `POST /{db}/_aggregate/_explain`: where the documents come from (the `_find` plan and the
+/// fields read, or the search), and the stages after.
+pub fn explain(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
+    let body = request_body(req)?;
+    let mut stages = match body.get("pipeline") {
+        Some(JValue::Array(l)) => l.clone(),
+        _ => return Err(bad("the request needs a \"pipeline\": a list of stages")),
+    };
+    mongo_text(&mut stages);
+    let c = ctx(couch, h, req);
+    let inp = input(&c, stages, body.get("use_index"), true)?;
+    let names: Vec<JValue> = inp
+        .rest
+        .iter()
+        .filter_map(|x| match x {
+            JValue::Object(o) => o.keys().next().map(|k| JValue::Str(k.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut o = inp.stats;
+    o.push(("stages", JValue::Array(names)));
+    Ok(req.reply(200, &obj(o)))
+}
+
+/// `GET|POST /{db}/_design/{ddoc}/_aggregate/{name}`: a pipeline kept in a design document
+/// (`"aggregations": {"name": {"pipeline": [...], "vars": {...}}}`), with `vars` for its `$$`
+/// variables (the request's over the design document's).
+pub fn named_aggregate(couch: &Couch, h: &DbHandle, ddoc: &str, name: &str, req: &Req) -> ApiResult {
+    let d = h.db.open_doc(ddoc, &lounge_db::OpenOptions::default())?;
+    let def = d
+        .get("aggregations")
+        .and_then(|a| a.get(name))
+        .ok_or_else(|| ApiError::not_found(format!("no aggregation named {name} in {ddoc}")))?;
+    let pipeline = def
+        .get("pipeline")
+        .cloned()
+        .ok_or_else(|| bad(format!("aggregation {name} has no pipeline")))?;
+    let mut body = Object::new();
+    body.insert("pipeline".into(), pipeline);
+    let given = match req.method {
+        Method::POST if !req.body.is_empty() => req.json_object()?,
+        Method::POST | Method::GET => {
+            let mut o = Object::new();
+            if let Some(v) = req.json_param("vars")? {
+                o.insert("vars".into(), v);
+            }
+            if req.param("execution_stats") == Some("true") {
+                o.insert("execution_stats".into(), JValue::Bool(true));
+            }
+            o
+        }
+        _ => return Err(ApiError::method_not_allowed("GET,POST")),
+    };
+    let mut vars = match def.get("vars") {
+        Some(JValue::Object(v)) => v.clone(),
+        _ => Object::new(),
+    };
+    if let Some(JValue::Object(v)) = given.get("vars") {
+        vars.extend(v.clone());
+    }
+    body.insert("vars".into(), JValue::Object(vars));
+    for k in ["execution_stats", "use_index"] {
+        if let Some(v) = given.get(k) {
+            body.insert(k.into(), v.clone());
+        }
+    }
+    reply(req, execute(&ctx(couch, h, req), &body)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,98 +1321,110 @@ mod tests {
         JValue::from(serde_json::from_str::<serde_json::Value>(s).unwrap())
     }
 
-    fn docs() -> Vec<JValue> {
-        vec![
-            j(
-                r#"{"_id": "a", "mod": ["MRI", "EEG"], "n": 10, "lic": "CC0", "authors": [{"name": "X"}, {"name": "Y"}]}"#,
+    fn ev(e: &str, d: &str) -> JValue {
+        let d = j(d);
+        eval(&j(e), &Env::of(&d, &[])).unwrap().unwrap_or(JValue::Null)
+    }
+
+    #[test]
+    fn expressions() {
+        assert_eq!(
+            ev(
+                r#"{"$map": {"input": "$a", "as": "x", "in": {"$multiply": ["$$x", 2]}}}"#,
+                r#"{"a": [1, 2]}"#
             ),
-            j(r#"{"_id": "b", "mod": ["MRI"], "n": 20, "lic": "CC0"}"#),
-            j(r#"{"_id": "c", "mod": [], "n": 5, "lic": "PDDL", "dd.json": {"Name": "dotted"}}"#),
-        ]
-    }
-
-    fn budget() -> Budget {
-        Budget { max: 1 << 30 }
-    }
-
-    #[test]
-    fn stages() {
-        let r = run(
-            &[
-                j(r#"{"$unwind": "$mod"}"#),
-                j(r#"{"$group": {"_id": "$mod", "n": {"$count": {}}, "s": {"$sum": "$n"}, "ids": {"$push": "$_id"}}}"#),
-                j(r#"{"$sort": {"n": -1}}"#),
-            ],
-            docs(),
-            &budget(),
-        )
-        .unwrap();
-        assert_eq!(
-            r,
-            vec![
-                j(r#"{"_id": "MRI", "n": 2, "s": 30, "ids": ["a", "b"]}"#),
-                j(r#"{"_id": "EEG", "n": 1, "s": 10, "ids": ["a"]}"#)
-            ]
+            j("[2, 4]")
         );
-        let r = run(&[j(r#"{"$sortByCount": "$lic"}"#)], docs(), &budget()).unwrap();
-        assert_eq!(r[0], j(r#"{"_id": "CC0", "count": 2}"#));
-        let r = run(
-            &[j(r#"{"$project": {"_id": 0, "names": "$authors.name", "big": {"$gte": ["$n", 10]}, "nm": {"$getField": "dd.json"}}}"#)],
-            docs(),
-            &budget(),
-        )
-        .unwrap();
-        assert_eq!(r[0], j(r#"{"names": ["X", "Y"], "big": true}"#));
-        assert_eq!(r[2], j(r#"{"big": false, "nm": {"Name": "dotted"}}"#));
-        let r = run(
-            &[j(
-                r#"{"$facet": {"total": [{"$count": "n"}], "avg": [{"$group": {"_id": null, "a": {"$avg": "$n"}}}]}}"#,
-            )],
-            docs(),
-            &budget(),
-        )
-        .unwrap();
         assert_eq!(
-            r,
-            vec![j(
-                r#"{"total": [{"n": 3}], "avg": [{"_id": null, "a": 11.666666666666666}]}"#
-            )]
+            ev(
+                r#"{"$filter": {"input": "$a", "cond": {"$gt": ["$$this", 1]}}}"#,
+                r#"{"a": [1, 2, 3]}"#
+            ),
+            j("[2, 3]")
         );
-        let r = run(
-            &[
-                j(r#"{"$match": {"n": {"$gt": 6}}}"#),
-                j(r#"{"$addFields": {"twice": {"$multiply": ["$n", 2]}}}"#),
-                j(r#"{"$project": {"twice": 1}}"#),
-            ],
-            docs(),
-            &budget(),
-        )
-        .unwrap();
         assert_eq!(
-            r,
-            vec![j(r#"{"_id": "a", "twice": 20}"#), j(r#"{"_id": "b", "twice": 40}"#)]
+            ev(
+                r#"{"$reduce": {"input": "$a", "initialValue": 0, "in": {"$add": ["$$value", "$$this"]}}}"#,
+                r#"{"a": [1, 2, 3]}"#
+            ),
+            j("6")
         );
-        assert!(run(&[j(r#"{"$out": "x"}"#)], docs(), &budget()).is_err());
-        assert!(run(&[j(r#"{"$group": {"_id": "$lic"}}"#)], docs(), &Budget { max: 10 }).is_err());
-    }
-
-    #[test]
-    fn fields_read() {
-        let p = |s: &str| match j(s) {
-            JValue::Array(l) => l,
-            _ => unreachable!(),
-        };
         assert_eq!(
-            needed_fields(&p(
-                r#"[{"$unwind": "$mod"}, {"$group": {"_id": "$mod", "s": {"$sum": "$n"}}}]"#
-            )),
-            Some(vec![vec!["_id".to_string()], vec!["mod".into()], vec!["n".into()]])
+            ev(
+                r#"{"$let": {"vars": {"t": {"$add": ["$x", 1]}}, "in": {"$multiply": ["$$t", 3]}}}"#,
+                r#"{"x": 1}"#
+            ),
+            j("6")
         );
-        assert_eq!(needed_fields(&p(r#"[{"$sort": {"n": 1}}]"#)), None);
-        assert_eq!(needed_fields(&p(r#"[{"$group": {"_id": "$$ROOT"}}]"#)), None);
         assert_eq!(
-            needed_fields(&p(r#"[{"$group": {"_id": {"$getField": "a.b"}}}]"#)),
-            Some(vec![vec!["_id".to_string()], vec!["a.b".into()]])
+            ev(
+                r#"{"$switch": {"branches": [{"case": {"$lt": ["$n", 5]}, "then": "small"}], "default": "big"}}"#,
+                r#"{"n": 9}"#
+            ),
+            j(r#""big""#)
+        );
+        assert_eq!(ev(r#"{"$year": "$d"}"#, r#"{"d": "2026-12-12T10:30:00Z"}"#), j("2026"));
+        assert_eq!(
+            ev(
+                r#"{"$dateToString": {"date": "$d", "format": "%Y/%m/%d %H:%M"}}"#,
+                r#"{"d": "2026-02-03T04:05:06+01:00"}"#
+            ),
+            j(r#""2026/02/03 03:05""#)
+        );
+        assert_eq!(
+            ev(
+                r#"{"$dateAdd": {"startDate": "$d", "unit": "month", "amount": 2}}"#,
+                r#"{"d": "2026-12-12"}"#
+            ),
+            j(r#""2027-02-12T00:00:00.000Z""#)
+        );
+        assert_eq!(
+            ev(
+                r#"{"$dateDiff": {"startDate": "2026-01-01", "endDate": "2026-03-01", "unit": "day"}}"#,
+                "{}"
+            ),
+            j("59")
+        );
+        assert_eq!(
+            ev(
+                r#"{"$regexMatch": {"input": "$s", "regex": "^sub-\\d+$"}}"#,
+                r#"{"s": "sub-01"}"#
+            ),
+            j("true")
+        );
+        assert_eq!(
+            ev(r#"{"$regexFind": {"input": "a1b22", "regex": "(\\d+)"}}"#, "{}"),
+            j(r#"{"match": "1", "idx": 1, "captures": ["1"]}"#)
+        );
+        assert_eq!(ev(r#"{"$setUnion": [[1, 2], [2, 3]]}"#, "{}"), j("[1, 2, 3]"));
+        assert_eq!(
+            ev(r#"{"$objectToArray": {"a": 1}}"#, "{}"),
+            j(r#"[{"k": "a", "v": 1}]"#)
+        );
+        assert_eq!(
+            ev(r#"{"$arrayToObject": [[["a", 1], ["b", 2]]]}"#, "{}"),
+            j(r#"{"a": 1, "b": 2}"#)
+        );
+        assert_eq!(
+            ev(
+                r#"{"$median": {"input": [5, 1, 3, 2, 4], "method": "approximate"}}"#,
+                "{}"
+            ),
+            j("3.0")
+        );
+        assert_eq!(ev(r#"{"$round": [2.5, 0]}"#, "{}"), j("2"));
+        assert_eq!(
+            ev(
+                r#"{"$sortArray": {"input": [{"a": 2}, {"a": 1}], "sortBy": {"a": 1}}}"#,
+                "{}"
+            ),
+            j(r#"[{"a": 1}, {"a": 2}]"#)
+        );
+        assert_eq!(ev(r#"{"$trim": {"input": "  x  "}}"#, "{}"), j(r#""x""#));
+        assert_eq!(ev(r#"{"$slice": [[1, 2, 3, 4], -2]}"#, "{}"), j("[3, 4]"));
+        assert_eq!(
+            ev(r#"{"$convert": {"input": "x", "to": "int", "onError": -1}}"#, "{}"),
+            j("-1")
         );
     }
 }

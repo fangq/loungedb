@@ -6,6 +6,7 @@
 
 mod access;
 mod aggregate;
+mod aggregate_search;
 mod api;
 mod auth;
 mod bjfile;

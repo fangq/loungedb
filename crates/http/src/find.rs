@@ -1480,6 +1480,11 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
     if req.method != Method::POST {
         return Err(ApiError::method_not_allowed("POST"));
     }
+    Ok(json(200, &explain_value(h, req)?))
+}
+
+/// `_explain`'s answer.
+pub fn explain_value(h: &DbHandle, req: &Req) -> Result<JValue, ApiError> {
     let f = parse_find(req)?;
     let (p, _) = plan(h, &f)?;
     if let Plan::Text(ix) = &p {
@@ -1558,55 +1563,52 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
         Some((d, None)) => vec![s(d)],
         Some((d, Some(n))) => vec![s(d), s(n)],
     });
-    Ok(json(
-        200,
-        &obj(vec![
-            ("dbname", s(h.db.name())),
-            ("index", index),
-            ("partitioned", JValue::Bool(false)),
-            ("selector", f.selector_json.clone()),
-            (
-                "opts",
-                obj(vec![
-                    ("use_index", use_index),
-                    ("bookmark", s(f.bookmark_text.as_deref().unwrap_or("nil"))),
-                    ("limit", JValue::Int(f.limit as i64)),
-                    ("skip", JValue::Int(f.skip as i64)),
-                    ("sort", sort),
-                    ("fields", fields.clone()),
-                    ("partition", s("")),
-                    ("r", JValue::Int(f.r)),
-                    ("conflicts", JValue::Bool(f.conflicts)),
-                    ("execution_stats", JValue::Bool(f.stats)),
-                    ("update", JValue::Bool(f.update)),
-                    ("stable", JValue::Bool(f.stable)),
-                    ("stale", JValue::Bool(false)),
-                    ("allow_fallback", JValue::Bool(f.allow_fallback)),
-                ]),
-            ),
-            ("limit", JValue::Int(f.limit as i64)),
-            ("skip", JValue::Int(f.skip as i64)),
-            ("fields", fields),
-            ("index_candidates", JValue::Array(Vec::new())),
-            ("selector_hints", JValue::Array(Vec::new())),
-            (
-                "mrargs",
-                obj(vec![
-                    ("include_docs", JValue::Bool(!covering)),
-                    ("view_type", s("map")),
-                    ("reduce", JValue::Bool(false)),
-                    ("partition", JValue::Null),
-                    ("start_key", start_key),
-                    ("end_key", end_key),
-                    ("direction", s(if descending { "rev" } else { "fwd" })),
-                    ("stable", JValue::Bool(f.stable)),
-                    ("update", JValue::Bool(f.update)),
-                    ("conflicts", s(if f.conflicts { "true" } else { "undefined" })),
-                ]),
-            ),
-            ("covering", JValue::Bool(covering)),
-        ]),
-    ))
+    Ok(obj(vec![
+        ("dbname", s(h.db.name())),
+        ("index", index),
+        ("partitioned", JValue::Bool(false)),
+        ("selector", f.selector_json.clone()),
+        (
+            "opts",
+            obj(vec![
+                ("use_index", use_index),
+                ("bookmark", s(f.bookmark_text.as_deref().unwrap_or("nil"))),
+                ("limit", JValue::Int(f.limit as i64)),
+                ("skip", JValue::Int(f.skip as i64)),
+                ("sort", sort),
+                ("fields", fields.clone()),
+                ("partition", s("")),
+                ("r", JValue::Int(f.r)),
+                ("conflicts", JValue::Bool(f.conflicts)),
+                ("execution_stats", JValue::Bool(f.stats)),
+                ("update", JValue::Bool(f.update)),
+                ("stable", JValue::Bool(f.stable)),
+                ("stale", JValue::Bool(false)),
+                ("allow_fallback", JValue::Bool(f.allow_fallback)),
+            ]),
+        ),
+        ("limit", JValue::Int(f.limit as i64)),
+        ("skip", JValue::Int(f.skip as i64)),
+        ("fields", fields),
+        ("index_candidates", JValue::Array(Vec::new())),
+        ("selector_hints", JValue::Array(Vec::new())),
+        (
+            "mrargs",
+            obj(vec![
+                ("include_docs", JValue::Bool(!covering)),
+                ("view_type", s("map")),
+                ("reduce", JValue::Bool(false)),
+                ("partition", JValue::Null),
+                ("start_key", start_key),
+                ("end_key", end_key),
+                ("direction", s(if descending { "rev" } else { "fwd" })),
+                ("stable", JValue::Bool(f.stable)),
+                ("update", JValue::Bool(f.update)),
+                ("conflicts", s(if f.conflicts { "true" } else { "undefined" })),
+            ]),
+        ),
+        ("covering", JValue::Bool(covering)),
+    ]))
 }
 
 /// The options `_explain` echoes.
@@ -1643,31 +1645,28 @@ fn explain_opts(f: &Find) -> JValue {
 
 /// `_explain` of a text or nouveau index (`mango_cursor_text:explain/1`): the Lucene query and
 /// sort.
-fn explain_text(h: &DbHandle, f: &Find, ix: &TextIndex) -> ApiResult {
+fn explain_text(h: &DbHandle, f: &Find, ix: &TextIndex) -> Result<JValue, ApiError> {
     let (query, sort) = crate::mango_text::query_of(ix, &text_query(f))?;
     let sort = match sort {
         None if ix.flavor == Flavor::Search => s("relevance"),
         None => JValue::Null,
         Some(l) => JValue::Array(l.into_iter().map(s).collect()),
     };
-    Ok(json(
-        200,
-        &obj(vec![
-            ("dbname", s(h.db.name())),
-            ("index", ix.json()),
-            ("partitioned", JValue::Bool(false)),
-            ("selector", f.selector_json.clone()),
-            ("opts", explain_opts(f)),
-            ("limit", JValue::Int(f.limit.min(200) as i64)),
-            ("skip", JValue::Int(f.skip as i64)),
-            ("fields", JValue::Array(f.fields.iter().flatten().map(s).collect())),
-            ("index_candidates", JValue::Array(Vec::new())),
-            ("selector_hints", JValue::Array(Vec::new())),
-            ("query", s(query)),
-            ("partition", JValue::Null),
-            ("sort", sort),
-        ]),
-    ))
+    Ok(obj(vec![
+        ("dbname", s(h.db.name())),
+        ("index", ix.json()),
+        ("partitioned", JValue::Bool(false)),
+        ("selector", f.selector_json.clone()),
+        ("opts", explain_opts(f)),
+        ("limit", JValue::Int(f.limit.min(200) as i64)),
+        ("skip", JValue::Int(f.skip as i64)),
+        ("fields", JValue::Array(f.fields.iter().flatten().map(s).collect())),
+        ("index_candidates", JValue::Array(Vec::new())),
+        ("selector_hints", JValue::Array(Vec::new())),
+        ("query", s(query)),
+        ("partition", JValue::Null),
+        ("sort", sort),
+    ]))
 }
 
 /// Used by `_changes?filter=_selector`.

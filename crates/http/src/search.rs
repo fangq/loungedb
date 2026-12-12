@@ -384,6 +384,100 @@ pub(crate) fn run_search(
     Ok((merged, latency))
 }
 
+/// `GET|POST /{db}/_design/{ddoc}/_view/{view}/_search?q=...` (LoungeDB): full-text search
+/// over a view's rows. Each row is indexed by its key (`key`, `key.0`, ...), value (`value`,
+/// `value.name`, ...) and document id (`id`), every string also in the default field; the
+/// query, sort, bookmarks, counts and ranges are `_search`'s. Rows answer as a view's do,
+/// `{"id", "key", "value"}`, with their score (`order`).
+pub fn view_search_req(couch: &Couch, h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
+    if req.method != Method::GET && req.method != Method::POST {
+        return Err(ApiError::method_not_allowed("GET,POST"));
+    }
+    let p = Params::of(req, Flavor::Search)?;
+    let max_limit = crate::node::setting(couch, "dreyfus", "max_limit")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(200);
+    let (r, include_docs, update) = search_request(&p, max_limit)?;
+    let def = h.design_read(&format!("view search {ddoc} {view}"), || {
+        let d = h.db.open_doc(ddoc, &OpenOptions::default())?;
+        SearchDef::for_view(ddoc, &d, view).map_err(search_error)
+    })?;
+    let filter = crate::access::doc_filter(h, req)?;
+    if filter.is_some() && (r.counts.is_some() || r.ranges.is_some() || r.group_field.is_some()) {
+        return Err(ApiError::new(
+            403,
+            "forbidden",
+            "counts, ranges and groups are for database admins when documents have readers (doc_readers)",
+        ));
+    }
+    let (mut merged, _) = run_search(h, &def, &r, update)?;
+    if let Some(f) = &filter {
+        merged.hits.retain(|hit| f.admits_id(h, &hit.id));
+    }
+    let open = |id: &str| h.db.open_doc(id, &OpenOptions::default()).ok().map(JValue::Object);
+    let body = search::respond(&merged, &r, Flavor::Search, false, &open, 0);
+    // rows as a view's: id, key, value (the stored fields), and the score
+    let JValue::Object(mut o) = body else {
+        return Ok(req.reply(200, &body));
+    };
+    if let Some(JValue::Array(rows)) = o.get_mut("rows") {
+        for (row, hit) in rows.iter_mut().zip(&merged.hits) {
+            let mut n = Object::new();
+            n.insert("id".into(), s(&hit.id));
+            n.insert(
+                "key".into(),
+                hit.fields.get("key").map_or(JValue::Null, |v| JValue::from(v.clone())),
+            );
+            n.insert(
+                "value".into(),
+                hit.fields
+                    .get("value")
+                    .map_or(JValue::Null, |v| JValue::from(v.clone())),
+            );
+            if let Some(order) = row.get("order") {
+                n.insert("order".into(), order.clone());
+            }
+            if include_docs {
+                n.insert("doc".into(), open(&hit.id).unwrap_or(JValue::Null));
+            }
+            *row = JValue::Object(n);
+        }
+    }
+    Ok(req.reply(200, &JValue::Object(o)))
+}
+
+/// The ids and keys of a view's rows that a full-text query finds (for `$text` in a view's
+/// `_find`): `(doc id, key as JSON)`.
+pub(crate) fn view_text_rows(
+    h: &DbHandle,
+    req: &Req,
+    ddoc: &str,
+    view: &str,
+    q: &str,
+) -> Result<std::collections::HashSet<(String, String)>, ApiError> {
+    let def = h.design_read(&format!("view search {ddoc} {view}"), || {
+        let d = h.db.open_doc(ddoc, &OpenOptions::default())?;
+        SearchDef::for_view(ddoc, &d, view).map_err(search_error)
+    })?;
+    let r = Request {
+        q: q.to_string(),
+        limit: 1_000_000,
+        group_limit: 1,
+        top_n: usize::MAX,
+        ..Default::default()
+    };
+    let _ = req;
+    let (part, _) = run_search(h, &def, &r, true)?;
+    Ok(part
+        .hits
+        .iter()
+        .map(|hit| {
+            let key = hit.fields.get("key").map_or(JValue::Null, |v| JValue::from(v.clone()));
+            (hit.id.clone(), key.to_json_string())
+        })
+        .collect())
+}
+
 /// The numbers of an index, its shards' summed, as `_search_info` and `_nouveau_info` give
 /// them.
 fn info_of(h: &DbHandle, def: &SearchDef) -> Result<JValue, ApiError> {

@@ -82,6 +82,8 @@ pub struct SearchDef {
     pub sig: [u8; 16],
     /// A Mango index (`_index` of type `text` or `nouveau`): fields made without JavaScript.
     pub mango: Option<Arc<MangoDef>>,
+    /// A view's rows, indexed for search (`_view/{v}/_search`).
+    pub view: Option<Arc<ViewSource>>,
     ddoc_json: String,
 }
 
@@ -141,6 +143,7 @@ impl SearchDef {
             analyzers,
             sig,
             mango,
+            view: None,
             ddoc_json: JValue::Object(ddoc.clone()).to_json_string(),
         })
     }
@@ -158,6 +161,111 @@ impl SearchDef {
     pub fn signature(&self) -> String {
         hex(&self.sig)
     }
+}
+
+/// A view whose rows a search index holds: each row a search document, its key, value and
+/// id indexed (`key`, `key.0`, `value.name`, ..., every string also in `default`), key and
+/// value stored.
+#[derive(Clone, Debug)]
+pub struct ViewSource {
+    pub view: String,
+    pub map: lounge_views::Map,
+}
+
+impl SearchDef {
+    /// The search index of a view's rows.
+    pub fn for_view(ddoc_id: &str, ddoc: &Object, view: &str) -> Result<SearchDef, Error> {
+        let ix = lounge_views::ViewIndex::from_ddoc(ddoc_id, ddoc)
+            .map_err(|e| Error::BadRequest(e.to_string()))?
+            .ok_or_else(|| Error::NotFound(format!("{ddoc_id} has no views")))?;
+        let (_, v) = ix
+            .view(view)
+            .ok_or_else(|| Error::NotFound(format!("missing_named_view: {view}")))?;
+        if matches!(v.map, lounge_views::Map::Fields(..)) {
+            return Err(Error::BadRequest("a Mango json index's view cannot be searched".into()));
+        }
+        let mut sig_src = Object::new();
+        sig_src.insert("flavor".into(), JValue::Str("view-search".into()));
+        sig_src.insert("views".into(), JValue::Str(hex(&ix.sig).into()));
+        sig_src.insert("view".into(), JValue::Str(view.into()));
+        let sig: [u8; 16] = Md5::digest(JValue::Object(sig_src).to_json_string()).into();
+        Ok(SearchDef {
+            flavor: Flavor::Search,
+            ddoc_id: ddoc_id.to_string(),
+            name: format!("_view/{view}"),
+            src: match &v.map {
+                lounge_views::Map::Js(s) => s.clone(),
+                _ => String::new(),
+            },
+            analyzers: Analyzers::from_search(None)?,
+            sig,
+            mango: None,
+            view: Some(Arc::new(ViewSource {
+                view: view.to_string(),
+                map: v.map.clone(),
+            })),
+            ddoc_json: JValue::Object(ddoc.clone()).to_json_string(),
+        })
+    }
+}
+
+/// The name of the entry that ends one search document's entries and begins the next (a
+/// view's rows).
+const ROW_BREAK: &str = "\u{0}row";
+
+/// The entries of a view's row.
+fn row_entries(id: &str, key: &JValue, value: &JValue, out: &mut Vec<Entry>) {
+    fn flat(name: &str, v: &JValue, depth: usize, out: &mut Vec<Entry>) {
+        match v {
+            JValue::Str(s) => {
+                out.push(Entry::new(name, Some(Kind::Text), Val::Str(s.to_string())));
+                out.push(Entry::new("default", Some(Kind::Text), Val::Str(s.to_string())));
+            }
+            JValue::Int(i) => out.push(Entry::new(name, Some(Kind::Num), Val::Num(*i as f64))),
+            JValue::UInt(u) => out.push(Entry::new(name, Some(Kind::Num), Val::Num(*u as f64))),
+            JValue::Float(f) => out.push(Entry::new(name, Some(Kind::Num), Val::Num(*f))),
+            JValue::BigNum(s) => {
+                if let Ok(f) = s.parse::<f64>() {
+                    out.push(Entry::new(name, Some(Kind::Num), Val::Num(f)));
+                }
+            }
+            JValue::Bool(b) => out.push(Entry::new(name, Some(Kind::Str), Val::Str(b.to_string()))),
+            JValue::Array(items) if depth < 4 => {
+                for (i, x) in items.iter().enumerate() {
+                    flat(&format!("{name}.{i}"), x, depth + 1, out);
+                    // the items' values under the array's name too
+                    match x {
+                        JValue::Str(s) => out.push(Entry::new(name, Some(Kind::Text), Val::Str(s.to_string()))),
+                        x => {
+                            if let Some(f) = number(x) {
+                                out.push(Entry::new(name, Some(Kind::Num), Val::Num(f)));
+                            }
+                        }
+                    }
+                }
+            }
+            JValue::Object(o) if depth < 4 => {
+                for (k, x) in o {
+                    flat(&format!("{name}.{k}"), x, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn number(v: &JValue) -> Option<f64> {
+        match v {
+            JValue::Int(i) => Some(*i as f64),
+            JValue::UInt(u) => Some(*u as f64),
+            JValue::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+    out.push(Entry::new("id", Some(Kind::Str), Val::Str(id.to_string())));
+    flat("key", key, 0, out);
+    flat("value", value, 0, out);
+    out.push(Entry::stored("key", serde_json::Value::from(key)));
+    out.push(Entry::stored("value", serde_json::Value::from(value)));
+    out.push(Entry::new(ROW_BREAK, None, Val::Str(String::new())));
 }
 
 /// What an index has indexed.
@@ -461,6 +569,12 @@ impl Engine {
         if self.def.mango.is_some() {
             return Ok(None);
         }
+        // a view: its map function (a built-in needs no context)
+        if let Some(v) = &self.def.view {
+            if !matches!(v.map, lounge_views::Map::Js(_)) {
+                return Ok(None);
+            }
+        }
         let js = Js::with_defaults()?;
         js.set_ddoc(&self.def.ddoc_json)?;
         let f = js.compile(&self.def.src)?;
@@ -579,6 +693,9 @@ impl Engine {
         adapt: &mut Adapt,
     ) -> Result<Option<Vec<Entry>>, Error> {
         let o = OpenOptions::default();
+        if let Some(v) = &self.def.view {
+            return self.view_entries(db, ix, id, v);
+        }
         let Some((js, f)) = ix else {
             // a Mango index: its fields straight from the document
             let mango = self.def.mango.as_ref().expect("a Mango index without a function");
@@ -662,11 +779,63 @@ impl Engine {
         }
     }
 
-    /// Adds a document's fields, each keeping its first type.
+    /// A view's rows of a document, as entries (rows ended by [`ROW_BREAK`]).
+    fn view_entries(
+        &self,
+        db: &Database,
+        ix: Option<&(Js, lounge_js::FnId)>,
+        id: &str,
+        v: &ViewSource,
+    ) -> Result<Option<Vec<Entry>>, Error> {
+        let doc = match db.open_doc(id, &OpenOptions::default()) {
+            Ok(d) => d,
+            Err(lounge_db::Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let rows: Vec<(JValue, JValue)> = match (&v.map, ix) {
+            (lounge_views::Map::Builtin(b), _) => b.map(&doc),
+            (lounge_views::Map::Js(_), Some((js, f))) => {
+                let text = JValue::Object(doc).to_json_string();
+                js.ensure_memory(text.len().saturating_mul(24));
+                match js.map(&[*f], &text)?.into_iter().next() {
+                    Some(Ok(rows)) => rows.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+                    // a map that throws leaves the document out, as the view does
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let mut out = Vec::new();
+        for (k, val) in &rows {
+            row_entries(id, k, val, &mut out);
+        }
+        Ok(Some(out))
+    }
+
+    /// Adds a document's fields (several search documents when [`ROW_BREAK`] separates them).
     fn add(&self, writer: &mut IndexWriter, id: &str, entries: Vec<Entry>, meta: &mut Meta) -> Result<(), Error> {
+        if entries.iter().any(|e| e.name == ROW_BREAK) {
+            let mut one = Vec::new();
+            for e in entries {
+                if e.name == ROW_BREAK {
+                    self.add_one(writer, id, std::mem::take(&mut one), meta)?;
+                } else {
+                    one.push(e);
+                }
+            }
+            return Ok(());
+        }
+        self.add_one(writer, id, entries, meta)
+    }
+
+    /// Adds one search document, each field keeping its first type.
+    fn add_one(&self, writer: &mut IndexWriter, id: &str, entries: Vec<Entry>, meta: &mut Meta) -> Result<(), Error> {
         if entries.is_empty() {
             return Ok(());
         }
+        // a view's rows hold what they hold: a field of another type in a later row is kept in
+        // that type's column, without failing the index
+        let lax = self.def.view.is_some();
         let mut clash: Vec<String> = Vec::new();
         // a Mango index's names carry their types: nothing to keep or check
         let typed_names = self.def.mango.is_some();
@@ -688,7 +857,7 @@ impl Engine {
                 }
             }
         }
-        if !clash.is_empty() {
+        if !clash.is_empty() && !lax {
             return Err(Error::BadRequest(format!(
                 "Inconsistent data types used for the following fields: {}.",
                 clash.join(", ")
@@ -796,11 +965,14 @@ impl Engine {
 pub(crate) enum Val {
     Str(String),
     Num(f64),
+    /// A value only stored (a view row's key or value).
+    Json(serde_json::Value),
 }
 
 impl Val {
     fn json(&self) -> serde_json::Value {
         match self {
+            Val::Json(v) => v.clone(),
             Val::Str(s) => serde_json::Value::String(s.clone()),
             Val::Num(x) => {
                 // a double, written as one (`0.0`)
@@ -841,6 +1013,17 @@ impl Entry {
             kind,
             value,
             store: false,
+            facet: false,
+        }
+    }
+
+    /// A value only stored, returned with the hits.
+    pub(crate) fn stored(name: &str, value: serde_json::Value) -> Entry {
+        Entry {
+            name: name.to_string(),
+            kind: None,
+            value: Val::Json(value),
+            store: true,
             facet: false,
         }
     }
