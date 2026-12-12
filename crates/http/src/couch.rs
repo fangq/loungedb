@@ -120,6 +120,7 @@ impl DbHandle {
         if let Some(c) = self.couch.upgrade() {
             c.db_event("updated", &self.name);
             c.smoosh.touch(&self.name);
+            c.hooks.touch(&self.name);
         }
     }
 }
@@ -164,6 +165,8 @@ pub struct Couch {
     pub(crate) reshard: crate::reshard::Reshard,
     /// Automatic compaction, and the compactions under way.
     pub(crate) smoosh: crate::smoosh::Smoosh,
+    /// Change hooks (`hooks` of design documents).
+    pub(crate) hooks: crate::hooks::Hooks,
     started: std::time::Instant,
 }
 
@@ -254,6 +257,7 @@ impl Couch {
             retired: Default::default(),
             reshard: Default::default(),
             smoosh: Default::default(),
+            hooks: Default::default(),
             started: std::time::Instant::now(),
         };
         // kept in the data directory, so they survive restarts

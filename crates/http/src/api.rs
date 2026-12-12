@@ -239,6 +239,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_search_cleanup"] => crate::search::cleanup_req(&h, Flavor::Search, &req),
                 ["_nouveau_cleanup"] => crate::search::cleanup_req(&h, Flavor::Nouveau, &req),
                 ["_index_info"] => crate::search::index_info_req(&h, &req),
+                ["_hooks", rest @ ..] => crate::hooks::hooks_req(couch, &h, db, rest, &req),
                 ["_local"] | ["_local/"] => Err(ApiError::bad_request("Invalid _local document id.")),
                 ["_local", name] => doc_req(couch, &h, &format!("_local/{name}"), &req),
                 ["_local", _, ..] => Err(ApiError::bad_request("_local documents do not accept attachments.")),

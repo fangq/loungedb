@@ -68,6 +68,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `_design/{ddoc}/_nouveau/{index}` (GET, POST: locale, top_n, counts, ranges, update=false), `_nouveau_info`, `/{db}/_nouveau_cleanup` | – | done | nouveau_httpd; Elixir NouveauTest 34/34 run (4 skipped: partitions, the Java service's port) |
 | `/{db}/_index_info` (`type=view,search,nouveau`) | – | done | chttpd_db |
 | `PATCH /{db}/{doc}` (JSON Patch RFC 6902 with `incr`, JSON Merge Patch RFC 7386), `PUT`/`DELETE /{db}/{doc}/_jpath/{path}` (LoungeDB) | – | done | not in CouchDB |
+| Change hooks: `hooks` in design documents (URL, selector, transform, HMAC), `/{db}/_hooks`, `[hooks]` (LoungeDB) | – | done | not in CouchDB |
 | Mango `text` and `nouveau` indexes (`_index` types, `$text`, selectors as Lucene queries, sort, bookmarks, `_explain`, `use_index`) | – | done | mango_idx_text, mango_cursor_text, mango_selector_text, mango_native_proc, mango_*_nouveau; Elixir mango tests of search.elixir 46/46 |
 
 ## Known differences

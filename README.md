@@ -27,6 +27,7 @@
 - [Searching views](#searching-views)
 - [Full-text search](#full-text-search)
 - [Writing part of a document](#writing-part-of-a-document)
+- [Change hooks](#change-hooks)
 - [Document times](#document-times)
 - [Folders](#folders)
 - [Original files](#original-files)
@@ -167,6 +168,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
   `incr` counter) or a JSON Merge Patch (RFC 7386), or `PUT`/`DELETE` one member at
   `/{db}/{doc}/_jpath/{path}`; without a `rev`, it applies to the current revision
   ([Writing part of a document](#writing-part-of-a-document)).
+- **Change hooks**: a design document's `hooks` send matching changes (a Mango selector,
+  an optional JavaScript transform) to a URL as they happen, at least once, resuming after
+  restarts and retrying failures ([Change hooks](#change-hooks)).
 - **Group commit**: concurrent writers share one transaction and one disk sync, as
   `couch_db_updater` gathers the updates waiting for it.
 - **Access levels**: public read-only, listed readers, members, or admins only, set with
@@ -512,6 +516,42 @@ curl -X DELETE 'http://adm:pass@127.0.0.1:5984/openneuro/ds000001/_jpath/$.revie
   cannot be patched.
 - On an 8 MB OpenNeuro digest a patch takes 0.15 s; reading the document, changing it and
   writing it back took 0.27 s in the server and 22 MB over the network.
+
+## Change hooks
+
+A design document's `hooks` call a URL with a database's changes as they happen, e.g. to
+start a conversion pipeline, or mint a DOI, when a dataset is released:
+
+```json
+{"_id": "_design/pipeline",
+ "hooks": {"released": {
+   "url": "https://pipeline.example.org/openneuro",
+   "selector": {"status": "released"},
+   "transform": "function (doc) { return {id: doc._id, version: doc.version}; }",
+   "secret": "pipeline"
+ }}}
+```
+
+Each matching change is sent, in batches, as `POST` with
+`{"db", "hook", "last_seq", "results": [{"seq", "id", "rev", "value"}]}` (`"doc"` instead of
+`"value"` without a transform, with `include_docs`, the default).
+
+- **Which changes**: those of documents (not design documents) that match `selector`;
+  deletions only with `"deleted": true`; a `transform` that returns `null` (or throws) leaves
+  a change out. `batch_size` (100) bounds a request.
+- **At least once**: where each hook is is kept in a `_local` document. Delivery resumes
+  after a restart. A failed delivery (an error status, no answer in `[hooks] timeout`
+  seconds) is tried again after 1 s, then 2, 4, ... up to 10 minutes, and later changes wait.
+  `since`: `"now"` (the default) starts with the changes after the hook is first seen, `0`
+  from the database's first.
+- **Trust**: `headers` are sent as given. With `secret`, `X-LoungeDB-Signature:
+  sha256=<hex>` carries the body's HMAC with `[hooks] secret.<name>`, from the server's
+  configuration rather than the design document (which readers see).
+  `[hooks] allowed_hosts` (`host`, `*.domain`, `*`) limits where hooks may send.
+  `[hooks] enabled = false` turns them off.
+- **Watching**: `GET /{db}/_hooks` (database admins) lists each hook, where it is, how many
+  changes it delivered and how many wait, and its last error; `POST
+  /{db}/_hooks/{ddoc}/{name}?since=now|0` moves it.
 
 ## Document times
 
@@ -950,6 +990,7 @@ winning), and its settings can be read and changed at runtime through
 | `[attachments]` | `compression_level`, `compressible_types` |
 | `[cluster]` | `q`, `n`, `nodes`, `secret`, `sync_interval_ms` |
 | `[smoosh]`, `[smoosh.<channel>]` | automatic compaction (below) |
+| `[hooks]` | change hooks: `enabled`, `allowed_hosts`, `timeout`, `secret.<name>` ([Change hooks](#change-hooks)) |
 | `[log]` | `level` |
 
 **Automatic compaction** runs by default, as CouchDB's smoosh does: a database whose file is

@@ -16,6 +16,7 @@ mod crossfind;
 mod db_updates;
 mod files;
 mod find;
+mod hooks;
 pub mod lenient;
 mod levels;
 mod mango_text;
@@ -68,6 +69,11 @@ pub fn start_cluster_sync(couch: &Arc<Couch>) {
 /// Starts automatic compaction (`[smoosh]`, after CouchDB's smoosh).
 pub fn start_compaction(couch: &Arc<Couch>) {
     smoosh::start(couch);
+}
+
+/// Starts the change hooks' runner (`hooks` of design documents).
+pub fn start_hooks(couch: &Arc<Couch>) {
+    hooks::start(couch);
 }
 
 /// The axum router of a server.

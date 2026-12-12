@@ -212,6 +212,12 @@ function __index_run(ids, doc, kind) {
   __index_out = null;
   return JSON.stringify(out);
 }
+// a function of one value (a change hook's transform): its result as JSON, null for none;
+// what it throws, as {"error"}
+function __call1(id, a) {
+  try { var r = __fns[id](JSON.parse(a)); return JSON.stringify({ ok: r === undefined ? null : r }); }
+  catch (e) { return JSON.stringify({ error: String(e && e.message || e) }); }
+}
 function __filter(id, d, r) { return __fns[id](JSON.parse(d), JSON.parse(r)) ? true : false; }
 function __logs_take() { var l = __logs; __logs = []; return JSON.stringify(l); }
 "#;
@@ -473,6 +479,17 @@ impl Js {
                 _ => Err("bad index output".into()),
             })
             .collect())
+    }
+
+    /// Calls a function of one value (as JSON); its result (`null` for `undefined`), or the
+    /// error it threw.
+    pub fn call1(&self, f: FnId, arg_json: &str) -> Result<Result<serde_json::Value, String>, Error> {
+        let out: String = self.call("__call1", (f.0, arg_json.to_string()))?;
+        let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| Error::Script(e.to_string()))?;
+        Ok(match v.get("ok") {
+            Some(r) => Ok(r.clone()),
+            None => Err(v["error"].as_str().unwrap_or("error").to_string()),
+        })
     }
 
     /// How many members the last [`Js::map_lazy`] read (a member read twice counts once).
