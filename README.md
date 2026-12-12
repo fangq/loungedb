@@ -19,6 +19,7 @@
 - [What's New](#whats-new)
 - [Introduction](#introduction)
 - [Features](#features)
+- [API beyond CouchDB](#api-beyond-couchdb)
 - [Installation](#installation)
 - [Getting started](#getting-started)
 - [Storing and reading N-D arrays](#storing-and-reading-n-d-arrays)
@@ -140,7 +141,8 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
   `_prometheus`, `/_active_tasks`, `/_db_updates`, `/_membership`, `/_cluster_setup`, and
   Fauxton at `/_utils`.
 
-**Beyond CouchDB**
+**Beyond CouchDB** (every endpoint and parameter in one table:
+[API beyond CouchDB](#api-beyond-couchdb))
 
 - **BJData in and out**: `Content-Type: application/bjdata` on writes (documents,
   `_bulk_docs`, request bodies), `Accept: application/bjdata` on reads (documents, `_all_docs`,
@@ -232,6 +234,74 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
   ([Document times](#document-times)). CouchDB keeps no times.
 - **Compaction alongside reads and writes, started by itself** after CouchDB's smoosh
   (`[smoosh]`), with progress in `/_active_tasks`.
+
+## API beyond CouchDB
+
+Everything CouchDB serves, LoungeDB serves the same way; these are the additions. `{db}`,
+`{doc}` and `{ddoc}` as in CouchDB's API (`{ddoc}` without `_design/`); `{path}` a JSON-Mmap
+path (`$.a.b[2]`) or a folder path (`sub-01/anat/`) as the row says.
+
+**N-D arrays and parts of documents**
+
+| request | what it does | see |
+|---|---|---|
+| `Content-Type: application/bjdata` on writes; `Accept: application/bjdata` on reads | documents, `_bulk_docs`, `_all_docs`, `_bulk_get`, `_find` and views in BJData, typed arrays as binary | [N-D arrays](#storing-and-reading-n-d-arrays) |
+| `GET /{db}/{doc}/_region/{path}?r=0:32,:,5` | a box of an N-D array, decoding only the tiles it meets (raw bytes, BJData or JSON) | [N-D arrays](#storing-and-reading-n-d-arrays) |
+| `PUT /{db}/{doc}/_region/{path}?r=...&rev=` | writes a box: a new revision sharing every untouched tile | [N-D arrays](#storing-and-reading-n-d-arrays) |
+| `GET /{db}/{doc}/_jpath/{path}` | one member, read without decoding the rest | [N-D arrays](#storing-and-reading-n-d-arrays) |
+| `PUT`/`DELETE /{db}/{doc}/_jpath/{path}` (`?create=true`) | writes or removes one member as a new revision | [Writing part of a document](#writing-part-of-a-document) |
+| `PATCH /{db}/{doc}` | JSON Patch (RFC 6902, plus `incr`) or JSON Merge Patch (RFC 7386); without `rev`, on the current revision | [Writing part of a document](#writing-part-of-a-document) |
+
+**Querying and search**
+
+| request | what it does | see |
+|---|---|---|
+| `POST /{db}/_aggregate` (`GET ?pipeline=`) | MongoDB's aggregation pipeline: 27 stages, `$lookup` across databases, `$search`/`$searchMeta` | [Aggregation](#aggregation) |
+| `POST /{db}/_aggregate/_explain` | the `_find` plan and fields read that feed a pipeline, and the stages after | [Aggregation](#aggregation) |
+| `GET\|POST /{db}/_design/{ddoc}/_aggregate/{name}` | a pipeline kept in the design document's `aggregations`, with `vars` | [Aggregation](#aggregation) |
+| `POST /{db}/_design/{ddoc}/_view/{view}/_find` | Mango selectors over a view's rows (`key_names`), bookmarks, fields, sort, `$text` | [Searching views](#searching-views) |
+| `GET\|POST /{db}/_design/{ddoc}/_view/{view}/_search?q=` | full-text search of a view's rows by `key`, `key.N`, `value.field`, `id` | [Full-text search](#full-text-search) |
+| `POST /_find` (`"dbs": ["study*"]`, optional `"view"`) | one Mango or view query over many databases, those the user may read | [Across databases](#across-databases) |
+| `"map": "_datalinks"` in a view | the built-in `_DataLink_` index (same rows as NeuroJSON's `view_links.js`) | [`_DataLink_` URLs](#indexing-_datalink_-urls) |
+
+`_search`, `_nouveau`, Mango `text`/`nouveau` indexes and `$text` are CouchDB's API, served
+inside LoungeDB with no separate search service.
+
+**Access and organization**
+
+| request | what it does | see |
+|---|---|---|
+| `GET`/`PUT /{db}/_access` | access level: `public`, `readers`, `members`, `admin_only`, `open`; who may see usage counts | [Access levels](#access-levels) |
+| `GET /_access` | a web page (or, as JSON, a list) of the databases and their levels | [Access levels](#access-levels) |
+| `doc_readers` in `/{db}/_security` | documents visible only to named users or roles, in every listing | [Access levels](#access-levels) |
+| `GET /{db}/_tree/{path}` (trailing `/` for a folder) | documents by path id; folder listings with counts | [Folders](#folders) |
+| `POST /{db}/_tree/{folder}/` `{"move_to"}`; `DELETE ...?recursive=true` | moves or deletes a folder of documents | [Folders](#folders) |
+| `folder=` on `_all_docs`, `_changes`, `_find`, view `_find` | only the documents under a folder | [Folders](#folders) |
+| `GET /{db}/{doc}/_files/{path}` (`depth=`, `stats=true`) | a document's attachments as folders | [Folders of attachments](#folders-of-attachments) |
+| `POST`/`DELETE /{db}/{doc}/_files/{folder}/` | moves or deletes a folder of attachments in one revision | [Folders of attachments](#folders-of-attachments) |
+| `GET /{db}/{doc}?atts_under={folder}` | the document with only the attachments under a folder | [Folders of attachments](#folders-of-attachments) |
+
+**Data management**
+
+| request | what it does | see |
+|---|---|---|
+| `?times=true` on reads, `_all_docs`, `_bulk_get`, `_changes`; `_changes?since_time=` | when each document was created and modified; changes since a time (`-2h`) | [Document times](#document-times) |
+| `GET /{db}/{doc}/_size`, `?sizes=true` on listings, `GET /{db}/_sizes?top=` | sizes of body, attachments, arrays and revisions, as data and as stored | [Document sizes](#document-sizes) |
+| `GET /{db}/_stats`, `/{db}/{doc}/_stats` (`days=`, `top=`, `metric=`) | reads, writes and bytes per database, document and attachment; daily history | [Usage counts](#usage-counts) |
+| `GET /{db}/{doc}/_raw/{path}` (`enc=`, `jpath=`, `region=&r=`, `local=true`) | the original files a digest lists, from a content store; inside JData encodings | [Original files](#original-files) |
+| `GET /_cas/{algo}:{hex}`, `/io/cas.cgi?action=get&hash=` | a stored object by content hash | [Original files](#original-files) |
+| `GET\|POST /{db}/{doc}/_bundle` (`paths=`, `include=`, `exclude=`, `selector`, `format=manifest\|aria2`) | many original files as one streamed zip, a JSON manifest, or an aria2 download list | [Bundles](#bundles) |
+| `POST /{db}/{doc}/_snapshot` | an immutable, checkable version of a dataset and its file list | [Snapshots](#snapshots) |
+| `GET /{db}/{doc}/_snapshots/{v}[/files.tsv\|/SHA256SUMS\|/_raw/...\|/_bundle\|/_verify]` | a snapshot, its files and its check | [Snapshots](#snapshots) |
+| `GET /_snapshots/_pinned` | the store objects that snapshots keep (server admins) | [Snapshots](#snapshots) |
+| `large=true` | a response past `[loungedb] max_inline_bytes` anyway | [Large responses](#large-responses) |
+
+**Integration**
+
+| request | what it does | see |
+|---|---|---|
+| `hooks` in a design document | matching changes sent to a URL (selector, JavaScript transform, HMAC signature), at least once | [Change hooks](#change-hooks) |
+| `GET /{db}/_hooks`, `POST /{db}/_hooks/{ddoc}/{name}?since=now\|0` | each hook's state; moves where a hook resumes | [Change hooks](#change-hooks) |
 
 ## Installation
 
