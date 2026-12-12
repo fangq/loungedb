@@ -25,6 +25,7 @@ mod pwrules;
 mod raw;
 mod replicate;
 mod reshard;
+mod search;
 mod shardmap;
 mod sizes;
 mod smoosh;

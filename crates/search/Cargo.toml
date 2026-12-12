@@ -1,0 +1,23 @@
+[package]
+name = "lounge-search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+tantivy = { version = "0.25", default-features = false, features = ["mmap", "stopwords", "zstd-compression"] }
+unicode-segmentation = "1"
+regex = "1"
+rust-stemmers = "1"
+lounge-jvalue.workspace = true
+lounge-db.workspace = true
+lounge-js.workspace = true
+lounge-views.workspace = true
+md-5 = "0.10"
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

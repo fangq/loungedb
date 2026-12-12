@@ -7,6 +7,8 @@
 #   Q=4 compat/run-elixir.sh                  # databases of 4 shards
 #   CLUSTER=3 Q=6 compat/run-elixir.sh        # three nodes, shards spread over them; the
 #                                             # suite talks to the first
+#   SUITE=search compat/run-elixir.sh         # the search tests (search.elixir: _search,
+#   SUITE=nouveau compat/run-elixir.sh        # Mango text indexes) or nouveau.elixir
 #
 # Needs Docker and network access the first time (elixir image, hex packages, the gun and jiffy
 # sources). The suite is copied from a CouchDB checkout into target/elixir, so the checkout is
@@ -108,7 +110,7 @@ done
 
 docker run --rm --name "$RUNNER" --network "$NET" -v "$W:/w" -w /w \
     -e MIX_ENV=integration -e ELIXIR_ERL_OPTIONS=+fnu -e EX_COUCH_URL=http://lounge:15984 \
-    -e EX_USERNAME=adm -e EX_PASSWORD=pass -e HOME=/w/.home -u "$(id -u):$(id -g)" "$IMAGE" sh -euc '
+    -e EX_USERNAME=adm -e EX_PASSWORD=pass -e SUITE="${SUITE:-suite}" -e HOME=/w/.home -u "$(id -u):$(id -g)" "$IMAGE" sh -euc '
         mix local.hex --force --if-missing >/dev/null
         mix local.rebar --force --if-missing >/dev/null
         # gun and cowlib go on the code path as plain ebin dirs (see mix.exs).
@@ -128,6 +130,6 @@ docker run --rm --name "$RUNNER" --network "$NET" -v "$W:/w" -w /w \
         mix compile >/dev/null
         until curl -sf http://lounge:15984/_up >/dev/null 2>&1; do sleep 0.5; done
         # --trace alone makes the test timeout infinite: a hung test would stop the run
-        mix test --trace --timeout 120000 --include test/elixir/test/config/suite.elixir \
+        mix test --trace --timeout 120000 --include test/elixir/test/config/$SUITE.elixir \
             --exclude test/elixir/test/config/skip-loungedb.elixir "$@"
     ' mix "$@"

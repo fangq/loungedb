@@ -14,8 +14,8 @@ pub mod builtin;
 mod ddoc;
 pub use ddoc::validate_ddoc;
 pub use index::{
-    cleanup, cleanup_with, field_path, field_value, info, info_shards, live_signatures, push_doc_id, Map, Meta,
-    ViewDef, ViewIndex,
+    cleanup, cleanup_with, field_path, field_value, info, info_shards, live_signatures, push_doc_id, Adapt, Map, Meta,
+    ViewDef, ViewIndex, Workers, LAZY_MIN,
 };
 pub use query::{result_json, write_result_json, Row, RowFilter, Update, ViewQuery, ViewResult};
 pub use reduce::Reduce;

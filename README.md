@@ -25,6 +25,7 @@
 - [Access levels](#access-levels)
 - [Indexing `_DataLink_` URLs](#indexing-_datalink_-urls)
 - [Searching views](#searching-views)
+- [Full-text search](#full-text-search)
 - [Document times](#document-times)
 - [Folders](#folders)
 - [Original files](#original-files)
@@ -155,6 +156,11 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
   source of pyjdata's `qq/view_links.js`) indexes every `_DataLink_` URL of a document in
   Rust, with the same rows as the JavaScript; 1.2 million links build in 10.9 s against
   18.7 s.
+- **Full-text search, in-process**: CouchDB's `_search` (Clouseau's API) and `_nouveau`,
+  with Lucene's query syntax, analyzers, sorting, bookmarks, facet counts and ranges,
+  drill-down, groups and highlights, answered by [tantivy](https://github.com/quickwit-oss/tantivy)
+  inside the server instead of a separate Java service. Over the OpenNeuro digests an index
+  builds in 1.1 s and answers in under 4 ms ([Full-text search](#full-text-search)).
 - **Group commit**: concurrent writers share one transaction and one disk sync, as
   `couch_db_updater` gathers the updates waiting for it.
 - **Access levels**: public read-only, listed readers, members, or admins only, set with
@@ -409,6 +415,46 @@ curl -X POST "$H/_find" -d '{"dbs": ["study*"], "view": "q/subjects",
   them with `skip`. Each database's own `_find` still needs an index for the sort, as in
   CouchDB.
 - Per-database warnings, such as a missing index, are collected under `warnings`.
+
+## Full-text search
+
+Design documents define search indexes as CouchDB does: `indexes` for `_search` (the API of
+Clouseau, CouchDB's Lucene service) and `nouveau` for `_nouveau`. Their functions call
+`index()` instead of `emit()`:
+
+```sh
+cat >search.json <<'END'
+{"indexes": {"ds": {
+  "analyzer": {"name": "perfield", "default": "standard", "fields": {"license": "keyword"}},
+  "index": "function (doc) { var d = doc['dataset_description.json'] || {}; if (d.Name) { index('default', d.Name); index('name', d.Name, {store: true}); } if (doc.README) index('default', doc.README); (d.Authors || []).forEach(function (a) { index('author', a, {facet: true}); }); if (d.License) index('license', d.License, {facet: true}); }"
+}}}
+END
+curl -X PUT http://adm:pass@127.0.0.1:5984/openneuro/_design/s -d @search.json
+curl 'http://adm:pass@127.0.0.1:5984/openneuro/_design/s/_search/ds?q=working%20memory&counts=%5B%22license%22%5D'
+curl -G http://adm:pass@127.0.0.1:5984/openneuro/_design/s/_search/ds \
+     --data-urlencode 'q=author:"Russell A. Poldrack"' --data-urlencode 'sort="name<string>"'
+```
+
+A function that throws (here, `index()` given `undefined`) leaves that document out, as in
+CouchDB, so check optional fields first.
+
+- **Queries** use Lucene's syntax: `field:term`, `"phrases"~slop`, `prefix*`, `wild?card`,
+  `fuzzy~1`, `/regex/`, `[a TO b]` and `{a TO b}` (numbers or terms, `*` open), `AND`, `OR`,
+  `NOT`, `+`, `-`, groups and `^boost`. A term without a field searches `default`.
+- **Analyzers**: `standard`, `keyword`, `simple`, `whitespace`, `classic`, `email`, and
+  languages (`english`, `german`, ... with stemming and stop words), per field with
+  `perfield`, or with stop words of your own; `/_search_analyze` shows the terms they make.
+- **Results**: `limit`, `bookmark` (the next page), `sort` (`"-field<number>"`, `"<score>"`),
+  `include_docs`, `include_fields`, `counts` and `ranges` (facets), `drilldown`,
+  `group_field`, `highlight_fields`, `stale=ok`.
+- **Nouveau** (`/_nouveau/{index}`, typed `index("text"|"string"|"double"|"stored", ...)`)
+  takes the same queries, with numbers in the request's `locale`, `top_n` counts and its own
+  response shape.
+- An index lives beside the database's view indexes, follows its changes (purges too), and
+  is built on several threads, reading large documents member by member as views do.
+  `_search_info`, `_nouveau_info`, `/{db}/_index_info`, `_search_cleanup` and
+  `_nouveau_cleanup` work as in CouchDB. On a database of several shards each shard is
+  searched and the results merged.
 
 ## Document times
 
@@ -869,8 +915,8 @@ other both ways, revisions, conflicts and deletions included. A headless browser
 Fauxton's pages and edits through them. The status of every endpoint is in
 [docs/compat-matrix.md](docs/compat-matrix.md).
 
-**Not implemented:** full-text search (`_search`, `_nouveau`, Mango `text` indexes),
-partitioned databases, rewrite functions (deprecated in CouchDB), `_temp_view`, and views,
+**Not implemented:** Mango `text` and `nouveau` indexes (`_search` and `_nouveau` themselves
+are), partitioned databases, rewrite functions (deprecated in CouchDB), `_temp_view`, and views,
 filters or lists in Erlang or CoffeeScript. A LoungeDB node cannot join a CouchDB cluster
 (the two replicate over HTTP instead).
 

@@ -275,3 +275,32 @@ fn lazy_documents() {
         .unwrap();
     assert_eq!(plain[0].as_ref().unwrap(), rows);
 }
+
+#[test]
+fn search_index_functions() {
+    let js = lounge_js::Js::with_defaults().unwrap();
+    let f = js
+        .compile("function(doc){ index('item', doc.item, {facet: true}); index('price', doc.price); }")
+        .unwrap();
+    let r = js
+        .index_doc(&[f], r#"{"_id":"a","item":"apple","price":0.99}"#, "search")
+        .unwrap();
+    assert_eq!(
+        serde_json::Value::Array(r[0].clone().unwrap()).to_string(),
+        r#"[["item","apple",{"facet":true}],["price",0.99,{}]]"#
+    );
+    // a reserved name is an error of that document
+    let bad = js.compile("function(doc){ index('_x', 1); }").unwrap();
+    assert!(js.index_doc(&[bad], r#"{"_id":"a"}"#, "search").unwrap()[0].is_err());
+    let n = js
+        .compile("function(doc){ index('double', 'bar', doc.bar, {store: true}); index('text', 't', 'hi'); }")
+        .unwrap();
+    let r = js.index_doc(&[n], r#"{"_id":"a","bar":42}"#, "nouveau").unwrap();
+    let list = r[0].clone().unwrap();
+    assert_eq!(list[0]["@type"], "double");
+    assert_eq!(list[0]["store"], true);
+    assert_eq!(list[1]["@type"], "text");
+    // a wrong type for the value
+    let w = js.compile("function(doc){ index('double', 'bar', 'x'); }").unwrap();
+    assert!(js.index_doc(&[w], r#"{"_id":"a"}"#, "nouveau").unwrap()[0].is_err());
+}

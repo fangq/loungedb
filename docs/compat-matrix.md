@@ -25,7 +25,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `/_node/{node}/_dbs[/{db}]` (the shard map; a `PUT` moves copies) | 8 | done | mem3, node-local `_dbs` |
 | `/{db}/_shards[/{docid}]`, `POST /{db}/_sync_shards` | 8 | done | chttpd_db |
 | `/_cluster_setup` (states; `enable_single_node`, `enable_cluster`, `finish_cluster`) | 8 | done | setup; nodes come from `[cluster] nodes`, so `add_node` is refused |
-| `/_search_analyze`, `/_nouveau_analyze` | – | won't (yet) | |
+| `/_search_analyze`, `/_nouveau_analyze` | – | done | dreyfus_httpd, nouveau_httpd; tantivy in-process |
 
 ## Database
 
@@ -64,6 +64,10 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `_design/{ddoc}/_update/{fn}[/{docid}]` (the request object, code, headers, body/json/base64) | 5 | done | chttpd_show |
 | `_design/{ddoc}/_show/{fn}[/{docid}]`, `_list/{fn}[/{ddoc}]/{view}` (also over `_all_docs`) | 5 | done | chttpd_show, couch_mrview_show; CouchDB's render.js and mimeparse.js run as they are |
 | `_design/{ddoc}/_rewrite` | 5 | won't (yet) | deprecated in CouchDB |
+| `_design/{ddoc}/_search/{index}` (GET, POST: Lucene query syntax, sort, bookmark, counts, ranges, drilldown, groups, highlights, include_fields, stale), `_search_info`, `_search_disk_size`, `/{db}/_search_cleanup` | – | done | dreyfus_httpd; Elixir SearchTest 23/23, DreyfusPurgeTest 13/15 (purge checkpoint documents are not kept) |
+| `_design/{ddoc}/_nouveau/{index}` (GET, POST: locale, top_n, counts, ranges, update=false), `_nouveau_info`, `/{db}/_nouveau_cleanup` | – | done | nouveau_httpd; Elixir NouveauTest 29/34 run (Mango nouveau indexes to come) |
+| `/{db}/_index_info` (`type=view,search,nouveau`) | – | done | chttpd_db |
+| Mango `text` and `nouveau` indexes (`$text`) | – | todo | mango_idx_text, mango_idx_nouveau |
 
 ## Known differences
 

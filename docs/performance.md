@@ -393,6 +393,26 @@ intermediate commits skip their disk sync didn't change the time, so they still 
     - A single-document update followed by a view query costs 1.3 ms with 8 workers, against
       1.2 ms with 1.
 
+### Full-text search over the OpenNeuro digests
+
+The 1,221 digests (2.67 GB) with a `_search` index of each dataset's name, authors, license
+and README (and the same as a `_nouveau` index), on the 16-core host pinned to 8 cores with
+8 index threads:
+
+| | |
+|---|---:|
+| building the index (first query), single-threaded, whole documents | 28.4 s |
+| building it on 8 threads, large documents member by member | 1.1 s |
+| index on disk | 2.4 MB |
+| `memory` (128 hits, best 10) | 0.32 ms |
+| `default:"working memory"` (phrase, 42 hits) | 0.17 ms |
+| `subjects:[100 TO *]` (number range, 108 hits) | 0.33 ms |
+| `default:schiz*` (prefix: the term dictionary scanned) | 3.7 ms |
+| `author:"Russell A. Poldrack"` (13 hits) | 0.09 ms |
+
+The index function reads a few members of each digest, so most of a digest is never turned
+into JSON or parsed; the threads come from the views' budget (`LOUNGEDB_VIEW_THREADS`).
+
 ### Reading inside encoded files
 
 A real OpenNeuro BOLD image (`ds000001`, 64×64×33×300 int16) encoded by pyjdata three ways,

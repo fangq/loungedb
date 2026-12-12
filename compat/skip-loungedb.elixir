@@ -22,6 +22,19 @@ skip_modules = [
 
 # Single tests: "module" => ["test name", ...]
 skip_tests = %{
+  # search (SUITE=search, SUITE=nouveau): CouchDB's purge checkpoint documents
+  # (_local/purge-dreyfus-*), which loungedb keeps for no index; partitioned databases; the
+  # Nouveau Java service's own port
+  "DreyfusPurgeTest" => [
+    "purge updates local checkpoint doc",
+    "delete design doc cleans up local purge doc"
+  ],
+  "NouveauTest" => [
+    "user-agent header is forbidden",
+    "search GET (partitioned)",
+    "search POST (partitioned)",
+    "mango (partitioned)"
+  ],
   "DesignDocsTest" => [
     "design doc info reports updates_pending across all shard copies"
   ],

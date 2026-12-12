@@ -7,6 +7,8 @@ use lounge_db::{AllDocs, AllDocsQuery, AttData, Doc, OpenOptions, OpenRevs, Upda
 use lounge_jvalue::{JValue, Object};
 use lounge_revtree::Rev;
 
+use lounge_search::analyzer::Flavor;
+
 use crate::access;
 use crate::couch::{validate_db_name, Couch, DbHandle};
 use crate::multipart;
@@ -67,6 +69,8 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
         ["_dbs_info"] => crate::node::dbs_info(couch, &req),
         ["_access"] => crate::levels::server_access(couch, &req),
         ["_find"] => crate::crossfind::cross_find(couch, &req),
+        ["_search_analyze"] => crate::search::analyze_req(Flavor::Search, &req),
+        ["_nouveau_analyze"] => crate::search::analyze_req(Flavor::Nouveau, &req),
         ["_cas", spec] => crate::raw::cas_req(couch, &req, Some(spec)),
         ["_snapshots", "_pinned"] => crate::snapshot::pinned(couch, &req),
         // the address NeuroJSON's digests link (`/io/cas.cgi?action=get&hash=...`)
@@ -115,13 +119,13 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 rest,
                 ["_design_docs" | "_local_docs" | "_find" | "_explain" | "_bulk_get" | "_index", ..]
             ) || (req.method == Method::GET && req.param("open_revs").is_some());
-            let view = matches!(rest, ["_design", _, "_view" | "_list", ..]);
+            let view = matches!(rest, ["_design", _, "_view" | "_list" | "_search" | "_nouveau", ..]);
             if reading || view {
                 access::check_users_reading(couch, &h, &req, view)?;
             }
             let admin_only = matches!(
                 rest,
-                ["_compact", ..] | ["_view_cleanup"] | ["_purge"]
+                ["_compact", ..] | ["_view_cleanup"] | ["_search_cleanup"] | ["_nouveau_cleanup"] | ["_purge"]
             ) || (matches!(rest, ["_revs_limit"]) && req.method == Method::PUT);
             if admin_only {
                 access::check_db_admin(&h, &req)?;
@@ -214,6 +218,24 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                     crate::viewfind::view_find(&h, &format!("_design/{name}"), v, &req)
                 }
                 ["_design", name, "_info"] => crate::views::info(&h, &format!("_design/{name}"), &req),
+                ["_design", name, "_search", ix] => {
+                    crate::search::search_req(couch, &h, &format!("_design/{name}"), ix, Flavor::Search, &req)
+                }
+                ["_design", name, "_nouveau", ix] => {
+                    crate::search::search_req(couch, &h, &format!("_design/{name}"), ix, Flavor::Nouveau, &req)
+                }
+                ["_design", name, "_search_info", ix] => {
+                    crate::search::info_req(&h, &format!("_design/{name}"), ix, Flavor::Search, false, &req)
+                }
+                ["_design", name, "_search_disk_size", ix] => {
+                    crate::search::info_req(&h, &format!("_design/{name}"), ix, Flavor::Search, true, &req)
+                }
+                ["_design", name, "_nouveau_info", ix] => {
+                    crate::search::info_req(&h, &format!("_design/{name}"), ix, Flavor::Nouveau, false, &req)
+                }
+                ["_search_cleanup"] => crate::search::cleanup_req(&h, Flavor::Search, &req),
+                ["_nouveau_cleanup"] => crate::search::cleanup_req(&h, Flavor::Nouveau, &req),
+                ["_index_info"] => crate::search::index_info_req(&h, &req),
                 ["_local"] | ["_local/"] => Err(ApiError::bad_request("Invalid _local document id.")),
                 ["_local", name] => doc_req(couch, &h, &format!("_local/{name}"), &req),
                 ["_local", _, ..] => Err(ApiError::bad_request("_local documents do not accept attachments.")),

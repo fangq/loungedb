@@ -581,6 +581,7 @@ impl Couch {
             h.notifier.close();
             for d in h.db.local_shards() {
                 lounge_views::files::forget(d.instance(), None, false);
+                lounge_search::engine::forget(d.instance());
             }
         }
         if let Some(p) = self.path_of(name) {

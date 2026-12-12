@@ -24,6 +24,7 @@ lounge-js = { path = "crates/js" }
 lounge-auth = { path = "crates/auth" }
 lounge-replicator = { path = "crates/replicator" }
 lounge-views = { path = "crates/views" }
+lounge-search = { path = "crates/search" }
 lounge-mango = { path = "crates/mango" }
 lounge-changes = { path = "crates/changes" }
 lounge-fabric = { path = "crates/fabric" }

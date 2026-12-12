@@ -373,13 +373,13 @@ type Prepared = Vec<(usize, Vec<u8>, Vec<u8>)>;
 
 /// Documents this large (roughly, as JSON) reach the map functions member by member, parsed
 /// when read ([`lounge_js::Js::map_lazy`]); smaller ones whole, which is quicker for them.
-const LAZY_MIN: usize = 64 << 10;
+pub const LAZY_MIN: usize = 64 << 10;
 
 /// Whether large documents go to the map functions member by member: while they read
 /// little of them. After a few, if they read most members (a map that walks the whole
 /// document), whole documents are quicker, and are given from then on.
 #[derive(Default)]
-struct Adapt {
+pub struct Adapt {
     docs: usize,
     read: usize,
     members: usize,
@@ -388,11 +388,11 @@ struct Adapt {
 impl Adapt {
     const TRIAL: usize = 8;
 
-    fn lazy(&self) -> bool {
+    pub fn lazy(&self) -> bool {
         self.docs < Self::TRIAL || self.read * 2 < self.members
     }
 
-    fn saw(&mut self, read: usize, members: usize) {
+    pub fn saw(&mut self, read: usize, members: usize) {
         self.docs += 1;
         self.read += read;
         self.members += members;
@@ -459,13 +459,14 @@ const CHANGES_PER_WORKER: u64 = 64;
 /// that many busy views do not each take every core (and its memory) at once.
 static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Workers taken from the shared budget, given back when dropped.
-struct Workers(usize);
+/// Workers taken from the shared budget, given back when dropped (search index updates take
+/// theirs from it too).
+pub struct Workers(pub usize);
 
 impl Workers {
     /// For `pending` changes: one, and more as the work and the budget allow. One is always
     /// granted (an update never waits for another to finish).
-    fn take(pending: u64) -> Workers {
+    pub fn take(pending: u64) -> Workers {
         use std::sync::atomic::Ordering;
         let budget = view_threads();
         let want = (pending.div_ceil(CHANGES_PER_WORKER) as usize).clamp(1, budget);

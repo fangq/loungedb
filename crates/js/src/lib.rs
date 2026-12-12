@@ -84,6 +84,9 @@ function __map(ids, docjson) {
 // a large document: its top-level members parsed when first read (__member(i) gives the
 // i-th member's JSON), each sealed; the document itself sealed, its members read-only
 function __map_lazy(ids, keys) {
+  return __run_map(ids, __lazy_doc(keys));
+}
+function __lazy_doc(keys) {
   var doc = {};
   keys.forEach(function (k, i) {
     var done = false, v;
@@ -95,7 +98,7 @@ function __map_lazy(ids, keys) {
       }
     });
   });
-  return __run_map(ids, Object.freeze(doc));
+  return Object.freeze(doc);
 }
 function __run_map(ids, doc) {
   var out = [];
@@ -148,6 +151,66 @@ function __update(id, d, r) {
     log(msg);
     return JSON.stringify({ thrown: ["render_error", msg] });
   }
+}
+// search index functions: CouchDB's dreyfus.js (`index(name, value, options)`) and
+// nouveau.js (`index(type, name, value, options)`), with their checks
+var __index_out = null, __index_kind = "search";
+function index(a, b, c, d) {
+  if (__index_out === null) throw new Error("index() outside an index function");
+  if (__index_kind === "search") {
+    if (typeof a !== "string") throw { name: "TypeError", message: "name must be a string not " + typeof a };
+    if (a.substring(0, 1) === "_") throw { name: "ReservedName", message: "name must not start with an underscore" };
+    if (typeof b !== "string" && typeof b !== "number" && typeof b !== "boolean")
+      throw { name: "TypeError", message: "value must be a string, a number or boolean not " + typeof b };
+    if (c && typeof c !== "object") throw { name: "TypeError", message: "options must be an object not " + typeof c };
+    __index_out.push([a, b, c || {}]);
+    return;
+  }
+  var assertType = function (n, e, v) {
+    if (typeof v !== e) throw { name: "TypeError", message: "type of " + n + " must be a " + e + " not " + typeof v };
+  };
+  assertType("type", "string", a);
+  assertType("name", "string", b);
+  if (b.substring(0, 1) === "_") throw { name: "ReservedName", message: "name must not start with an underscore" };
+  var o = d || {};
+  switch (a) {
+    case "double": case "string":
+      assertType("value", a == "double" ? "number" : "string", c);
+      __index_out.push({ "@type": a, name: b, value: c, store: o.store, facet: o.facet });
+      break;
+    case "text":
+      assertType("value", "string", c);
+      __index_out.push({ "@type": a, name: b, value: c, store: o.store });
+      break;
+    case "stored":
+      if (typeof c != "number" && typeof c != "string") throw { name: "TypeError", message: "type of " + c + " must be a string or number" };
+      __index_out.push({ "@type": a, name: b, value: c });
+      break;
+    default:
+      throw { name: "TypeError", message: a + " not supported" };
+  }
+}
+function __index_doc(ids, docjson, kind) {
+  return __index_run(ids, __freeze(JSON.parse(docjson)), kind);
+}
+function __index_lazy(ids, keys, kind) {
+  return __index_run(ids, __lazy_doc(keys), kind);
+}
+function __index_run(ids, doc, kind) {
+  __index_kind = kind;
+  var out = [];
+  for (var i = 0; i < ids.length; i++) {
+    __index_out = [];
+    try { __fns[ids[i]](doc); out.push(__index_out); }
+    catch (e) {
+      if (e && e.name == "InternalError") { __index_out = null; throw e; }
+      var m = e && e.message ? (e.name ? e.name + ": " : "") + e.message : JSON.stringify(e);
+      log("function raised exception " + m + " with doc._id " + doc._id);
+      out.push({ error: String(m) });
+    }
+  }
+  __index_out = null;
+  return JSON.stringify(out);
 }
 function __filter(id, d, r) { return __fns[id](JSON.parse(d), JSON.parse(r)) ? true : false; }
 function __logs_take() { var l = __logs; __logs = []; return JSON.stringify(l); }
@@ -366,6 +429,50 @@ impl Js {
         let out: Result<String, Error> = self.call("__map_lazy", (ids, keys));
         self.lazy.borrow_mut().clear();
         Self::map_results(&out?)
+    }
+
+    /// Runs search index functions (`kind`: `"search"` for `_search`'s `index(name, value,
+    /// options)`, `"nouveau"` for `index(type, name, value, options)`) on a document: per
+    /// function, what it indexed (JSON: `[name, value, options]` triples, or Nouveau's field
+    /// objects), or the error it threw (the document is then left out, and logged).
+    pub fn index_doc(
+        &self,
+        fns: &[FnId],
+        doc_json: &str,
+        kind: &str,
+    ) -> Result<Vec<Result<Vec<serde_json::Value>, String>>, Error> {
+        let ids: Vec<u32> = fns.iter().map(|f| f.0).collect();
+        let out: String = self.call("__index_doc", (ids, doc_json.to_string(), kind.to_string()))?;
+        Self::index_results(&out)
+    }
+
+    /// [`Js::index_doc`] on a document given by its top-level members, as [`Js::map_lazy`].
+    pub fn index_lazy(
+        &self,
+        fns: &[FnId],
+        members: Vec<(String, Member)>,
+        kind: &str,
+    ) -> Result<Vec<Result<Vec<serde_json::Value>, String>>, Error> {
+        let ids: Vec<u32> = fns.iter().map(|f| f.0).collect();
+        let (keys, getters): (Vec<String>, Vec<Member>) = members.into_iter().unzip();
+        *self.lazy.borrow_mut() = getters;
+        self.lazy_reads.set(0);
+        let out: Result<String, Error> = self.call("__index_lazy", (ids, keys, kind.to_string()));
+        self.lazy.borrow_mut().clear();
+        Self::index_results(&out?)
+    }
+
+    fn index_results(out: &str) -> Result<Vec<Result<Vec<serde_json::Value>, String>>, Error> {
+        let v: Vec<serde_json::Value> = serde_json::from_str(out).map_err(|e| Error::Script(e.to_string()))?;
+        Ok(v.into_iter()
+            .map(|r| match r {
+                serde_json::Value::Array(list) => Ok(list),
+                serde_json::Value::Object(o) => {
+                    Err(o.get("error").and_then(|e| e.as_str()).unwrap_or("error").to_string())
+                }
+                _ => Err("bad index output".into()),
+            })
+            .collect())
     }
 
     /// How many members the last [`Js::map_lazy`] read (a member read twice counts once).
