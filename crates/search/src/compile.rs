@@ -95,8 +95,8 @@ impl Ctx<'_> {
     }
 
     fn lowercases(&self, name: &str) -> bool {
-        // what the analyzer makes of an upper-case letter
-        self.e.analyzer(name).terms("A").first().is_some_and(|t| t == "a")
+        // what the analyzer makes of an upper-case word (not "A": a stop word in English)
+        self.e.analyzer(name).terms("QZX").first().is_some_and(|t| t == "qzx")
     }
 
     /// The query; `None` for a clause Lucene drops (a term analyzed to nothing).

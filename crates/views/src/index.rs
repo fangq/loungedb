@@ -539,6 +539,28 @@ impl ViewIndex {
         Ok(())
     }
 
+    /// The rows (key, value) one document has in view number `view`, as the index holds them
+    /// (bring it up to date first).
+    pub fn doc_rows(&self, db: &Database, view: usize, id: &str) -> Result<Vec<(JValue, JValue)>, Error> {
+        let r = self.file(db)?.read()?;
+        let mut ik = self.sig.to_vec();
+        ik.extend_from_slice(id.as_bytes());
+        let Some(b) = r.get(IDS, &ik)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for k in decode_keys(&b) {
+            if k.len() < 18 || u16::from_be_bytes([k[16], k[17]]) as usize != view {
+                continue;
+            }
+            if let Some(v) = r.get(ROWS, &k)? {
+                let (key, _, value) = decode_row(&v)?;
+                out.push((key, value));
+            }
+        }
+        Ok(out)
+    }
+
     /// Removes a document's rows; returns how many each view lost.
     fn remove_doc(&self, w: &mut dyn Write, id: &str, counts: &mut [u64]) -> Result<(), Error> {
         let mut ik = self.sig.to_vec();

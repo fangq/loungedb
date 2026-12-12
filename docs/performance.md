@@ -460,6 +460,32 @@ authors of the 1,031 CC0 datasets (a `$match` on a text index, then a `$facet` o
 `$sortByCount`) 0.37 s. Reading the named fields means decompressing each stored digest
 (up to 8 MB), which is most of the time.
 
+A pipeline that reads whole documents (`$objectToArray` of `$$ROOT`: the BIDS version and
+the number of `sub-*` members of each digest, then a `$group` with an approximate
+`$median`) took 24.5 s, every 35 MB digest opened one after the other. It takes 2.9 s
+(1st run 3.2 s) now that the documents are opened on 8 threads and the leading per-document
+stages (`$match`, `$project`, `$addFields`/`$set`, `$unset`, `$replaceRoot`) run on each
+batch of 16 as it is read: the whole documents (1.3 GB) are never held together, only what
+the `$project` leaves, so it also stays within `[aggregate] max_memory`.
+
+### Searching a view's rows
+
+`_design/b/_view/v/_search` over the `_datalinks` view of the digests (1.2 M rows, every
+row a search document; 535 MB index), 8 cores:
+
+| | |
+|---|---:|
+| first query (the build), the map run again on each digest, merges waited for | 48 s |
+| tantivy on 4 threads for a view of 64+ pending changes | 30.6 s |
+| rows read from the view's index; segment merges finished after the response | 11.3 s |
+| `value.suffix:nii.gz AND key.0:ds000030` (2,531 hits) | < 5 ms |
+| `value.file:T1w*` (prefix, 9,878 hits) | 60 ms |
+
+Of the 30 s, 19 were tantivy merging the build's segments; the next update of the index
+waits for those merges instead. Rows now come from the view (brought up to date first, and
+indexed only as far as it went), so a JavaScript map runs once per change, for the view,
+and not again for its search index.
+
 ### Reading inside encoded files
 
 A real OpenNeuro BOLD image (`ds000001`, 64×64×33×300 int16) encoded by pyjdata three ways,

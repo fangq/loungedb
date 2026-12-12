@@ -360,6 +360,24 @@ async fn view_search() {
     .await;
     assert_eq!(v["rows"].as_array().unwrap().len(), 1);
     assert_eq!(v["rows"][0]["value"]["title"], "Balloon analog risk task");
+    // prefixes and wildcards are lowercased, as the analyzer does to the text
+    for q in [
+        "value.title:ballo*",
+        "value.title:Ballo*",
+        "value.title:BAL*",
+        "value.title:B?lloon",
+        "Ballo*",
+    ] {
+        let (s, v) = call(
+            &app,
+            "GET",
+            &format!("/studies/_design/v/_view/titles/_search?q={q}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["total_rows"], 1, "{q}: {v}");
+    }
     // $text in a view's _find
     let (s, v) = call(
         &app,
@@ -388,4 +406,47 @@ async fn view_search() {
     call(&app, "PUT", "/studies/s3", Some(s3)).await;
     let (_, v) = call(&app, "GET", "/studies/_design/v/_view/titles/_search?q=memory", None).await;
     assert_eq!(v["total_rows"], 3);
+}
+
+#[tokio::test]
+async fn whole_documents_stream() {
+    let app = setup().await;
+    call(&app, "PUT", "/big", None).await;
+    let docs: Vec<Value> = (0..300)
+        .map(|i| json!({"_id": format!("d{i:03}"), "g": i % 3, "blob": "x".repeat(20_000)}))
+        .collect();
+    call(&app, "POST", "/big/_bulk_docs", Some(json!({"docs": docs}))).await;
+    let (s, _) = call(
+        &app,
+        "PUT",
+        "/_node/_local/_config/aggregate/max_memory",
+        Some(json!("1000000")),
+    )
+    .await;
+    assert_eq!(s, 200);
+    // $$ROOT reads whole documents (6 MB); the $project (with a variable) shrinks each one as
+    // it is read
+    let body = json!({
+        "pipeline": [
+            {"$project": {"g": 1, "n": {"$add": [{"$size": {"$objectToArray": "$$ROOT"}}, "$$extra"]}}},
+            {"$match": {"$expr": {"$gte": ["$n", 4]}}},
+            {"$group": {"_id": "$g", "docs": {"$sum": 1}, "n": {"$max": "$n"}}},
+            {"$sort": {"_id": 1}}
+        ],
+        "vars": {"extra": 1}
+    });
+    let (s, v) = call(&app, "POST", "/big/_aggregate", Some(body)).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        v["docs"],
+        json!([{"_id": 0, "docs": 100, "n": 5}, {"_id": 1, "docs": 100, "n": 5}, {"_id": 2, "docs": 100, "n": 5}])
+    );
+    // whole documents kept: too much
+    let body = json!({"pipeline": [
+        {"$addFields": {"n": {"$size": {"$objectToArray": "$$ROOT"}}}},
+        {"$group": {"_id": "$g", "all": {"$push": "$$ROOT"}}}
+    ]});
+    let (s, v) = call(&app, "POST", "/big/_aggregate", Some(body)).await;
+    assert_eq!(s, 413, "{v}");
+    assert_eq!(v["error"], "aggregate_too_large");
 }

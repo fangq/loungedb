@@ -824,12 +824,17 @@ impl Ctx<'_> {
         let step = (n / 64).max(1);
         let sample: usize = docs.iter().step_by(step).map(|d| d.to_json_string().len()).sum();
         let approx = sample * n / n.div_ceil(step);
-        if approx > self.max {
+        self.within(approx)
+    }
+
+    /// An error when `bytes` held are more than `[aggregate] max_memory`.
+    fn within(&self, bytes: usize) -> Result<(), ApiError> {
+        if bytes > self.max {
             return Err(ApiError::new(
                 413,
                 "aggregate_too_large",
                 format!(
-                    "a stage holds about {approx} bytes, more than [aggregate] max_memory ({}); $match or $project earlier",
+                    "a stage holds about {bytes} bytes, more than [aggregate] max_memory ({}); $match or $project earlier",
                     self.max
                 ),
             ));
@@ -1080,6 +1085,81 @@ struct Input {
     warning: Option<JValue>,
 }
 
+/// Whether a stage maps or drops each document by itself (it can run as documents are read).
+fn per_doc(stage: &JValue) -> bool {
+    matches!(stage, JValue::Object(o) if o.len() == 1
+        && o.keys().all(|k| matches!(&**k,
+            "$match" | "$project" | "$addFields" | "$set" | "$unset" | "$replaceRoot" | "$replaceWith")))
+}
+
+/// The whole documents of `_id`s (`{"_id": ...}` rows), opened on several threads, in order,
+/// each batch put through `stages` (per-document stages) as soon as it is read, so the whole
+/// documents are never all held at once.
+fn open_all(
+    ctx: &Ctx,
+    rows: Vec<JValue>,
+    stages: &[JValue],
+    vars: &[(String, JValue)],
+) -> Result<Vec<JValue>, ApiError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const BATCH: usize = 16;
+    let ids: Vec<(String, Option<lounge_revtree::Rev>)> = rows
+        .iter()
+        .filter_map(|r| r.get("_id").and_then(JValue::as_str).map(|i| (i.to_string(), None)))
+        .collect();
+    let o = lounge_db::OpenOptions {
+        max_inline: ctx.req.max_inline,
+        ..Default::default()
+    };
+    let held = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    let chunk = ids.len().div_ceil(threads).max(BATCH);
+    let parts: Vec<Result<Vec<JValue>, ApiError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ids
+            .chunks(chunk)
+            .map(|c| {
+                let (o, held) = (&o, &held);
+                scope.spawn(move || -> Result<Vec<JValue>, ApiError> {
+                    let mut out = Vec::with_capacity(c.len());
+                    for b in c.chunks(BATCH) {
+                        let mut docs = Vec::with_capacity(b.len());
+                        for d in ctx.h.db.open_docs(b, o)? {
+                            match d {
+                                Ok(doc) => docs.push(JValue::Object(doc)),
+                                Err(lounge_db::Error::NotFound(_)) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        let docs = if stages.is_empty() {
+                            docs
+                        } else {
+                            stages::run(ctx, stages, docs, vars)?
+                        };
+                        // about what is held: the first document's size times their number
+                        let size = docs.first().map_or(0, |d| d.to_json_string().len()) * docs.len();
+                        ctx.within(held.fetch_add(size, Ordering::Relaxed) + size)?;
+                        out.extend(docs);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(ApiError::new(500, "internal_server_error", "a reader failed")))
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(ids.len());
+    for p in parts {
+        out.extend(p?);
+    }
+    ctx.check(&out)?;
+    Ok(out)
+}
+
 fn fields_json(f: &Option<Vec<Vec<String>>>) -> JValue {
     match f {
         Some(f) => JValue::Array(f.iter().map(|p| s(field_name(p))).collect()),
@@ -1087,7 +1167,13 @@ fn fields_json(f: &Option<Vec<Vec<String>>>) -> JValue {
     }
 }
 
-fn input(ctx: &Ctx, stages: Vec<JValue>, use_index: Option<&JValue>, explain: bool) -> Result<Input, ApiError> {
+fn input(
+    ctx: &Ctx,
+    stages: Vec<JValue>,
+    vars: &[(String, JValue)],
+    use_index: Option<&JValue>,
+    explain: bool,
+) -> Result<Input, ApiError> {
     if let Some(JValue::Object(o)) = stages.first() {
         // $documents: literal documents
         if let Some(d) = o.get("$documents") {
@@ -1131,7 +1217,7 @@ fn input(ctx: &Ctx, stages: Vec<JValue>, use_index: Option<&JValue>, explain: bo
         1 => selectors.pop().expect("one"),
         _ => obj(vec![("$and", JValue::Array(selectors))]),
     };
-    let rest = stages[k..].to_vec();
+    let mut rest = stages[k..].to_vec();
     let fields = needed_fields(&rest);
     if explain {
         let mut find = Object::new();
@@ -1158,7 +1244,23 @@ fn input(ctx: &Ctx, stages: Vec<JValue>, use_index: Option<&JValue>, explain: bo
             warning: None,
         });
     }
-    let (docs, found) = find_with_stats(ctx.h, ctx.req, selector, fields.as_deref(), use_index)?;
+    // whole documents: their ids from _find (read as little as can be), the documents then
+    // opened on several threads
+    let id_only = vec![vec!["_id".to_string()]];
+    let (docs, found) = find_with_stats(
+        ctx.h,
+        ctx.req,
+        selector,
+        Some(fields.as_deref().unwrap_or(&id_only)),
+        use_index,
+    )?;
+    let docs = if fields.is_none() {
+        let n = rest.iter().take_while(|s| per_doc(s)).count();
+        let early: Vec<JValue> = rest.drain(..n).collect();
+        open_all(ctx, docs, &early, vars)?
+    } else {
+        docs
+    };
     let examined = found
         .get("execution_stats")
         .and_then(|s| s.get("total_docs_examined"))
@@ -1184,7 +1286,7 @@ pub(crate) fn execute(ctx: &Ctx, body: &Object) -> Result<JValue, ApiError> {
         Some(JValue::Object(v)) => v.iter().map(|(k, x)| (k.to_string(), x.clone())).collect(),
         _ => Vec::new(),
     };
-    let inp = input(ctx, stages, body.get("use_index"), false)?;
+    let inp = input(ctx, stages, &vars, body.get("use_index"), false)?;
     let out: Vec<JValue> = run(ctx, &inp.rest, inp.docs, &vars)?.into_iter().map(strip).collect();
     let mut resp = vec![("docs", JValue::Array(out))];
     if let Some(w) = inp.warning {
@@ -1254,7 +1356,7 @@ pub fn explain(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
     };
     mongo_text(&mut stages);
     let c = ctx(couch, h, req);
-    let inp = input(&c, stages, body.get("use_index"), true)?;
+    let inp = input(&c, stages, &[], body.get("use_index"), true)?;
     let names: Vec<JValue> = inp
         .rest
         .iter()

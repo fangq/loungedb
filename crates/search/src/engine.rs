@@ -169,7 +169,10 @@ impl SearchDef {
 #[derive(Clone, Debug)]
 pub struct ViewSource {
     pub view: String,
-    pub map: lounge_views::Map,
+    /// The view's number in its design document.
+    pub n: usize,
+    /// The design document's views: the rows are read from their index.
+    pub index: lounge_views::ViewIndex,
 }
 
 impl SearchDef {
@@ -202,11 +205,16 @@ impl SearchDef {
             mango: None,
             view: Some(Arc::new(ViewSource {
                 view: view.to_string(),
-                map: v.map.clone(),
+                n: ix.view(view).map_or(0, |(n, _)| n),
+                index: ix.clone(),
             })),
             ddoc_json: JValue::Object(ddoc.clone()).to_json_string(),
         })
     }
+}
+
+fn view_error(e: lounge_views::Error) -> Error {
+    Error::Internal(format!("the view: {e}"))
 }
 
 /// The name of the entry that ends one search document's entries and begins the next (a
@@ -320,8 +328,9 @@ pub struct Engine {
     pub(crate) analyzers: Vec<Analyzer>,
     pub(crate) def: SearchDef,
     path: Option<PathBuf>,
-    /// Held while updating.
-    update: Mutex<()>,
+    /// Held while updating: the last writer's segment merges, finishing on their own thread
+    /// (joined before the next writer opens).
+    update: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The meta last committed.
     meta: Mutex<Arc<Meta>>,
     /// Whether it was ever committed (built, if only from no documents).
@@ -448,7 +457,7 @@ impl Engine {
             analyzers,
             def: def.clone(),
             path,
-            update: Mutex::new(()),
+            update: Mutex::new(None),
             meta: Mutex::new(Arc::new(meta)),
             built,
         });
@@ -537,18 +546,34 @@ impl Engine {
                 return Ok(m.clone());
             }
         }
-        let _held = self.update.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.update.lock().unwrap_or_else(|e| e.into_inner());
         let mut meta = (*self.meta()).clone();
         if meta.seq >= update_seq && meta.purge_seq >= purge_seq && self.built() {
             return Ok(self.meta());
         }
         // a large build indexes on several threads (tantivy's), each with its own memory
         let pending = db.pending_changes(meta.seq).unwrap_or(0);
-        let threads = if pending >= 4 * BATCH as u64 { 4 } else { 1 };
-        let mut writer: IndexWriter = self
-            .index
-            .writer_with_num_threads(threads, threads * 50_000_000)
-            .map_err(io)?;
+        // (a view's rows are many search documents per change)
+        let threads = if pending >= 4 * BATCH as u64 || (self.def.view.is_some() && pending >= 64) {
+            4
+        } else {
+            1
+        };
+        // one writer at a time: the last one's merges end first
+        if let Some(merging) = held.take() {
+            let _ = merging.join();
+        }
+        // (an earlier engine of these files may still be merging: its lock is waited for)
+        let mut tries = 0;
+        let mut writer: IndexWriter = loop {
+            match self.index.writer_with_num_threads(threads, threads * 50_000_000) {
+                Err(tantivy::TantivyError::LockFailure(..)) if tries < 1200 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                r => break r.map_err(io)?,
+            }
+        };
         let r = self.update_with(db, &mut writer, &mut meta, purge_seq).and_then(|_| {
             if self.built() {
                 Ok(())
@@ -560,7 +585,11 @@ impl Engine {
             let _ = writer.rollback();
             return Err(e);
         }
-        writer.wait_merging_threads().map_err(io)?;
+        // what was committed is searched now; merging the new segments (long after a large
+        // build) goes on without the request
+        *held = Some(std::thread::spawn(move || {
+            let _ = writer.wait_merging_threads();
+        }));
         Ok(self.meta())
     }
 
@@ -569,11 +598,9 @@ impl Engine {
         if self.def.mango.is_some() {
             return Ok(None);
         }
-        // a view: its map function (a built-in needs no context)
-        if let Some(v) = &self.def.view {
-            if !matches!(v.map, lounge_views::Map::Js(_)) {
-                return Ok(None);
-            }
+        // a view: its rows are read from the view's index
+        if self.def.view.is_some() {
+            return Ok(None);
         }
         let js = Js::with_defaults()?;
         js.set_ddoc(&self.def.ddoc_json)?;
@@ -588,6 +615,11 @@ impl Engine {
         meta: &mut Meta,
         purge_seq: u64,
     ) -> Result<(), Error> {
+        // a view's rows: the view brought up to date first, and indexed no further than it
+        let cap = match &self.def.view {
+            Some(v) => v.index.update(db).map_err(view_error)?,
+            None => u64::MAX,
+        };
         // purged documents leave the index; what remains of them is indexed again
         if purge_seq > meta.purge_seq {
             let infos = db.purged_infos(meta.purge_seq)?;
@@ -639,6 +671,9 @@ impl Engine {
                 loop {
                     let mut batch = Vec::new();
                     db.changes(meta.seq, false, ChangesStyle::MainOnly, &mut |c| {
+                        if c.seq > cap {
+                            return false;
+                        }
                         batch.push((c.seq, c.id, c.deleted));
                         batch.len() < BATCH
                     })?;
@@ -694,7 +729,7 @@ impl Engine {
     ) -> Result<Option<Vec<Entry>>, Error> {
         let o = OpenOptions::default();
         if let Some(v) = &self.def.view {
-            return self.view_entries(db, ix, id, v);
+            return self.view_entries(db, id, v);
         }
         let Some((js, f)) = ix else {
             // a Mango index: its fields straight from the document
@@ -779,32 +814,10 @@ impl Engine {
         }
     }
 
-    /// A view's rows of a document, as entries (rows ended by [`ROW_BREAK`]).
-    fn view_entries(
-        &self,
-        db: &Database,
-        ix: Option<&(Js, lounge_js::FnId)>,
-        id: &str,
-        v: &ViewSource,
-    ) -> Result<Option<Vec<Entry>>, Error> {
-        let doc = match db.open_doc(id, &OpenOptions::default()) {
-            Ok(d) => d,
-            Err(lounge_db::Error::NotFound(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let rows: Vec<(JValue, JValue)> = match (&v.map, ix) {
-            (lounge_views::Map::Builtin(b), _) => b.map(&doc),
-            (lounge_views::Map::Js(_), Some((js, f))) => {
-                let text = JValue::Object(doc).to_json_string();
-                js.ensure_memory(text.len().saturating_mul(24));
-                match js.map(&[*f], &text)?.into_iter().next() {
-                    Some(Ok(rows)) => rows.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
-                    // a map that throws leaves the document out, as the view does
-                    _ => return Ok(None),
-                }
-            }
-            _ => return Ok(None),
-        };
+    /// A view's rows of a document, as entries (rows ended by [`ROW_BREAK`]), read from the
+    /// view's index (brought up to date before).
+    fn view_entries(&self, db: &Database, id: &str, v: &ViewSource) -> Result<Option<Vec<Entry>>, Error> {
+        let rows = v.index.doc_rows(db, v.n, id).map_err(view_error)?;
         let mut out = Vec::new();
         for (k, val) in &rows {
             row_entries(id, k, val, &mut out);
