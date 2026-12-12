@@ -65,9 +65,9 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `_design/{ddoc}/_show/{fn}[/{docid}]`, `_list/{fn}[/{ddoc}]/{view}` (also over `_all_docs`) | 5 | done | chttpd_show, couch_mrview_show; CouchDB's render.js and mimeparse.js run as they are |
 | `_design/{ddoc}/_rewrite` | 5 | won't (yet) | deprecated in CouchDB |
 | `_design/{ddoc}/_search/{index}` (GET, POST: Lucene query syntax, sort, bookmark, counts, ranges, drilldown, groups, highlights, include_fields, stale), `_search_info`, `_search_disk_size`, `/{db}/_search_cleanup` | – | done | dreyfus_httpd; Elixir SearchTest 23/23, DreyfusPurgeTest 13/15 (purge checkpoint documents are not kept) |
-| `_design/{ddoc}/_nouveau/{index}` (GET, POST: locale, top_n, counts, ranges, update=false), `_nouveau_info`, `/{db}/_nouveau_cleanup` | – | done | nouveau_httpd; Elixir NouveauTest 29/34 run (Mango nouveau indexes to come) |
+| `_design/{ddoc}/_nouveau/{index}` (GET, POST: locale, top_n, counts, ranges, update=false), `_nouveau_info`, `/{db}/_nouveau_cleanup` | – | done | nouveau_httpd; Elixir NouveauTest 34/34 run (4 skipped: partitions, the Java service's port) |
 | `/{db}/_index_info` (`type=view,search,nouveau`) | – | done | chttpd_db |
-| Mango `text` and `nouveau` indexes (`$text`) | – | todo | mango_idx_text, mango_idx_nouveau |
+| Mango `text` and `nouveau` indexes (`_index` types, `$text`, selectors as Lucene queries, sort, bookmarks, `_explain`, `use_index`) | – | done | mango_idx_text, mango_cursor_text, mango_selector_text, mango_native_proc, mango_*_nouveau; Elixir mango tests of search.elixir 46/46 |
 
 ## Known differences
 

@@ -28,6 +28,7 @@ use tantivy::schema::{
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 
 use crate::analyzer::{Analyzer, Analyzers, Flavor};
+use crate::mango::MangoDef;
 use crate::Error;
 
 /// Documents indexed per commit.
@@ -79,6 +80,8 @@ pub struct SearchDef {
     pub src: String,
     pub analyzers: Analyzers,
     pub sig: [u8; 16],
+    /// A Mango index (`_index` of type `text` or `nouveau`): fields made without JavaScript.
+    pub mango: Option<Arc<MangoDef>>,
     ddoc_json: String,
 }
 
@@ -107,13 +110,18 @@ impl SearchDef {
         let Some(JValue::Object(def)) = all.get(name) else {
             return Err(missing());
         };
-        let src = match def.get("index") {
-            Some(JValue::Str(s)) => s.to_string(),
+        let (src, mango) = match def.get("index") {
+            Some(JValue::Str(s)) => (s.to_string(), None),
+            // Mango's: a definition, its analyzer beside it
+            Some(JValue::Object(m)) => (String::new(), Some(Arc::new(MangoDef::from_json(m)?))),
             _ => return Err(Error::BadRequest(format!("index {name} must have an index function"))),
         };
-        let analyzers = match flavor {
-            Flavor::Search => Analyzers::from_search(def.get("analyzer"))?,
-            Flavor::Nouveau => Analyzers::from_nouveau(def.get("default_analyzer"), def.get("field_analyzers"))?,
+        let analyzers = match (flavor, &mango) {
+            (_, Some(_)) => Analyzers::from_analyzer(def.get("analyzer"), flavor)?,
+            (Flavor::Search, None) => Analyzers::from_search(def.get("analyzer"))?,
+            (Flavor::Nouveau, None) => {
+                Analyzers::from_nouveau(def.get("default_analyzer"), def.get("field_analyzers"))?
+            }
         };
         // the signature covers what the index holds
         let mut sig_src = Object::new();
@@ -123,7 +131,7 @@ impl SearchDef {
                 sig_src.insert(k.into(), v.clone());
             }
         }
-        sig_src.insert("index".into(), JValue::Str(src.clone().into()));
+        sig_src.insert("index".into(), def.get("index").cloned().unwrap_or(JValue::Null));
         let sig: [u8; 16] = Md5::digest(JValue::Object(sig_src).to_json_string()).into();
         Ok(SearchDef {
             flavor,
@@ -132,6 +140,7 @@ impl SearchDef {
             src,
             analyzers,
             sig,
+            mango,
             ddoc_json: JValue::Object(ddoc.clone()).to_json_string(),
         })
     }
@@ -206,7 +215,7 @@ pub struct Engine {
     /// Held while updating.
     update: Mutex<()>,
     /// The meta last committed.
-    meta: Mutex<Meta>,
+    meta: Mutex<Arc<Meta>>,
     /// Whether it was ever committed (built, if only from no documents).
     built: std::sync::atomic::AtomicBool,
 }
@@ -319,7 +328,11 @@ impl Engine {
         };
         let payload = index.load_metas().ok().and_then(|m| m.payload);
         let built = std::sync::atomic::AtomicBool::new(payload.is_some());
-        let meta = payload.map(|p| Meta::decode(&p)).unwrap_or_default();
+        let mut meta = payload.map(|p| Meta::decode(&p)).unwrap_or_default();
+        if def.mango.is_some() {
+            // a Mango index's field names carry their types
+            meta.fields.clear();
+        }
         let e = Arc::new(Engine {
             index,
             reader,
@@ -328,7 +341,7 @@ impl Engine {
             def: def.clone(),
             path,
             update: Mutex::new(()),
-            meta: Mutex::new(meta),
+            meta: Mutex::new(Arc::new(meta)),
             built,
         });
         reg.insert(key, e.clone());
@@ -341,8 +354,28 @@ impl Engine {
     }
 
     /// What was last committed.
-    pub fn meta(&self) -> Meta {
+    pub fn meta(&self) -> Arc<Meta> {
         self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// What a field holds. A Mango index's field names say it (`age_3anumber`); other
+    /// indexes keep each field's first type.
+    pub fn kind_of(&self, meta: &Meta, name: &str) -> Option<Kind> {
+        if self.def.mango.is_none() {
+            return meta.fields.get(name).copied();
+        }
+        let strings = match self.def.flavor {
+            Flavor::Search => Kind::Text,
+            Flavor::Nouveau => Kind::Str,
+        };
+        Some(match name {
+            "$default" => Kind::Text,
+            "$fieldnames" => strings,
+            n if n.ends_with("_3anumber") || n.ends_with("_3alength") => Kind::Num,
+            n if n.ends_with("_3astring") => strings,
+            n if n.ends_with("_3atext") => Kind::Text,
+            _ => Kind::Str,
+        })
     }
 
     /// The `t` field of a field's text.
@@ -388,7 +421,7 @@ impl Engine {
     }
 
     /// Brings the index up to the database's state; returns what it then holds.
-    pub fn update(&self, db: &Database) -> Result<Meta, Error> {
+    pub fn update(&self, db: &Database) -> Result<Arc<Meta>, Error> {
         let (update_seq, purge_seq) = db.seqs()?;
         {
             let m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -397,11 +430,17 @@ impl Engine {
             }
         }
         let _held = self.update.lock().unwrap_or_else(|e| e.into_inner());
-        let mut meta = self.meta();
+        let mut meta = (*self.meta()).clone();
         if meta.seq >= update_seq && meta.purge_seq >= purge_seq && self.built() {
-            return Ok(meta);
+            return Ok(self.meta());
         }
-        let mut writer: IndexWriter = self.index.writer_with_num_threads(1, 50_000_000).map_err(io)?;
+        // a large build indexes on several threads (tantivy's), each with its own memory
+        let pending = db.pending_changes(meta.seq).unwrap_or(0);
+        let threads = if pending >= 4 * BATCH as u64 { 4 } else { 1 };
+        let mut writer: IndexWriter = self
+            .index
+            .writer_with_num_threads(threads, threads * 50_000_000)
+            .map_err(io)?;
         let r = self.update_with(db, &mut writer, &mut meta, purge_seq).and_then(|_| {
             if self.built() {
                 Ok(())
@@ -414,15 +453,18 @@ impl Engine {
             return Err(e);
         }
         writer.wait_merging_threads().map_err(io)?;
-        Ok(meta)
+        Ok(self.meta())
     }
 
     /// A context with the index function.
-    fn indexer(&self) -> Result<(Js, lounge_js::FnId), Error> {
+    fn indexer(&self) -> Result<Option<(Js, lounge_js::FnId)>, Error> {
+        if self.def.mango.is_some() {
+            return Ok(None);
+        }
         let js = Js::with_defaults()?;
         js.set_ddoc(&self.def.ddoc_json)?;
         let f = js.compile(&self.def.src)?;
-        Ok((js, f))
+        Ok(Some((js, f)))
     }
 
     fn update_with(
@@ -439,7 +481,7 @@ impl Engine {
             let mut adapt = Adapt::default();
             for p in &infos {
                 writer.delete_term(Term::from_field_text(self.f.id, &p.id));
-                if let Some(e) = self.entries_of(db, &ix, &p.id, &mut adapt)? {
+                if let Some(e) = self.entries_of(db, ix.as_ref(), &p.id, &mut adapt)? {
                     self.add(writer, &p.id, e, meta)?;
                 }
             }
@@ -469,7 +511,7 @@ impl Engine {
                         let Ok((slot, id)) = job else { return };
                         let r = match &ix {
                             Err(e) => Err(e.clone()),
-                            Ok(ix) => self.entries_of(db, ix, &id, &mut adapt),
+                            Ok(ix) => self.entries_of(db, ix.as_ref(), &id, &mut adapt),
                         };
                         if tx.send((slot, r)).is_err() {
                             return;
@@ -521,7 +563,7 @@ impl Engine {
         p.set_payload(&meta.encode());
         p.commit().map_err(io)?;
         self.reader.reload().map_err(io)?;
-        *self.meta.lock().unwrap_or_else(|e| e.into_inner()) = meta.clone();
+        *self.meta.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(meta.clone());
         self.built.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -532,16 +574,46 @@ impl Engine {
     fn entries_of(
         &self,
         db: &Database,
-        ix: &(Js, lounge_js::FnId),
+        ix: Option<&(Js, lounge_js::FnId)>,
         id: &str,
         adapt: &mut Adapt,
     ) -> Result<Option<Vec<Entry>>, Error> {
-        let (js, f) = ix;
+        let o = OpenOptions::default();
+        let Some((js, f)) = ix else {
+            // a Mango index: its fields straight from the document
+            let mango = self.def.mango.as_ref().expect("a Mango index without a function");
+            // only some fields, and nothing that needs the rest (array lengths, a partial
+            // filter selector): only their top-level members are read
+            if let Some(tops) = mango.top_members() {
+                match db.doc_members(id, &o, 0) {
+                    Err(lounge_db::Error::NotFound(_)) => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                    Ok(Some(m)) => {
+                        let mut doc = Object::new();
+                        doc.insert("_id".into(), JValue::Str(id.into()));
+                        for (k, r) in &m.members {
+                            if tops.contains(k) {
+                                let text = lounge_db::DocMembers::field_json(&m.fields[r.clone()]);
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                                    doc.insert(k.as_str().into(), JValue::from(v));
+                                }
+                            }
+                        }
+                        return Ok(Some(mango.entries(&JValue::Object(doc), self.def.flavor)));
+                    }
+                    Ok(None) => {}
+                }
+            }
+            return match db.open_doc(id, &o) {
+                Ok(d) => Ok(Some(mango.entries(&JValue::Object(d), self.def.flavor))),
+                Err(lounge_db::Error::NotFound(_)) => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+        };
         let kind = match self.def.flavor {
             Flavor::Search => "search",
             Flavor::Nouveau => "nouveau",
         };
-        let o = OpenOptions::default();
         let members = if adapt.lazy() {
             db.doc_members(id, &o, LAZY_MIN)
         } else {
@@ -596,7 +668,9 @@ impl Engine {
             return Ok(());
         }
         let mut clash: Vec<String> = Vec::new();
-        for e in &entries {
+        // a Mango index's names carry their types: nothing to keep or check
+        let typed_names = self.def.mango.is_some();
+        for e in entries.iter().filter(|_| !typed_names) {
             let Some(k) = e.kind else { continue };
             match meta.fields.get(&e.name) {
                 None => {
@@ -761,6 +835,21 @@ fn truthy(v: Option<&serde_json::Value>) -> bool {
 }
 
 impl Entry {
+    pub(crate) fn new(name: &str, kind: Option<Kind>, value: Val) -> Entry {
+        Entry {
+            name: name.to_string(),
+            kind,
+            value,
+            store: false,
+            facet: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// `_search`'s `[name, value, options]`.
     fn search(v: serde_json::Value) -> Option<Entry> {
         let serde_json::Value::Array(mut a) = v else {

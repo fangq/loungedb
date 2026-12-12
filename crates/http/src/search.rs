@@ -341,22 +341,36 @@ pub fn search_req(couch: &Couch, h: &DbHandle, ddoc: &str, name: &str, flavor: F
         Flavor::Nouveau => nouveau_request(&p)?,
     };
     let def = def_of(h, ddoc, name, flavor)?;
-    let (engines, latency) = engines(h, &def, update)?;
-    if !update && engines.iter().all(|e| !e.built()) {
-        return Err(ApiError::not_found(format!("index {name} has not been built")));
-    }
-    let mut parts = Vec::new();
-    for e in &engines {
-        parts.push(search::run(e, &r).map_err(search_error)?);
-    }
-    let meta = engines.first().map(|e| e.meta()).unwrap_or_default();
-    let merged = search::merge(parts, &r, flavor, &meta).map_err(search_error)?;
+    let (merged, latency) = run_search(h, &def, &r, update)?;
     if deadline.is_some_and(|ms| started.elapsed().as_millis() as u64 >= ms) {
         return Err(timeout());
     }
     let open = |id: &str| h.db.open_doc(id, &OpenOptions::default()).ok().map(JValue::Object);
     let body = search::respond(&merged, &r, flavor, include_docs, &open, latency);
     Ok(req.reply(200, &body))
+}
+
+/// A search over every shard of the database, merged; and how long bringing the indexes up
+/// to date took (µs). With `update` false, an index never built is not found.
+pub(crate) fn run_search(
+    h: &DbHandle,
+    def: &SearchDef,
+    r: &Request,
+    update: bool,
+) -> Result<(search::Partial, u64), ApiError> {
+    let (engines, latency) = engines(h, def, update)?;
+    if !update && engines.iter().all(|e| !e.built()) {
+        return Err(ApiError::not_found(format!("index {} has not been built", def.name)));
+    }
+    let mut parts = Vec::new();
+    for e in &engines {
+        parts.push(search::run(e, r).map_err(search_error)?);
+    }
+    let merged = match engines.first() {
+        Some(e) => search::merge(parts, r, e).map_err(search_error)?,
+        None => search::Partial::default(),
+    };
+    Ok((merged, latency))
 }
 
 /// The numbers of an index, its shards' summed, as `_search_info` and `_nouveau_info` give

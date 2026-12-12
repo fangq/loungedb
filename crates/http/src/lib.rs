@@ -18,6 +18,7 @@ mod files;
 mod find;
 pub mod lenient;
 mod levels;
+mod mango_text;
 mod multipart;
 mod ndarray;
 mod node;

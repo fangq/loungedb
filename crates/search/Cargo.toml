@@ -15,6 +15,7 @@ lounge-jvalue.workspace = true
 lounge-db.workspace = true
 lounge-js.workspace = true
 lounge-views.workspace = true
+lounge-mango.workspace = true
 md-5 = "0.10"
 serde_json.workspace = true
 thiserror.workspace = true

@@ -413,6 +413,26 @@ and README (and the same as a `_nouveau` index), on the 16-core host pinned to 8
 The index function reads a few members of each digest, so most of a digest is never turned
 into JSON or parsed; the threads come from the views' budget (`LOUNGEDB_VIEW_THREADS`).
 
+Mango `text` indexes over the same digests (`_find` with `$text` and a condition on the
+license; build and size, then a query):
+
+| index | build | size | query |
+|---|---:|---:|---:|
+| all fields (`"index": {}`) | 538 s, 320 s after the changes below | 6.3 GB | 8 ms |
+| two fields named | 28 s | 257 MB | 13 ms |
+| two fields named, `index_array_lengths: false` | 1.7 s | 0.5 MB | 12 ms |
+
+- An index of all fields holds every value of 2.67 GB of JSON. Its builds went from 538 s
+  to 320 s once tantivy indexed on 4 threads for large builds and field types stopped being
+  tracked per name (a Mango field's name carries its type, `age_3anumber`).
+- Queries were 1.7-1.9 s at first: each one copied the map of field types (millions of
+  names), and each document found was decoded whole (35 MB) to check the selector. The map
+  is now shared, and the selector is matched on the members it names, read from the stored
+  bytes, as `_find` over `_all_docs` does.
+- Array lengths are indexed for every array, as CouchDB does (so that `$size` finds them),
+  which walks whole documents. Without them, an index of named fields reads only their
+  top-level members.
+
 ### Reading inside encoded files
 
 A real OpenNeuro BOLD image (`ds000001`, 64×64×33×300 int16) encoded by pyjdata three ways,

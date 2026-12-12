@@ -160,7 +160,8 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
   with Lucene's query syntax, analyzers, sorting, bookmarks, facet counts and ranges,
   drill-down, groups and highlights, answered by [tantivy](https://github.com/quickwit-oss/tantivy)
   inside the server instead of a separate Java service. Over the OpenNeuro digests an index
-  builds in 1.1 s and answers in under 4 ms ([Full-text search](#full-text-search)).
+  builds in 1.1 s and answers in under 4 ms. Mango `text` and `nouveau` indexes and `$text`
+  work too ([Full-text search](#full-text-search)).
 - **Group commit**: concurrent writers share one transaction and one disk sync, as
   `couch_db_updater` gathers the updates waiting for it.
 - **Access levels**: public read-only, listed readers, members, or admins only, set with
@@ -455,6 +456,24 @@ CouchDB, so check optional fields first.
   `_search_info`, `_nouveau_info`, `/{db}/_index_info`, `_search_cleanup` and
   `_nouveau_cleanup` work as in CouchDB. On a database of several shards each shard is
   searched and the results merged.
+- **Mango** `text` and `nouveau` indexes (`POST /{db}/_index` with `"type": "text"`, of all
+  fields or some, with `default_field`, `partial_filter_selector`, `index_array_lengths`)
+  answer `_find` when no json index can, `$text` included: the selector becomes a Lucene
+  query (`_explain` shows it) and each document found is checked against the selector.
+
+```sh
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_index -d '{"type": "text", "index": {
+  "index_array_lengths": false,
+  "fields": [{"name": "dataset_description\\.json.Name", "type": "string"},
+             {"name": "dataset_description\\.json.License", "type": "string"}]}}'
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_find \
+     -d '{"selector": {"$text": "working memory", "dataset_description\\.json.License": "CC0"}}'
+```
+
+  Over large documents, name the fields: an index of all fields of the OpenNeuro digests
+  takes 6 GB and minutes to build, one of two fields 0.5 MB and under 2 s. Array lengths
+  (`$size`) are indexed for every array of a document, named or not, as in CouchDB, unless
+  `index_array_lengths` is false.
 
 ## Document times
 
@@ -915,8 +934,7 @@ other both ways, revisions, conflicts and deletions included. A headless browser
 Fauxton's pages and edits through them. The status of every endpoint is in
 [docs/compat-matrix.md](docs/compat-matrix.md).
 
-**Not implemented:** Mango `text` and `nouveau` indexes (`_search` and `_nouveau` themselves
-are), partitioned databases, rewrite functions (deprecated in CouchDB), `_temp_view`, and views,
+**Not implemented:** partitioned databases, rewrite functions (deprecated in CouchDB), `_temp_view`, and views,
 filters or lists in Erlang or CoffeeScript. A LoungeDB node cannot join a CouchDB cluster
 (the two replicate over HTTP instead).
 

@@ -91,7 +91,7 @@ fn boxed(q: impl Query) -> Box<dyn Query> {
 
 impl Ctx<'_> {
     fn kind(&self, name: &str) -> Option<Kind> {
-        self.meta.fields.get(name).copied()
+        self.e.kind_of(self.meta, name)
     }
 
     fn lowercases(&self, name: &str) -> bool {

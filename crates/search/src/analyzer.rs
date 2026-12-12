@@ -242,7 +242,12 @@ pub struct Analyzers {
 impl Analyzers {
     /// `_search`'s `analyzer` member (missing: `standard`).
     pub fn from_search(v: Option<&JValue>) -> Result<Analyzers, Error> {
-        let flavor = Flavor::Search;
+        Analyzers::from_analyzer(v, Flavor::Search)
+    }
+
+    /// An `analyzer` member (a name, an object, or `perfield`), as `_search` and Mango's
+    /// indexes of both kinds give it.
+    pub fn from_analyzer(v: Option<&JValue>, flavor: Flavor) -> Result<Analyzers, Error> {
         match v {
             None => Ok(Analyzers {
                 default: Analyzer::named("standard", flavor)?,

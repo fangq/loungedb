@@ -302,3 +302,81 @@ async fn nouveau_and_analyzers() {
     assert_eq!(v["nouveau_indexes"][0]["name"], "ds");
     assert_eq!(v["search_indexes"], json!([]));
 }
+
+#[tokio::test]
+async fn mango_text_and_nouveau_indexes() {
+    let app = setup("/db").await;
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/db/_index",
+        Some(json!({"type": "text", "name": "t", "ddoc": "mt", "index": {}})),
+    )
+    .await;
+    assert_eq!((s, v["result"].as_str()), (200, Some("created")), "{v}");
+    let (_, v) = call(&app, "GET", "/db/_index", None).await;
+    let kinds: Vec<&str> = v["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["special", "text"]);
+    let find = |body: Value| {
+        let app = app.clone();
+        async move { call(&app, "POST", "/db/_find", Some(body)).await }
+    };
+    // a range and a sort: answered by the text index, checked against the selector
+    let (s, v) =
+        find(json!({"selector": {"subjects": {"$gte": 16}}, "sort": [{"subjects:number": "desc"}], "fields": ["_id"]}))
+            .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["docs"], json!([{"_id": "ds002"}, {"_id": "ds001"}, {"_id": "ds004"}]));
+    // $text searches the strings of the whole document
+    let (_, v) = find(json!({"selector": {"$text": "rhyme"}, "fields": ["_id"]})).await;
+    assert_eq!(v["docs"], json!([{"_id": "ds003"}]));
+    // pages by bookmark
+    let (_, p1) = find(json!({"selector": {"modality": {"$in": ["MRI", "MEG"]}}, "limit": 2, "fields": ["_id"]})).await;
+    let (_, p2) = find(json!({"selector": {"modality": {"$in": ["MRI", "MEG"]}}, "limit": 2, "fields": ["_id"], "bookmark": p1["bookmark"]})).await;
+    let mut all: Vec<Value> = p1["docs"].as_array().unwrap().clone();
+    all.extend(p2["docs"].as_array().unwrap().iter().cloned());
+    all.sort_by_key(|d| d["_id"].as_str().unwrap().to_string());
+    assert_eq!(
+        all,
+        [
+            json!({"_id": "ds001"}),
+            json!({"_id": "ds002"}),
+            json!({"_id": "ds004"})
+        ]
+    );
+    let (_, e) = call(
+        &app,
+        "POST",
+        "/db/_explain",
+        Some(json!({"selector": {"name": {"$beginsWith": "Rhy"}}})),
+    )
+    .await;
+    assert_eq!(e["index"]["type"], "text");
+    assert_eq!(e["query"], "(name_3astring:Rhy*)");
+    // a nouveau index, after the text index is gone
+    let (s, _) = call(&app, "DELETE", "/db/_index/mt/text/t", None).await;
+    assert_eq!(s, 200);
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/db/_index",
+        Some(json!({"type": "nouveau", "index": {"fields": [{"name": "modality", "type": "string"}, {"name": "subjects", "type": "number"}]}})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (_, v) = find(json!({"selector": {"modality": "EEG", "subjects": {"$lt": 20}}, "fields": ["_id"]})).await;
+    assert_eq!(v["docs"], json!([{"_id": "ds003"}]));
+    let (_, e) = call(
+        &app,
+        "POST",
+        "/db/_explain",
+        Some(json!({"selector": {"modality": "EEG"}})),
+    )
+    .await;
+    assert_eq!(e["index"]["type"], "nouveau");
+}

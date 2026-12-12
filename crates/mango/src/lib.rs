@@ -53,6 +53,8 @@ pub enum Cond {
     KeyMapMatch(Box<Selector>),
     BeginsWith(String),
     And(Vec<Cond>),
+    /// `$text`, on the `$default` field: what a text index found (matches anything here).
+    Text(JValue),
 }
 
 /// A normalized selector.
@@ -126,6 +128,7 @@ impl Cond {
             Cond::AllMatch(sel) => op("$allMatch", sel.to_json()),
             Cond::KeyMapMatch(sel) => op("$keyMapMatch", sel.to_json()),
             Cond::BeginsWith(p) => op("$beginsWith", JValue::Str(p.as_str().into())),
+            Cond::Text(v) => op("$text", v.clone()),
             Cond::And(cs) => {
                 let mut o = Object::new();
                 for c in cs {
@@ -166,10 +169,9 @@ impl Selector {
         match v {
             JValue::Object(o) => {
                 // only the combinators apply to a whole document
-                if let Some(k) = o
-                    .keys()
-                    .find(|k| k.starts_with('$') && !matches!(&***k, "$and" | "$or" | "$nor" | "$not"))
-                {
+                if let Some(k) = o.keys().find(|k| {
+                    k.starts_with('$') && !matches!(&***k, "$and" | "$or" | "$nor" | "$not" | "$text" | "$default")
+                }) {
                     return err(format!("Invalid operator at the top level: {k}"));
                 }
                 parse_object(o, &[])
@@ -288,6 +290,18 @@ fn parse_object(o: &Object, prefix: &[String]) -> Result<Selector, Error> {
                 }
                 ("$and" | "$or" | "$nor", _) => return err(format!("{k} requires an array of selectors")),
                 ("$not", JValue::Object(so)) => parts.push(Selector::Not(Box::new(parse_object(so, prefix)?))),
+                // `$text` searches a text index's `$default` field (mango_selector: norm_ops)
+                ("$text", v) if prefix.is_empty() => match v {
+                    JValue::Str(_) | JValue::Int(_) | JValue::UInt(_) | JValue::Float(_) | JValue::Bool(_) => {
+                        parts.push(Selector::Field(vec!["$default".into()], Cond::Text(v.clone())))
+                    }
+                    _ => return err("Bad argument for operator $text"),
+                },
+                ("$default", JValue::Object(so)) if prefix.is_empty() && so.len() == 1 && so.contains_key("$text") => {
+                    let v = &so["$text"];
+                    parts.push(Selector::Field(vec!["$default".into()], Cond::Text(v.clone())));
+                }
+                ("$text" | "$default", _) => return err(format!("Invalid operator: {k}")),
                 ("$not", _) => return err("$not requires a selector"),
                 _ if !prefix.is_empty() || o.len() == 1 || is_operator_object(o) => {
                     // an operator on the value at `prefix` (or on the value itself)
@@ -410,6 +424,10 @@ impl Cond {
         if let Cond::And(cs) = self {
             return cs.iter().all(|c| c.matches_in(v, raw));
         }
+        // "we don't have any choice but to believe that the text index returned valid matches"
+        if let Cond::Text(_) = self {
+            return true;
+        }
         let Some(v) = v else { return false };
         let compare = |a: &JValue, b: &JValue| {
             if raw {
@@ -426,6 +444,7 @@ impl Cond {
             Cond::Lt(a) => compare(v, a) == Ordering::Less,
             Cond::Lte(a) => compare(v, a) != Ordering::Greater,
             Cond::Type(t) => type_name(v) == t,
+            Cond::Text(_) => true,
             Cond::In(list) => match v {
                 JValue::Array(items) => list.iter().any(|a| eq(v, a) || items.iter().any(|i| eq(i, a))),
                 v => list.iter().any(|a| eq(v, a)),

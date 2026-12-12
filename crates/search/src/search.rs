@@ -64,7 +64,11 @@ impl SortPart {
 }
 
 /// A sort as given (`["-price<number>", "name"]`), with the document id last.
-pub fn parse_sort(list: Option<&[String]>, flavor: Flavor, meta: &Meta) -> Result<Vec<SortPart>, Error> {
+pub fn parse_sort(
+    list: Option<&[String]>,
+    flavor: Flavor,
+    kind: &dyn Fn(&str) -> Option<Kind>,
+) -> Result<Vec<SortPart>, Error> {
     let mut out = Vec::new();
     for s in list.unwrap_or(&[]) {
         let (desc_mark, rest) = match s.strip_prefix('-') {
@@ -92,7 +96,7 @@ pub fn parse_sort(list: Option<&[String]>, flavor: Flavor, meta: &Meta) -> Resul
                     Some("number") | Some("double") => true,
                     Some("string") => false,
                     Some(t) => return Err(Error::BadRequest(format!("unknown sort type {t} in {s}"))),
-                    None => meta.fields.get(name) == Some(&Kind::Num),
+                    None => kind(name) == Some(Kind::Num),
                 };
                 SortPart::Field {
                     name: name.to_string(),
@@ -602,7 +606,7 @@ pub fn run(e: &Engine, req: &Request) -> Result<Partial, Error> {
     } else {
         req.sort.as_deref()
     };
-    let parts = parse_sort(sort, e.def.flavor, &meta)?;
+    let parts = parse_sort(sort, e.def.flavor, &|n| e.kind_of(&meta, n))?;
     let after = match (&req.bookmark, grouping) {
         (Some(b), false) if !b.is_empty() => Some(key_of_bookmark(b)?),
         _ => None,
@@ -687,8 +691,10 @@ pub fn run(e: &Engine, req: &Request) -> Result<Partial, Error> {
     Ok(part)
 }
 
-/// Merges shards' results: hits by key, counts summed.
-pub fn merge(parts: Vec<Partial>, req: &Request, flavor: Flavor, meta: &Meta) -> Result<Partial, Error> {
+/// Merges shards' results (of `e`'s index): hits by key, counts summed.
+pub fn merge(parts: Vec<Partial>, req: &Request, e: &Engine) -> Result<Partial, Error> {
+    let meta = e.meta();
+    let flavor = e.def.flavor;
     let mut it = parts.into_iter();
     let Some(mut out) = it.next() else {
         return Ok(Partial::default());
@@ -699,7 +705,7 @@ pub fn merge(parts: Vec<Partial>, req: &Request, flavor: Flavor, meta: &Meta) ->
     } else {
         req.sort.as_deref()
     };
-    let keys = parse_sort(sort, flavor, meta)?;
+    let keys = parse_sort(sort, flavor, &|n| e.kind_of(&meta, n))?;
     for p in it {
         out.total += p.total;
         out.hits.extend(p.hits);
@@ -756,7 +762,7 @@ fn highlight_terms(n: &Node, e: &Engine, meta: &Meta) -> HashMap<String, Vec<Str
             Node::Boost(c, _) => walk(c, e, meta, out),
             Node::Term { field: f, text } | Node::Phrase { field: f, text, .. } => {
                 let name = field(f);
-                let terms = match meta.fields.get(&name) {
+                let terms = match e.kind_of(meta, &name) {
                     Some(Kind::Text) | None => e.analyzer(&name).terms(text),
                     _ => vec![text.clone()],
                 };

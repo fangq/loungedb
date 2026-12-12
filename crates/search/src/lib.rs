@@ -4,6 +4,7 @@
 pub mod analyzer;
 pub mod compile;
 pub mod engine;
+pub mod mango;
 pub mod query;
 pub mod search;
 

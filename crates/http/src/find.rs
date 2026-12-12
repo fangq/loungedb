@@ -22,7 +22,10 @@ use lounge_revtree::Rev;
 use lounge_views::{push_doc_id, Update, ViewQuery, ViewResult};
 use md5::{Digest, Md5};
 
+use lounge_search::analyzer::Flavor;
+
 use crate::couch::{Couch, DbHandle};
+use crate::mango_text::TextIndex;
 use crate::util::{json, obj, s, ApiError, ApiResult, Req};
 
 fn mango_error(status: u16, error: &str, reason: impl Into<String>) -> ApiError {
@@ -103,6 +106,28 @@ fn indexes(h: &DbHandle) -> Result<std::sync::Arc<Vec<Index>>, ApiError> {
     h.design_read("mango indexes", || read_indexes(h))
 }
 
+/// Every text and nouveau index of a database.
+fn text_indexes(h: &DbHandle) -> Result<std::sync::Arc<Vec<TextIndex>>, ApiError> {
+    h.design_read("mango text indexes", || {
+        let q = AllDocsQuery {
+            start: Some("_design/".into()),
+            end: Some("_design0".into()),
+            inclusive_end: false,
+            include_docs: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        for row in h.db.all_docs(&q)?.rows {
+            let Some(doc) = row.doc else { continue };
+            if doc.get("language").and_then(JValue::as_str) == Some("query") {
+                out.extend(crate::mango_text::of_ddoc(&row.id, &doc));
+            }
+        }
+        out.sort_by(|a, b| (&a.ddoc, &a.name).cmp(&(&b.ddoc, &b.name)));
+        Ok(out)
+    })
+}
+
 fn read_indexes(h: &DbHandle) -> Result<Vec<Index>, ApiError> {
     let q = AllDocsQuery {
         start: Some("_design/".into()),
@@ -154,7 +179,17 @@ pub fn index_req(couch: &Couch, h: &DbHandle, rest: &[&str], req: &Req) -> ApiRe
                     obj(vec![("fields", JValue::Array(vec![obj(vec![("_id", s("asc"))])]))]),
                 ),
             ])];
-            list.extend(indexes(h)?.iter().map(Index::json));
+            // json indexes, then text and nouveau ones, by design document
+            let mut all: Vec<(String, u8, String, JValue)> = indexes(h)?
+                .iter()
+                .map(|ix| (ix.ddoc.clone(), 0, ix.name.clone(), ix.json()))
+                .collect();
+            all.extend(text_indexes(h)?.iter().map(|ix| {
+                let order = if ix.flavor == Flavor::Search { 1 } else { 2 };
+                (ix.ddoc.clone(), order, ix.name.clone(), ix.json())
+            }));
+            all.sort_by(|a, b| (&a.0, a.1, &a.2).cmp(&(&b.0, b.1, &b.2)));
+            list.extend(all.into_iter().map(|x| x.3));
             // mango_httpd: limit >= 1 and skip >= 0, or a 500
             let bad = || {
                 mango_error(
@@ -218,10 +253,13 @@ pub fn index_req(couch: &Couch, h: &DbHandle, rest: &[&str], req: &Req) -> ApiRe
         }
         (_, ["_bulk_delete"]) => Err(ApiError::method_not_allowed("POST")),
         (Method::DELETE, [ddoc, kind, name]) | (Method::DELETE, ["_design", ddoc, kind, name]) => {
-            if *kind != "json" {
-                return Err(ApiError::not_found("missing"));
-            }
-            delete_index(couch, h, req, &design_id(ddoc), Some(name))?;
+            let kind = match *kind {
+                "json" => None,
+                "text" => Some(Flavor::Search),
+                "nouveau" => Some(Flavor::Nouveau),
+                _ => return Err(ApiError::not_found("missing")),
+            };
+            delete_index(couch, h, req, &design_id(ddoc), Some((kind, name)))?;
             Ok(json(200, &obj(vec![("ok", JValue::Bool(true))])))
         }
         (_, [_, _, _]) | (_, ["_design", _, _, _]) => Err(ApiError::method_not_allowed("DELETE")),
@@ -238,31 +276,42 @@ fn design_id(ddoc: &str) -> String {
     }
 }
 
-/// Removes one json index of a design document (`name`), or all of them; the design
-/// document goes when it has no views left.
-fn delete_index(couch: &Couch, h: &DbHandle, req: &Req, id: &str, name: Option<&str>) -> Result<(), ApiError> {
+/// Removes one index of a design document (`name`: of a kind, `None` for json), or all of
+/// them; the design document goes when it holds no index left.
+fn delete_index(
+    couch: &Couch,
+    h: &DbHandle,
+    req: &Req,
+    id: &str,
+    name: Option<(Option<Flavor>, &str)>,
+) -> Result<(), ApiError> {
     let missing = || ApiError::not_found("missing");
     let mut d = h.db.get_doc(id, None).map_err(|_| missing())?;
     if d.body.get("language").and_then(JValue::as_str) != Some("query") {
         return Err(missing());
     }
-    let Some(JValue::Object(views)) = d.body.get_mut("views") else {
-        return Err(missing());
-    };
     match name {
-        Some(n) => {
+        Some((Some(flavor), n)) => crate::mango_text::remove(&mut d.body, flavor, n)?,
+        Some((None, n)) => {
+            let Some(JValue::Object(views)) = d.body.get_mut("views") else {
+                return Err(missing());
+            };
             if views.shift_remove(n).is_none() {
                 return Err(missing());
             }
         }
         None => {
-            if views.is_empty() {
+            if !crate::mango_text::holds_indexes(&d.body) {
                 return Err(missing());
             }
-            views.clear();
+            for k in ["views", "indexes", "nouveau"] {
+                if let Some(JValue::Object(o)) = d.body.get_mut(k) {
+                    o.clear();
+                }
+            }
         }
     }
-    if views.is_empty() {
+    if !crate::mango_text::holds_indexes(&d.body) {
         d.deleted = true;
     }
     let rev = d.rev().expect("a stored document");
@@ -280,6 +329,12 @@ fn create_index(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
     match body.get("type") {
         None => {}
         Some(JValue::Str(t)) if &**t == "json" => {}
+        Some(JValue::Str(t)) if &**t == "text" => {
+            return crate::mango_text::create(couch, h, req, &body, Flavor::Search)
+        }
+        Some(JValue::Str(t)) if &**t == "nouveau" => {
+            return crate::mango_text::create(couch, h, req, &body, Flavor::Nouveau)
+        }
         Some(JValue::Str(t)) => {
             return Err(mango_error(
                 400,
@@ -559,6 +614,8 @@ fn parse_find(req: &Req) -> Result<Find, ApiError> {
     }
     let fields = match body.get("fields") {
         None => None,
+        // mango_opts: `[]` is every field
+        Some(JValue::Array(a)) if a.is_empty() => None,
         Some(JValue::Array(a)) => Some(
             a.iter()
                 .map(|f| f.as_str().map(String::from))
@@ -651,6 +708,8 @@ enum Plan {
         end: Option<(String, bool)>,
         descending: bool,
     },
+    /// A text or nouveau index.
+    Text(TextIndex),
 }
 
 /// Whether a condition makes a document need the field (so the index has it).
@@ -695,6 +754,28 @@ fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
         fields_ok && sort_ok && ix.partial.as_ref().is_none_or(|_| f.use_index.is_some())
     };
     let all = indexes(h)?;
+    let texts = text_indexes(h)?;
+    let text_usable = |ix: &TextIndex| ix.mango.usable(&f.selector);
+    // use_index naming a text or nouveau index
+    if let Some((d, n)) = &f.use_index {
+        let d = if d.starts_with("_design/") {
+            d.clone()
+        } else {
+            format!("_design/{d}")
+        };
+        let named: Vec<&TextIndex> = texts
+            .iter()
+            .filter(|ix| ix.ddoc == d && n.as_ref().is_none_or(|n| *n == ix.name))
+            .collect();
+        let json_named = all
+            .iter()
+            .any(|ix| ix.ddoc == d && n.as_ref().is_none_or(|n| *n == ix.name));
+        if let [ix] = named.as_slice() {
+            if text_usable(ix) && !json_named {
+                return Ok((Plan::Text((*ix).clone()), None));
+            }
+        }
+    }
     let mut warning = None;
     let chosen = match &f.use_index {
         Some((d, n)) => {
@@ -780,6 +861,27 @@ fn plan(h: &DbHandle, f: &Find) -> Result<(Plan, Option<String>), ApiError> {
             },
             warning,
         ));
+    }
+    // no json index: a text index, then a nouveau one (mango_cursor's order), when usable;
+    // two usable of a kind need use_index
+    if f.use_index.is_none() || f.allow_fallback {
+        for flavor in [Flavor::Search, Flavor::Nouveau] {
+            let usable: Vec<&TextIndex> = texts
+                .iter()
+                .filter(|ix| ix.flavor == flavor && ix.mango.partial.is_none() && text_usable(ix))
+                .collect();
+            match usable.as_slice() {
+                [] => {}
+                [ix] => return Ok((Plan::Text((*ix).clone()), warning)),
+                _ => {
+                    return Err(mango_error(
+                        400,
+                        "multiple_text_indexes",
+                        "You must specify an index with the `use_index` parameter.",
+                    ))
+                }
+            }
+        }
     }
     if !f.allow_fallback && f.selector.fields().iter().any(|n| n != "_id") {
         return Err(mango_error(
@@ -955,11 +1057,100 @@ fn doc_of_row(ix: &Index, key: &JValue, id: &str) -> JValue {
 struct Run {
     docs: Vec<JValue>,
     bookmark: JValue,
+    /// A text index's bookmark, as the search gives it.
+    text_bookmark: Option<String>,
     keys_examined: u64,
     docs_examined: u64,
 }
 
+fn text_query<'a>(f: &'a Find) -> crate::mango_text::TextQuery<'a> {
+    crate::mango_text::TextQuery {
+        selector: &f.selector,
+        sort: &f.sort,
+        limit: f.limit,
+        skip: f.skip,
+        bookmark: f.bookmark_text.as_deref().filter(|b| !b.is_empty() && *b != "nil"),
+        update: f.update,
+        conflicts: f.conflicts,
+        max_inline: f.max_inline,
+    }
+}
+
 fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
+    if let Plan::Text(ix) = p {
+        let found = crate::mango_text::run(h, ix, &text_query(f))?;
+        let o = OpenOptions {
+            conflicts: f.conflicts,
+            max_inline: f.max_inline,
+            ..Default::default()
+        };
+        // `fields` of plain values are read from the stored bytes; other matches are opened
+        let ro = lounge_bjdata::ReadOptions::default();
+        let paths: Option<Vec<Vec<String>>> = f
+            .fields
+            .as_ref()
+            .map(|fs| fs.iter().map(|x| lounge_mango::split_field(x)).collect());
+        let simple = paths.as_ref().is_some_and(|ps| {
+            ps.iter().all(|p| {
+                !p.is_empty()
+                    && p[0] != "_rev"
+                    && p.iter().all(|s| s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()))
+            })
+        });
+        let mut docs = Vec::with_capacity(found.matches.len());
+        for m in found.matches {
+            let doc = match m {
+                crate::mango_text::Match::Raw(id, raw) if simple => {
+                    let mut out = Object::new();
+                    let mut ok = true;
+                    for p in paths.as_ref().expect("fields") {
+                        let v = if p.len() == 1 && p[0] == "_id" {
+                            Some(s(&id))
+                        } else {
+                            let steps: Vec<lounge_bjdata::Step> =
+                                p.iter().map(|x| lounge_bjdata::Step::Key(x)).collect();
+                            lounge_bjdata::get_path(&raw, &steps, &ro).ok().flatten()
+                        };
+                        if let Some(v) = v {
+                            ok &= renders_as_is(&v);
+                            put_nested(&mut out, p, v);
+                        }
+                    }
+                    if ok {
+                        JValue::Object(out)
+                    } else {
+                        match h.db.open_doc(&id, &o) {
+                            Ok(d) => JValue::Object(d),
+                            Err(lounge_db::Error::NotFound(_)) => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+                crate::mango_text::Match::Raw(id, _) => match h.db.open_doc(&id, &o) {
+                    Ok(d) => JValue::Object(d),
+                    Err(lounge_db::Error::NotFound(_)) => continue,
+                    Err(e) => return Err(e.into()),
+                },
+                crate::mango_text::Match::Doc(d) => d,
+            };
+            docs.push(doc);
+        }
+        let docs = docs
+            .into_iter()
+            .map(|d| match (&f.fields, d) {
+                (Some(fields), JValue::Object(o)) if !simple => JValue::Object(project(&o, fields)),
+                (Some(fields), JValue::Object(o)) if o.contains_key("_rev") => JValue::Object(project(&o, fields)),
+                (_, d) => d,
+            })
+            .collect();
+        return Ok(Run {
+            docs,
+            bookmark: JValue::Null,
+            text_bookmark: found.bookmark,
+            keys_examined: found.examined,
+            docs_examined: found.examined,
+        });
+    }
     const PAGE: u64 = 500;
     let want = f.skip.saturating_add(f.limit);
     let mut matched: Vec<(JValue, JValue)> = Vec::new(); // (bookmark, doc)
@@ -1067,6 +1258,7 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                 }
             }
         }
+        Plan::Text(_) => unreachable!("answered above"),
         Plan::AllDocs { start, end, descending } => {
             // in listing order: descending lists from the high end
             let (mut first, last) = if *descending {
@@ -1187,6 +1379,7 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
     Ok(Run {
         docs,
         bookmark,
+        text_bookmark: None,
         keys_examined,
         docs_examined,
     })
@@ -1229,7 +1422,14 @@ pub fn find_value(h: &DbHandle, req: &Req) -> Result<JValue, ApiError> {
     };
     let mut out = vec![
         ("docs", JValue::Array(r.docs)),
-        ("bookmark", s(bookmark_text(&r.bookmark))),
+        (
+            "bookmark",
+            s(match &r.text_bookmark {
+                Some(b) => b.clone(),
+                None if matches!(p, Plan::Text(_)) => "nil".into(),
+                None => bookmark_text(&r.bookmark),
+            }),
+        ),
     ];
     if let Some(sz) = sizes {
         out.push(("sizes", JValue::Array(sz)));
@@ -1266,6 +1466,9 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
     }
     let f = parse_find(req)?;
     let (p, _) = plan(h, &f)?;
+    if let Plan::Text(ix) = &p {
+        return explain_text(h, &f, ix);
+    }
     // mango_cursor_view:maybe_replace_max_json/1: the open high end shows as "<MAX>"
     let max = || s("<MAX>");
     let (index, start_key, end_key, descending, columns) = match &p {
@@ -1302,6 +1505,7 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
                 Some(columns),
             )
         }
+        Plan::Text(_) => unreachable!("explained above"),
         Plan::AllDocs { start, end, descending } => (
             obj(vec![
                 ("ddoc", JValue::Null),
@@ -1385,6 +1589,67 @@ pub fn explain(h: &DbHandle, req: &Req) -> ApiResult {
                 ]),
             ),
             ("covering", JValue::Bool(covering)),
+        ]),
+    ))
+}
+
+/// The options `_explain` echoes.
+fn explain_opts(f: &Find) -> JValue {
+    let sort = {
+        let mut o = Object::new();
+        for (k, a) in &f.sort {
+            o.insert(k.as_str().into(), s(if *a { "asc" } else { "desc" }));
+        }
+        JValue::Object(o)
+    };
+    let use_index = JValue::Array(match &f.use_index {
+        None => Vec::new(),
+        Some((d, None)) => vec![s(d)],
+        Some((d, Some(n))) => vec![s(d), s(n)],
+    });
+    obj(vec![
+        ("use_index", use_index),
+        ("bookmark", s(f.bookmark_text.as_deref().unwrap_or("nil"))),
+        ("limit", JValue::Int(f.limit as i64)),
+        ("skip", JValue::Int(f.skip as i64)),
+        ("sort", sort),
+        ("fields", JValue::Array(f.fields.iter().flatten().map(s).collect())),
+        ("partition", s("")),
+        ("r", JValue::Int(f.r)),
+        ("conflicts", JValue::Bool(f.conflicts)),
+        ("execution_stats", JValue::Bool(f.stats)),
+        ("update", JValue::Bool(f.update)),
+        ("stable", JValue::Bool(f.stable)),
+        ("stale", JValue::Bool(false)),
+        ("allow_fallback", JValue::Bool(f.allow_fallback)),
+    ])
+}
+
+/// `_explain` of a text or nouveau index (`mango_cursor_text:explain/1`): the Lucene query and
+/// sort.
+fn explain_text(h: &DbHandle, f: &Find, ix: &TextIndex) -> ApiResult {
+    let (query, sort) = crate::mango_text::query_of(ix, &text_query(f))?;
+    let sort = match sort {
+        None if ix.flavor == Flavor::Search => s("relevance"),
+        None => JValue::Null,
+        Some(l) => JValue::Array(l.into_iter().map(s).collect()),
+    };
+    Ok(json(
+        200,
+        &obj(vec![
+            ("dbname", s(h.db.name())),
+            ("index", ix.json()),
+            ("partitioned", JValue::Bool(false)),
+            ("selector", f.selector_json.clone()),
+            ("opts", explain_opts(f)),
+            ("limit", JValue::Int(f.limit.min(200) as i64)),
+            ("skip", JValue::Int(f.skip as i64)),
+            ("fields", JValue::Array(f.fields.iter().flatten().map(s).collect())),
+            ("index_candidates", JValue::Array(Vec::new())),
+            ("selector_hints", JValue::Array(Vec::new())),
+            ("query", s(query)),
+            ("partition", JValue::Null),
+            ("sort", sort),
         ]),
     ))
 }
