@@ -73,6 +73,14 @@
   space.
 - **Compaction alongside reads and writes, and by itself** — after CouchDB's smoosh, with its
   channels and settings.
+- **Aggregation** — `POST /{db}/_aggregate` runs MongoDB's aggregation pipeline, every stage
+  but `$out`/`$merge`/`$densify`/`$geoNear`: `$group`, `$lookup` and `$graphLookup` across
+  databases, `$setWindowFields`, `$facet`, `$bucket`, and full-text `$search`/`$searchMeta`
+  in Atlas Search's syntax. Pipelines can be kept in design documents
+  (`/_design/{ddoc}/_aggregate/{name}`), and `_aggregate/_explain` shows the plan.
+- **Full-text search in the server** — CouchDB's `_search` and `_nouveau` and Mango `text`
+  indexes, answered by tantivy with no Java service, plus search over a view's rows
+  (`/_design/{ddoc}/_view/{view}/_search`).
 
 ## Introduction
 
@@ -168,7 +176,10 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
   drill-down, groups and highlights, answered by [tantivy](https://github.com/quickwit-oss/tantivy)
   inside the server instead of a separate Java service. Over the OpenNeuro digests an index
   builds in 1.1 s and answers in under 4 ms. Mango `text` and `nouveau` indexes and `$text`
-  work too ([Full-text search](#full-text-search)).
+  work too, and a view's rows can be searched by their keys and values
+  (`/{db}/_design/{ddoc}/_view/{view}/_search`, LoungeDB): the 1.2 million rows of a
+  `_datalinks` view index in 11 s, then answer in milliseconds
+  ([Full-text search](#full-text-search)).
 - **Writing part of a document**: `PATCH /{db}/{doc}` with a JSON Patch (RFC 6902, plus an
   `incr` counter) or a JSON Merge Patch (RFC 7386), or `PUT`/`DELETE` one member at
   `/{db}/{doc}/_jpath/{path}`; without a `rev`, it applies to the current revision
@@ -176,9 +187,15 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Change hooks**: a design document's `hooks` send matching changes (a Mango selector,
   an optional JavaScript transform) to a URL as they happen, at least once, resuming after
   restarts and retrying failures ([Change hooks](#change-hooks)).
-- **Aggregation**: `POST /{db}/_aggregate` runs MongoDB's pipeline (`$match`, `$group`,
-  `$unwind`, `$project`, `$sort`, `$facet`, ...) over a database, through `_find`'s indexes,
-  reading only the fields it names ([Aggregation](#aggregation)).
+- **Aggregation**: `POST /{db}/_aggregate` runs MongoDB's pipeline over a database: 27
+  stages (`$match`, `$group`, `$unwind`, `$lookup`, `$graphLookup`, `$unionWith`,
+  `$setWindowFields`, `$facet`, `$bucket`, ...), all of MongoDB's accumulators and most
+  of its expression operators, and full-text `$search`/`$searchMeta` over search indexes
+  or a view's rows. It reads through `_find`'s indexes, and only the fields it names. A
+  pipeline that needs whole documents reads them on several threads and runs its first
+  per-document stages as they arrive. Pipelines can be named in design documents
+  (`GET /{db}/_design/{ddoc}/_aggregate/{name}`), and `POST /{db}/_aggregate/_explain`
+  shows the plan ([Aggregation](#aggregation)).
 - **Group commit**: concurrent writers share one transaction and one disk sync, as
   `couch_db_updater` gathers the updates waiting for it.
 - **Per-document readers**: documents for named users or roles only within a database
@@ -446,7 +463,7 @@ curl -X POST "$H/_find" -H 'Content-Type: application/json' -d '{
 # {"rows":[{"db":"study1","doc":{"_id":"sub-07","subject":"07"}}, ...],
 #  "bookmark":"...","dbs":["study1","study2","atlas"]}
 
-curl -X POST "$H/_find" -d '{"dbs": ["study*"], "view": "q/subjects",
+curl -X POST "$H/_find" -H 'Content-Type: application/json' -d '{"dbs": ["study*"], "view": "q/subjects",
   "selector": {"sex": "F", "visits": {"$gt": 5}}}'
 # {"rows":[{"db":"study1","id":"sub-07","key":[31,"F",8],"value":"boston"}, ...], ...}
 ```
@@ -488,6 +505,10 @@ CouchDB, so check optional fields first.
 - **Queries** use Lucene's syntax: `field:term`, `"phrases"~slop`, `prefix*`, `wild?card`,
   `fuzzy~1`, `/regex/`, `[a TO b]` and `{a TO b}` (numbers or terms, `*` open), `AND`, `OR`,
   `NOT`, `+`, `-`, groups and `^boost`. A term without a field searches `default`.
+  Prefix, wildcard, regex and fuzzy terms are lowercased when the field's analyzer
+  lowercases text, as Lucene does: `T1w*` and `t1w*` both find `T1w_group.html`. The
+  standard analyzer splits `sub-01_T1w.nii.gz` into `sub` and `01_t1w.nii.gz`, so match
+  inside a name with `*T1w*`.
 - **Analyzers**: `standard`, `keyword`, `simple`, `whitespace`, `classic`, `email`, and
   languages (`english`, `german`, ... with stemming and stop words), per field with
   `perfield`, or with stop words of your own; `/_search_analyze` shows the terms they make.
@@ -507,7 +528,21 @@ CouchDB, so check optional fields first.
   `value.title`, ...) and document id (`id`), every string also in the default field, and
   answered as a view's row (`id`, `key`, `value`, and its score in `order`). `$text` in a
   view's `_find` (`{"$text": "memory", "key": {"$gte": [...]}}`) and `$search` with
-  `"view"` in a pipeline use the same index.
+  `"view"` in a pipeline use the same index. The query parameters are `_search`'s (`limit`,
+  `bookmark`, `sort`, `counts`, `ranges`, `include_docs`, `stale=ok`). The index is built
+  from the view's own rows, so a JavaScript map runs once per change, and it follows the
+  view as documents change.
+
+```sh
+# the _datalinks view of the digests: key [dataset, suffix, size], value {path, url, file, ...}
+curl 'http://adm:pass@127.0.0.1:5984/openneuro/_design/b/_view/v/_search?q=value.file:*T1w*%20AND%20key.0:ds000030&limit=2'
+# {"total_rows":265,"bookmark":"W1s...","rows":[{"id":"ds000030","key":["ds000030",".nii.gz",12252454],
+#   "value":{"path":"$.sub-10193.anat.sub-10193_T1w\\.nii\\.gz","url":"https://...","file":"sub-10193_T1w.nii.gz",...},
+#   "order":[10.26,0]}, ...]}
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_design/b/_view/v/_find -H 'Content-Type: application/json' \
+     -d '{"selector": {"$text": "value.suffix:nii.gz", "key": {"$gte": ["ds000030"], "$lt": ["ds000031"]}}}'
+```
+
 - **Mango** `text` and `nouveau` indexes (`POST /{db}/_index` with `"type": "text"`, of all
   fields or some, with `default_field`, `partial_filter_selector`, `index_array_lengths`)
   answer `_find` when no json index can, `$text` included: the selector becomes a Lucene
@@ -516,11 +551,11 @@ CouchDB, so check optional fields first.
   numbers) is left out of them; the arrays' annotations (`_ArrayType_`, `_ArraySize_`) stay.
 
 ```sh
-curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_index -d '{"type": "text", "index": {
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_index -H 'Content-Type: application/json' -d '{"type": "text", "index": {
   "index_array_lengths": false,
   "fields": [{"name": "dataset_description\\.json.Name", "type": "string"},
              {"name": "dataset_description\\.json.License", "type": "string"}]}}'
-curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_find \
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_find -H 'Content-Type: application/json' \
      -d '{"selector": {"$text": "working memory", "dataset_description\\.json.License": "CC0"}}'
 ```
 
@@ -605,7 +640,7 @@ summaries computed in the server, with nothing defined beforehand (views need a 
 document and an index build).
 
 ```sh
-curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_aggregate -d '{"pipeline": [
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_aggregate -H 'Content-Type: application/json' -d '{"pipeline": [
   {"$match": {"dataset_description\\.json.License": "CC0"}},
   {"$facet": {
     "bids":    [{"$sortByCount": "$dataset_description\\.json.BIDSVersion"}, {"$limit": 3}],
@@ -645,13 +680,54 @@ curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_aggregate -d '{"pipeline"
   (`must`, `filter`, `should`, `mustNot`); hits in score order, `{"$meta": "searchScore"}`
   for their scores. `$searchMeta` counts them and their facets (`string` values,
   `number` buckets).
+
+```sh
+# the five datasets that best match "working memory" (a _search index), with their scores
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_aggregate -H 'Content-Type: application/json' -d '{"pipeline": [
+  {"$search": {"index": "s/ds", "text": {"query": "working memory", "path": "default"}}},
+  {"$limit": 5},
+  {"$project": {"name": "$dataset_description\\.json.Name", "score": {"$meta": "searchScore"}}}]}'
+# NIfTI files per dataset, from a view's rows
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_aggregate -H 'Content-Type: application/json' -d '{"pipeline": [
+  {"$search": {"view": "b/v", "text": {"query": ".nii.gz", "path": "value.suffix"}}},
+  {"$group": {"_id": {"$arrayElemAt": ["$key", 0]}, "files": {"$sum": 1},
+              "bytes": {"$sum": {"$arrayElemAt": ["$key", 2]}}}},
+  {"$sort": {"bytes": -1}}, {"$limit": 3}]}'
+# hits and facet counts only
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_aggregate -H 'Content-Type: application/json' -d '{"pipeline": [
+  {"$searchMeta": {"index": "s/ds", "facet": {"operator": {"text": {"query": "memory", "path": "default"}},
+                   "facets": {"license": {"type": "string", "path": "license"}}}}}]}'
+```
+
 - **Kept in design documents**: `"aggregations": {"name": {"pipeline": [...], "vars":
-  {...}}}`, run with `GET|POST /{db}/_design/{ddoc}/_aggregate/{name}` (`vars` for its
-  `$$` variables).
+  {...}}}`, run with `GET|POST /{db}/_design/{ddoc}/_aggregate/{name}`. The request's
+  `vars` (a JSON query parameter, or in a POST body) replace the design document's, for the
+  pipeline's `$$` variables; `execution_stats=true` adds the statistics.
+
+```sh
+curl -X PUT http://adm:pass@127.0.0.1:5984/openneuro/_design/stats -d '{"aggregations": {
+  "by_license": {"pipeline": [
+     {"$match": {"$expr": {"$gte": [{"$size": {"$ifNull": ["$dataset_description\\.json.Authors", []]}}, "$$min"]}}},
+     {"$sortByCount": "$dataset_description\\.json.License"}],
+   "vars": {"min": 1}}}}'
+curl -G http://adm:pass@127.0.0.1:5984/openneuro/_design/stats/_aggregate/by_license \
+     --data-urlencode 'vars={"min": 10}'
+# the plan: the _find that feeds the pipeline (its index), the fields read, the stages after
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_aggregate/_explain -H 'Content-Type: application/json' -d '{"pipeline": [
+  {"$match": {"dataset_description\\.json.License": "CC0"}}, {"$count": "n"}]}'
+# {"input":"_find","selector":{...},"index":{"ddoc":null,"name":"_all_docs","type":"special",...},
+#  "fields_read":["_id"],"stages":["$count"]}
+```
+
 - **How it reads**: the leading `$match`es are one `_find` (with the index `_find` would
   choose; `use_index` passes through), over every shard, with per-document readers
   applied. Only the fields later stages name are read, from the stored bytes, unless the
-  output is whole documents (`fields_read` says which). `$sort` then `$limit` keeps only
+  output is whole documents (`fields_read` says which). Whole documents (a pipeline that
+  reads `$$ROOT`) are opened on several threads, and the per-document stages at the
+  start of the rest (`$match`, `$project`, `$addFields`/`$set`, `$unset`,
+  `$replaceRoot`) run on each batch as it is read, so what a `$project` drops is never
+  all held at once: over the 1,221 OpenNeuro digests (2.7 GB) such a pipeline takes 3 s.
+  `$lookup` reads the documents it joins in one query, `$sort` then `$limit` keeps only
   the best. `POST /{db}/_aggregate/_explain` shows the plan.
 - **Limits**: values compare in CouchDB's collation (not BSON's). Stages that hold data
   stop at `[aggregate] max_memory` (100 MiB). The result obeys the response budget
@@ -729,7 +805,7 @@ curl "$H/atlas/_tree/study1/?depth=2&limit=100&include_docs=true"
 - **Moving** a folder:
 
   ```sh
-  curl -X POST "$H/atlas/_tree/study1/sub-01/" -d '{"move_to": "archive/sub-01"}'
+  curl -X POST "$H/atlas/_tree/study1/sub-01/" -H 'Content-Type: application/json' -d '{"move_to": "archive/sub-01"}'
   ```
 
   - Each document is copied to the new path, with its attachments and arrays, and then
@@ -761,7 +837,7 @@ curl "$H/atlas/scan/_files/func/"            # subfolders (files, bytes) and fil
 curl "$H/atlas/scan/_files/?depth=2"
 curl "$H/atlas/scan?atts_under=func/run-1/"  # the document with only those attachments
                                              # (with attachments=true: only their data)
-curl -X POST "$H/atlas/scan/_files/func/" -d '{"move_to": "old/func", "rev": "3-..."}'
+curl -X POST "$H/atlas/scan/_files/func/" -H 'Content-Type: application/json' -d '{"move_to": "old/func", "rev": "3-..."}'
 curl -X DELETE "$H/atlas/scan/_files/anat/?rev=4-..."
 curl "$H/atlas/scan/_files/func/?stats=true" # usage counts of the files, summed
 ```
@@ -870,9 +946,9 @@ and sends them together:
 
 ```sh
 # the T1-weighted images, as one zip of the original files under their paths
-curl -X POST "$H/openneuro/ds000001/_bundle" -o t1.zip -d '{"include": ["sub-*/anat/*T1w*"]}'
+curl -X POST "$H/openneuro/ds000001/_bundle" -H 'Content-Type: application/json' -o t1.zip -d '{"include": ["sub-*/anat/*T1w*"]}'
 # the 4-D images (by the header each file has in the digest), as a list for aria2c
-curl -X POST "$H/openneuro/ds000001/_bundle" -d '{"selector": {"NIFTIHeader.Dim.0": 4}, "format": "aria2"}' > list.txt
+curl -X POST "$H/openneuro/ds000001/_bundle" -H 'Content-Type: application/json' -d '{"selector": {"NIFTIHeader.Dim.0": 4}, "format": "aria2"}' > list.txt
 aria2c -i list.txt --check-integrity=true
 # GET works too; lists comma-separated
 curl "$H/openneuro/ds000001/_bundle?paths=sub-01/,participants.tsv&format=manifest"
@@ -908,7 +984,7 @@ drops them. A snapshot freezes a document together with the list of every file i
 by content hash:
 
 ```sh
-curl -X POST "$H/openneuro/ds000001/_snapshot" -d '{"version": "1.0.2", "note": "OpenNeuro 1.0.2"}'
+curl -X POST "$H/openneuro/ds000001/_snapshot" -H 'Content-Type: application/json' -d '{"version": "1.0.2", "note": "OpenNeuro 1.0.2"}'
 # {"ok":true,"doc":"ds000001","version":"1.0.2",
 #  "snapshot":"sha256:6f1c…","source_rev":"7-…","created":"2026-12-11T…","files":133,"bytes":2416199965}
 
@@ -1015,7 +1091,7 @@ curl "$H/atlas/sub-01/_size?json=true"   # also "json": the bytes of the documen
 
 curl "$H/atlas/_all_docs?sizes=true"     # each row's {"bytes", "stored"}
 curl "$H/atlas/_tree/study1/?sizes=true" # each document's, and each folder's total
-curl -X POST "$H/atlas/_find" -d '{"selector": {...}, "sizes": true}'   # "sizes", in the order of "docs"
+curl -X POST "$H/atlas/_find" -H 'Content-Type: application/json' -d '{"selector": {...}, "sizes": true}'   # "sizes", in the order of "docs"
 curl "$H/atlas/_sizes?top=20"            # the largest documents (folder= for one folder)
 ```
 
