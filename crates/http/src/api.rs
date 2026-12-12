@@ -211,6 +211,9 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_temp_view"] => Err(ApiError::new(410, "gone", "Temporary views are not supported in CouchDB")),
                 ["_purge"] => only(&req, &[Method::POST], || purge(&h, &req)),
                 ["_purged_infos"] => only(&req, &[Method::GET], || purged_infos(&h)),
+                ["_design", name] if req.method == Method::PATCH => {
+                    crate::patch::patch_doc(couch, &h, &format!("_design/{name}"), &req)
+                }
                 ["_design", name] => doc_req(couch, &h, &format!("_design/{name}"), &req),
                 ["_design", name, "_view", v] => crate::views::view(&h, &format!("_design/{name}"), v, &req),
                 ["_design", name, "_view", v, "queries"] => crate::views::queries(&h, &format!("_design/{name}"), v, &req),
@@ -262,7 +265,11 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 {
                     Err(ApiError::not_found(format!("unsupported endpoint {special}")))
                 }
+                [id] if req.method == Method::PATCH => crate::patch::patch_doc(couch, &h, id, &req),
                 [id] => doc_req(couch, &h, id, &req),
+                [id, "_jpath", p @ ..] if !id.starts_with('_') && matches!(req.method, Method::PUT | Method::DELETE) => {
+                    crate::patch::jpath_write(couch, &h, id, &p.join("/"), &req)
+                }
                 [id, "_jpath", p @ ..] if !id.starts_with('_') => crate::ndarray::jpath(&h, id, &p.join("/"), &req),
                 [id, "_region", p @ ..] if !id.starts_with('_') => crate::ndarray::region(couch, &h, id, &p.join("/"), &req),
                 ["_design", name, "_update", rest @ ..] => {
@@ -1171,7 +1178,7 @@ fn doc_from_put(req: &Req) -> Result<(Doc, usize), ApiError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn put_doc(
+pub(crate) fn put_doc(
     couch: &Couch,
     h: &DbHandle,
     id: &str,

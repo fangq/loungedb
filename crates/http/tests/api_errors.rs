@@ -59,7 +59,8 @@ async fn refusals() {
         ("POST", "/db/_security".into(), Some(json!({})), 405),
         ("POST", "/db/_revs_limit".into(), Some(json!(1)), 405),
         ("PUT", "/db/_revs_limit".into(), Some(json!("x")), 400),
-        ("PATCH", "/db/a".into(), None, 405),
+        // LoungeDB patches documents (JSON Patch, merge patch): no body is a bad request
+        ("PATCH", "/db/a".into(), None, 400),
         ("GET", "/db/a?open_revs=3".into(), None, 400),
         ("GET", "/db/a?atts_since=3".into(), None, 400),
         ("PATCH", "/db/a/att".into(), None, 405),

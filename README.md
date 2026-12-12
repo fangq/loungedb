@@ -26,6 +26,7 @@
 - [Indexing `_DataLink_` URLs](#indexing-_datalink_-urls)
 - [Searching views](#searching-views)
 - [Full-text search](#full-text-search)
+- [Writing part of a document](#writing-part-of-a-document)
 - [Document times](#document-times)
 - [Folders](#folders)
 - [Original files](#original-files)
@@ -162,6 +163,10 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
   inside the server instead of a separate Java service. Over the OpenNeuro digests an index
   builds in 1.1 s and answers in under 4 ms. Mango `text` and `nouveau` indexes and `$text`
   work too ([Full-text search](#full-text-search)).
+- **Writing part of a document**: `PATCH /{db}/{doc}` with a JSON Patch (RFC 6902, plus an
+  `incr` counter) or a JSON Merge Patch (RFC 7386), or `PUT`/`DELETE` one member at
+  `/{db}/{doc}/_jpath/{path}`; without a `rev`, it applies to the current revision
+  ([Writing part of a document](#writing-part-of-a-document)).
 - **Group commit**: concurrent writers share one transaction and one disk sync, as
   `couch_db_updater` gathers the updates waiting for it.
 - **Access levels**: public read-only, listed readers, members, or admins only, set with
@@ -474,6 +479,39 @@ curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_find \
   takes 6 GB and minutes to build, one of two fields 0.5 MB and under 2 s. Array lengths
   (`$size`) are indexed for every array of a document, named or not, as in CouchDB, unless
   `index_array_lengths` is false.
+
+## Writing part of a document
+
+A client changes one member of a large document without sending the document back, as
+Couchbase's sub-document operations do, with the web's standard formats:
+
+```sh
+# JSON Patch (RFC 6902): add, remove, replace, move, copy, test; and incr (LoungeDB)
+curl -X PATCH 'http://adm:pass@127.0.0.1:5984/openneuro/ds000001?rev=3-...' \
+     -H 'Content-Type: application/json-patch+json' \
+     -d '[{"op": "test", "path": "/status", "value": "draft"},
+          {"op": "replace", "path": "/status", "value": "released"},
+          {"op": "add", "path": "/keywords/-", "value": "fMRI"},
+          {"op": "incr", "path": "/downloads", "value": 1}]'
+# JSON Merge Patch (RFC 7386): members merged in, null removes one
+curl -X PATCH http://adm:pass@127.0.0.1:5984/openneuro/ds000001 \
+     -H 'Content-Type: application/merge-patch+json' -d '{"curator": "QF", "draft_notes": null}'
+# one member by JSON-Mmap path (create=true makes the objects on the way)
+curl -X PUT 'http://adm:pass@127.0.0.1:5984/openneuro/ds000001/_jpath/$.review.score?create=true' -d '4'
+curl -X DELETE 'http://adm:pass@127.0.0.1:5984/openneuro/ds000001/_jpath/$.review'
+```
+
+- Each change is a new revision, checked by validation functions and replicated as any
+  other: CouchDB replicas and clients see an ordinary edit. Attachments and array tiles stay.
+- With `rev` (or `If-Match`), a newer revision is a conflict (409), as for `PUT`. Without,
+  the change applies to the current revision; changes to one document then go one at a time,
+  and one is tried again if another write came in between, so counters (`incr`) lose no
+  increment.
+- A failed `test` is 412 and changes nothing (a patch applies whole or not at all); a path
+  that is not there is 409; the document's own members (`_id`, `_rev`, `_attachments`, ...)
+  cannot be patched.
+- On an 8 MB OpenNeuro digest a patch takes 0.15 s; reading the document, changing it and
+  writing it back took 0.27 s in the server and 22 MB over the network.
 
 ## Document times
 
