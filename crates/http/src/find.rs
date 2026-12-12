@@ -1113,7 +1113,7 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                         } else {
                             let steps: Vec<lounge_bjdata::Step> =
                                 p.iter().map(|x| lounge_bjdata::Step::Key(x)).collect();
-                            lounge_bjdata::get_path(&raw, &steps, &ro).ok().flatten()
+                            raw.get_path(&steps, &ro).ok().flatten()
                         };
                         if let Some(v) = v {
                             ok &= renders_as_is(&v);
@@ -1323,7 +1323,7 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                             _ => {
                                 let steps: Vec<lounge_bjdata::Step> =
                                     path.iter().map(|p| lounge_bjdata::Step::Key(p)).collect();
-                                lounge_bjdata::get_path(fields, &steps, &ro).ok().flatten()
+                                fields.get_path(&steps, &ro).ok().flatten()
                             }
                         }
                     };

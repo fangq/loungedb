@@ -287,6 +287,15 @@ impl Shard {
         }
     }
 
+    pub fn fields_of(&self, id: &str) -> R<Option<lounge_db::RawFields<'static>>> {
+        match self {
+            Shard::Local(d) => d.fields_of(id),
+            Shard::Remote(_) => Ok(self
+                .raw_fields(id)?
+                .map(|b| lounge_db::RawFields::from_fields(std::borrow::Cow::Owned(b)))),
+        }
+    }
+
     pub fn doc_size(&self, id: &str, rev: Option<&Rev>) -> R<JValue> {
         match self {
             Shard::Local(d) => d.doc_size(id, rev),
@@ -536,7 +545,7 @@ impl Shard {
         start: Option<&str>,
         end: Option<(&str, bool)>,
         descending: bool,
-        f: &mut dyn FnMut(String, Rev, &[u8]) -> bool,
+        f: &mut dyn FnMut(String, Rev, &lounge_db::RawFields<'_>) -> bool,
     ) -> R<()> {
         let r = match self {
             Shard::Local(d) => return d.scan_docs_raw(start, end, descending, f),
@@ -561,7 +570,11 @@ impl Shard {
                 let rev = wire::rev_of(get(row, "rev")?)?;
                 let raw = get_bytes(row, "raw")?;
                 after = Some(id.clone());
-                if !f(id, rev, &raw) {
+                if !f(
+                    id,
+                    rev,
+                    &lounge_db::RawFields::from_fields(std::borrow::Cow::Owned(raw)),
+                ) {
                     return Ok(());
                 }
             }
@@ -765,6 +778,7 @@ pub fn serve(db: &Database, op: &str, a: &JValue, validator_of: ValidatorOf<'_>)
                     if after.as_deref() == Some(id.as_str()) {
                         return true;
                     }
+                    let Ok(raw) = raw.bytes() else { return true };
                     rows.push(obj(vec![("id", s(&id)), ("rev", wire::rev(&rev)), ("raw", bytes(raw))]));
                     rows.len() < limit
                 },

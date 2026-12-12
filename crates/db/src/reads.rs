@@ -279,7 +279,7 @@ impl Database {
         start: Option<&str>,
         end: Option<(&str, bool)>,
         descending: bool,
-        f: &mut dyn FnMut(String, Rev, &[u8]) -> bool,
+        f: &mut dyn FnMut(String, Rev, &crate::RawFields<'_>) -> bool,
     ) -> Result<(), Error> {
         let r = self.store().read()?;
         let (lo, hi) = id_bounds(start, end, descending);
@@ -291,7 +291,7 @@ impl Database {
             let bodies = bodies_of(&r, chunk)?;
             for ((id, rev), body) in chunk.drain(..).zip(bodies) {
                 let Some(body) = body else { continue };
-                if !f(id, rev, &StoredBody::fields_bytes(&body)?) {
+                if !f(id, rev, &crate::RawFields::from_body(&body)?) {
                     return Ok(false);
                 }
             }
@@ -491,9 +491,23 @@ impl Database {
             },
         };
         let bytes = r.get(BODIES, &body_key(id, &rev))?.ok_or(Error::NotFound("missing"))?;
-        let fields = StoredBody::fields_bytes(&bytes)?;
-        lounge_bjdata::get_path(&fields, path, &lounge_bjdata::ReadOptions::default())
-            .map_err(|e| Error::Corrupt(e.to_string()))
+        crate::RawFields::from_body(&bytes)?.get_path(path, &lounge_bjdata::ReadOptions::default())
+    }
+
+    /// The winner's stored fields, to read members from ([`crate::RawFields`]); `None` for a
+    /// missing or deleted document.
+    pub fn fields_of(&self, id: &str) -> Result<Option<crate::RawFields<'static>>, Error> {
+        let r = self.store().read()?;
+        let Some(info) = load_info(&r, id)? else {
+            return Ok(None);
+        };
+        let Some((rev, false)) = info.winner() else {
+            return Ok(None);
+        };
+        let Some(bytes) = r.get(BODIES, &body_key(id, &rev))? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::RawFields::from_body(&bytes)?.into_owned()))
     }
 
     /// The BJData of the winner's stored fields (see [`Database::scan_docs_raw`]); `None`

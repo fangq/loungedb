@@ -339,7 +339,7 @@ impl Database {
         self.compact_with(&mut |_, _, _| {})
     }
 
-    /// Compacts the database while readers and writers go on, in four phases, each reported
+    /// Compacts the database while readers and writers go on, in five phases, each reported
     /// to `progress(phase, done, total)`:
     ///
     /// 1. `"revisions"`: the bodies of revisions that are no longer leaves are dropped (their
@@ -348,9 +348,10 @@ impl Database {
     ///    dropped: found from a snapshot, with the documents changed since added in the
     ///    transaction that drops it, and data stored ahead of a document (a region write)
     ///    left alone for an hour.
-    /// 3. `"log"`: the value log's data in use copied into a new generation
+    /// 3. `"bodies"`: large bodies of an older stored form rewritten in segments.
+    /// 4. `"log"`: the value log's data in use copied into a new generation
     ///    ([`lounge_storage::Store::compact_log`]).
-    /// 4. `"file"`: the B-tree's free pages given back, which waits for transactions under
+    /// 5. `"file"`: the B-tree's free pages given back, which waits for transactions under
     ///    way and holds new ones for as long as it takes.
     pub fn compact_with(&self, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), Error> {
         // what was stale when this began is gone once the revisions are pruned and their data
@@ -366,11 +367,43 @@ impl Database {
             w.put(META, crate::db::STALE, &now.saturating_sub(stale).to_be_bytes())?;
             w.commit()?;
         }
+        self.resegment_bodies(progress)?;
         self.store()
             .compact_log(&[BODIES, lounge_blobstore::CHUNKS], &mut |d, t| progress("log", d, t))?;
         progress("file", 0, 1);
         self.store_mut().shrink()?;
         progress("file", 1, 1);
+        Ok(())
+    }
+
+    /// `"bodies"`: large bodies stored whole (compressed as one piece, from before bodies
+    /// were stored in segments) rewritten in segments, so that their members are read one by
+    /// one. The bytes they hold stay the same.
+    fn resegment_bodies(&self, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<(), Error> {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        {
+            let r = self.store().read()?;
+            r.scan(BODIES, Bound::Unbounded, Bound::Unbounded, false, &mut |k, v| {
+                if crate::atts::may_resegment(v) {
+                    keys.push(k.to_vec());
+                }
+                true
+            })?;
+        }
+        let total = keys.len() as u64;
+        progress("bodies", 0, total);
+        for (i, chunk) in keys.chunks(64).enumerate() {
+            let mut w = self.store().write()?;
+            for k in chunk {
+                // pruned meanwhile: nothing to do
+                let Some(v) = w.get(BODIES, k)? else { continue };
+                if let Some(nb) = crate::atts::resegmented(&v)? {
+                    w.put(BODIES, k, &nb)?;
+                }
+            }
+            w.commit()?;
+            progress("bodies", ((i + 1) * 64).min(keys.len()) as u64, total);
+        }
         Ok(())
     }
 

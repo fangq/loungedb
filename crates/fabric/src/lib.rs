@@ -349,6 +349,11 @@ impl Db {
         self.shard(id).raw_fields(id)
     }
 
+    /// A document's stored fields, to read members from (see `lounge_db::RawFields`).
+    pub fn fields_of(&self, id: &str) -> Result<Option<lounge_db::RawFields<'static>>, Error> {
+        self.shard(id).fields_of(id)
+    }
+
     /// How big a document is ([`lounge_db::Database::doc_size`]).
     pub fn doc_size(&self, id: &str, rev: Option<&Rev>) -> Result<JValue, Error> {
         self.shard(id).doc_size(id, rev)
@@ -629,14 +634,14 @@ impl Db {
         start: Option<&str>,
         end: Option<(&str, bool)>,
         descending: bool,
-        f: &mut dyn FnMut(String, Rev, &[u8]) -> bool,
+        f: &mut dyn FnMut(String, Rev, &lounge_db::RawFields<'_>) -> bool,
     ) -> Result<(), Error> {
         if let Some(d) = self.single_shard() {
             return d.scan_docs_raw(start, end, descending, f);
         }
         const CHUNK: usize = 256;
         struct Cursor {
-            buf: std::collections::VecDeque<(String, Rev, Vec<u8>)>,
+            buf: std::collections::VecDeque<(String, Rev, lounge_db::RawFields<'static>)>,
             /// The id to go on after (exclusive), once a chunk was read.
             after: Option<String>,
             done: bool,
@@ -659,7 +664,7 @@ impl Db {
                 if from.as_deref() == Some(id.as_str()) {
                     return true;
                 }
-                got.push((id, rev, b.to_vec()));
+                got.push((id, rev, b.clone_owned()));
                 n += 1;
                 n < CHUNK
             })?;

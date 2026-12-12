@@ -201,6 +201,10 @@ impl Range {
         self.read(|c| c.raw_fields(id))
     }
 
+    pub fn fields_of(&self, id: &str) -> R<Option<lounge_db::RawFields<'static>>> {
+        self.read(|c| c.fields_of(id))
+    }
+
     pub fn doc_size(&self, id: &str, rev: Option<&Rev>) -> R<JValue> {
         self.read(|c| c.doc_size(id, rev))
     }
@@ -281,7 +285,7 @@ impl Range {
         start: Option<&str>,
         end: Option<(&str, bool)>,
         descending: bool,
-        f: &mut dyn FnMut(String, Rev, &[u8]) -> bool,
+        f: &mut dyn FnMut(String, Rev, &lounge_db::RawFields<'_>) -> bool,
     ) -> R<()> {
         // a copy that goes away halfway would give rows twice: the first that answers, whole
         self.read(|c| c.scan_docs_raw(start, end, descending, f))

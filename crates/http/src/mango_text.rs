@@ -350,7 +350,7 @@ pub(crate) fn query_of(ix: &TextIndex, q: &TextQuery<'_>) -> Result<(String, Opt
 /// A document a text index's `_find` matched: its id and its stored fields (`_id`, `_rev`
 /// and attachments apart), unless it was opened whole.
 pub(crate) enum Match {
-    Raw(String, Vec<u8>),
+    Raw(String, lounge_db::RawFields<'static>),
     Doc(JValue),
 }
 
@@ -418,7 +418,7 @@ pub(crate) fn run(h: &DbHandle, ix: &TextIndex, q: &TextQuery<'_>) -> Result<Fou
         for hit in &part.hits {
             found.bookmark = Some(lounge_search::search::bookmark_of(&hit.key));
             let m = if raw_ok {
-                let Some(raw) = h.db.raw_fields(&hit.id)? else { continue };
+                let Some(raw) = h.db.fields_of(&hit.id)? else { continue };
                 found.examined += 1;
                 let id = hit.id.as_str();
                 let mut lookup = |path: &[String]| -> Option<JValue> {
@@ -427,7 +427,7 @@ pub(crate) fn run(h: &DbHandle, ix: &TextIndex, q: &TextQuery<'_>) -> Result<Fou
                         _ => {
                             let steps: Vec<lounge_bjdata::Step> =
                                 path.iter().map(|p| lounge_bjdata::Step::Key(p)).collect();
-                            lounge_bjdata::get_path(&raw, &steps, &ro).ok().flatten()
+                            raw.get_path(&steps, &ro).ok().flatten()
                         }
                     }
                 };

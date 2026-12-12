@@ -61,6 +61,10 @@ pub fn escape_value(s: &str) -> String {
     out
 }
 
+/// JData members that hold array data (base64 bytes, or long lists of numbers): left out of
+/// text indexes, their annotations (`_ArrayType_`, `_ArraySize_`, ...) kept.
+const JDATA_PAYLOADS: &[&str] = &["_ArrayZipData_", "_ArrayData_", "_ByteStream_"];
+
 /// A Mango text (or nouveau) index's definition (`index` of `_index`).
 #[derive(Clone, Debug)]
 pub struct MangoDef {
@@ -183,6 +187,10 @@ impl MangoDef {
         match v {
             JValue::Object(o) => {
                 for (k, x) in o {
+                    // JData's encoded array data: bytes, nothing to search
+                    if JDATA_PAYLOADS.contains(&&**k) {
+                        continue;
+                    }
                     path.push(k.to_string());
                     self.walk(x, path, out);
                     path.pop();
@@ -732,6 +740,23 @@ mod tests {
             "name_3astring<string>"
         );
         assert!(sort_field("x", &sel(r#"{}"#)).is_err());
+    }
+
+    #[test]
+    fn jdata_payloads_left_out() {
+        let def = MangoDef::from_json(&Object::new()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"_id": "a", "img": {"_ArrayType_": "uint8", "_ArraySize_": [2, 2], "_ArrayZipType_": "zlib", "_ArrayZipData_": "eJxjYGBgAAAABAAB"}}"#,
+        )
+        .unwrap();
+        let names: Vec<String> = def
+            .entries(&JValue::from(v), Flavor::Search)
+            .iter()
+            .filter(|e| e.name() != "$fieldnames" && e.name() != "$default")
+            .map(|e| e.name().to_string())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains("ArrayZipData")), "{names:?}");
+        assert!(names.iter().any(|n| n.contains("ArrayType")));
     }
 
     #[test]

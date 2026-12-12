@@ -433,6 +433,25 @@ license; build and size, then a query):
   which walks whole documents. Without them, an index of named fields reads only their
   top-level members.
 
+### Large bodies stored member by member
+
+A body of 64 KiB or more is stored in segments: each member of 64 KiB or more compressed
+alone, the smaller ones together in chunks of about 128 KiB (cut between members), with an
+index of where each top-level member is. Reading `dataset_description.json` of a digest
+decompresses that member's segment, not the whole body. The uncompressed bytes are the same,
+so revisions and replication do not change, and compaction converts bodies stored before.
+
+On the 1,221 OpenNeuro digests (8 cores):
+
+| | one piece per body | members of 4 KiB+ alone | members of 64 KiB+ alone, 128 KiB chunks |
+|---|---:|---:|---:|
+| `_aggregate`: datasets by license (one nested field of every digest) | 0.52 s | 0.045 s | 0.058 s |
+| `_jpath` of one member of the largest digest (8 MB) | 19 ms | 4.2 ms | 3.3-4.3 ms |
+| the database after compaction | 185 MB | 286 MB | 233 MB |
+
+Whole documents read as fast as before (38 ms for the largest). Compression sees less at
+once, hence the larger file; the chunks keep that at a quarter.
+
 ### Aggregation over the OpenNeuro digests
 
 `_aggregate` on the 1,221 digests (8 cores): datasets by license (a `$group` over every

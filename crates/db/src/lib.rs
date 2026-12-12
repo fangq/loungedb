@@ -13,7 +13,7 @@ mod reads;
 pub mod sizes;
 pub mod time;
 
-pub use atts::{Att, AttCompression, AttData, StoredAtt};
+pub use atts::{Att, AttCompression, AttData, RawFields, StoredAtt};
 pub use db::{
     Database, DbInfo, DocMembers, DocText, NoValidation, OpenOptions, UpdateOptions, Validator, DEFAULT_REVS_LIMIT,
 };

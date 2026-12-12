@@ -16,6 +16,323 @@ use crate::Error;
 /// The largest body a stored record may decompress to.
 pub(crate) const MAX_BODY: usize = 1 << 30;
 
+/// Bodies this large (uncompressed) are stored member by member (version 6), so that one
+/// member is read without decompressing the others.
+const SEGMENTED_MIN: usize = 64 << 10;
+
+/// Members this large get a compressed segment of their own.
+const SEGMENT_MEMBER: usize = 64 << 10;
+
+/// Smaller members are compressed together, in chunks of about this many bytes (cut at the
+/// end of a member): compression sees more at once, and reading one member decompresses
+/// little.
+const SEGMENT_CHUNK: usize = 128 << 10;
+
+/// Version 6, a body stored in segments: the uncompressed form ([`StoredBody::encode_plain`])
+/// cut at the boundaries of its large top-level members' values, each piece compressed
+/// alone (when that saves a tenth), with an index of every top-level member:
+///
+/// `6`, varint plain length, varint segment count, per segment (varint plain length, varint
+/// stored length, codec byte: 0 as is, 1 zstd), varint member count, per member (varint key
+/// length, key, varint segment, varint offset, varint length of its value in the segment),
+/// then the segments.
+struct Segmented {
+    plain_len: usize,
+    /// (plain length, stored length, codec, where its bytes start)
+    segs: Vec<(usize, usize, u8, usize)>,
+    members: Vec<(String, usize, usize, usize)>,
+}
+
+fn segmented(plain: &[u8]) -> Option<Vec<u8>> {
+    // the fields: after the version byte and their length
+    let mut r = ByteReader { b: plain, at: 1 };
+    let n = r.varint().ok()? as usize;
+    let fa = r.at;
+    let fields = plain.get(fa..fa + n)?;
+    let members = lounge_bjdata::object_members(fields, &lounge_bjdata::ReadOptions::default())?;
+    // cuts around each large value, and between runs of smaller ones every chunk
+    let mut cuts = vec![0usize];
+    let mut chunk_start = 0usize;
+    for (_, range) in &members {
+        let (s, e) = (fa + range.start, fa + range.end);
+        if range.len() >= SEGMENT_MEMBER {
+            cuts.push(s);
+            cuts.push(e);
+            chunk_start = e;
+        } else if e - chunk_start >= SEGMENT_CHUNK {
+            cuts.push(e);
+            chunk_start = e;
+        }
+    }
+    cuts.push(plain.len());
+    cuts.sort_unstable();
+    cuts.dedup();
+    let pieces: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).filter(|(a, b)| b > a).collect();
+    let mut head = vec![6u8];
+    put_varint(&mut head, plain.len() as u64);
+    put_varint(&mut head, pieces.len() as u64);
+    let mut body = Vec::new();
+    for &(a, b) in &pieces {
+        let raw = &plain[a..b];
+        let z = if raw.len() >= 256 {
+            zstd::bulk::compress(raw, 3)
+                .ok()
+                .filter(|z| z.len() * 10 <= raw.len() * 9)
+        } else {
+            None
+        };
+        put_varint(&mut head, raw.len() as u64);
+        match z {
+            Some(z) => {
+                put_varint(&mut head, z.len() as u64);
+                head.push(1);
+                body.extend(z);
+            }
+            None => {
+                put_varint(&mut head, raw.len() as u64);
+                head.push(0);
+                body.extend_from_slice(raw);
+            }
+        }
+    }
+    put_varint(&mut head, members.len() as u64);
+    for (key, range) in &members {
+        let (s, e) = (fa + range.start, fa + range.end);
+        let seg = pieces.iter().position(|&(a, b)| a <= s && e <= b)?;
+        put_varint(&mut head, key.len() as u64);
+        head.extend_from_slice(key.as_bytes());
+        put_varint(&mut head, seg as u64);
+        put_varint(&mut head, (s - pieces[seg].0) as u64);
+        put_varint(&mut head, range.len() as u64);
+    }
+    head.extend(body);
+    Some(head)
+}
+
+/// A stored body in the older whole-body forms that is large enough to be stored in
+/// segments, so stored (the same uncompressed bytes, so the same document); `None` when it
+/// stays as it is.
+pub(crate) fn resegmented(b: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let plain = match b.first() {
+        Some(v @ (3 | 5)) => {
+            let mut r = ByteReader { b, at: 1 };
+            let n = r.varint()? as usize;
+            if !(SEGMENTED_MIN..=MAX_BODY).contains(&n) {
+                return Ok(None);
+            }
+            let mut plain = vec![if *v == 5 { 4u8 } else { 2u8 }];
+            plain.extend(zstd::bulk::decompress(&b[r.at..], n).map_err(|e| Error::Corrupt(e.to_string()))?);
+            plain
+        }
+        Some(2 | 4) if b.len() >= SEGMENTED_MIN => b.to_vec(),
+        _ => return Ok(None),
+    };
+    Ok(segmented(&plain))
+}
+
+/// Whether a stored body is of a form [`resegmented`] would change (from its header only).
+pub(crate) fn may_resegment(b: &[u8]) -> bool {
+    match b.first() {
+        Some(3 | 5) => ByteReader { b, at: 1 }
+            .varint()
+            .is_ok_and(|n| n as usize >= SEGMENTED_MIN),
+        Some(2 | 4) => b.len() >= SEGMENTED_MIN,
+        _ => false,
+    }
+}
+
+impl Segmented {
+    fn parse(b: &[u8]) -> Result<Segmented, Error> {
+        let bad = |m: &str| Error::Corrupt(m.to_string());
+        let mut r = ByteReader { b, at: 1 };
+        let plain_len = r.varint()? as usize;
+        if plain_len > MAX_BODY {
+            return Err(bad("a segmented body too large"));
+        }
+        let nseg = r.varint()? as usize;
+        if nseg > b.len() {
+            return Err(bad("a segmented body with too many segments"));
+        }
+        let mut raw = Vec::with_capacity(nseg);
+        for _ in 0..nseg {
+            let p = r.varint()? as usize;
+            let st = r.varint()? as usize;
+            let codec = r.byte()?;
+            raw.push((p, st, codec));
+        }
+        let nmem = r.varint()? as usize;
+        if nmem > b.len() {
+            return Err(bad("a segmented body with too many members"));
+        }
+        let mut members = Vec::with_capacity(nmem);
+        for _ in 0..nmem {
+            let kl = r.varint()? as usize;
+            if kl > b.len() - r.at {
+                return Err(bad("a short segmented body"));
+            }
+            let key = String::from_utf8(b[r.at..r.at + kl].to_vec()).map_err(|_| bad("a member name"))?;
+            r.at += kl;
+            let seg = r.varint()? as usize;
+            let off = r.varint()? as usize;
+            let len = r.varint()? as usize;
+            if seg >= nseg || off.saturating_add(len) > raw[seg].0 {
+                return Err(bad("a member outside its segment"));
+            }
+            members.push((key, seg, off, len));
+        }
+        let mut at = r.at;
+        let mut segs = Vec::with_capacity(nseg);
+        let mut total = 0usize;
+        for (p, st, codec) in raw {
+            if st > b.len() - at.min(b.len()) || codec > 1 {
+                return Err(bad("a short segmented body"));
+            }
+            segs.push((p, st, codec, at));
+            at += st;
+            total = total.saturating_add(p);
+        }
+        if total != plain_len {
+            return Err(bad("segments of the wrong size"));
+        }
+        Ok(Segmented {
+            plain_len,
+            segs,
+            members,
+        })
+    }
+
+    fn segment(&self, b: &[u8], i: usize) -> Result<std::borrow::Cow<'_, [u8]>, Error> {
+        let (p, st, codec, at) = self.segs[i];
+        Ok(match codec {
+            0 => std::borrow::Cow::Owned(b[at..at + st].to_vec()),
+            _ => {
+                let out = zstd::bulk::decompress(&b[at..at + st], p).map_err(|e| Error::Corrupt(e.to_string()))?;
+                if out.len() != p {
+                    return Err(Error::Corrupt("a segment of the wrong size".into()));
+                }
+                std::borrow::Cow::Owned(out)
+            }
+        })
+    }
+
+    /// The uncompressed form, whole.
+    fn plain(&self, b: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::with_capacity(self.plain_len);
+        for i in 0..self.segs.len() {
+            out.extend_from_slice(&self.segment(b, i)?);
+        }
+        Ok(out)
+    }
+
+    /// One top-level member's value (BJData); `None` when there is no such member.
+    fn member(&self, b: &[u8], key: &str) -> Result<Option<Vec<u8>>, Error> {
+        let Some((_, seg, off, len)) = self.members.iter().find(|m| m.0 == key) else {
+            return Ok(None);
+        };
+        let s = self.segment(b, *seg)?;
+        Ok(Some(s[*off..*off + *len].to_vec()))
+    }
+}
+
+/// A document's stored fields, to read members from: one member of a body stored in
+/// segments is read without decompressing the rest.
+pub struct RawFields<'a> {
+    kind: RawKind<'a>,
+    full: std::cell::OnceCell<Vec<u8>>,
+}
+
+enum RawKind<'a> {
+    /// The fields' BJData.
+    Plain(std::borrow::Cow<'a, [u8]>),
+    /// A whole stored body of version 6.
+    Segmented(std::borrow::Cow<'a, [u8]>, Segmented),
+}
+
+impl<'a> RawFields<'a> {
+    /// The fields of a stored body.
+    pub fn from_body(body: &'a [u8]) -> Result<RawFields<'a>, Error> {
+        let kind = if body.first() == Some(&6) {
+            RawKind::Segmented(std::borrow::Cow::Borrowed(body), Segmented::parse(body)?)
+        } else {
+            RawKind::Plain(StoredBody::fields_bytes(body)?)
+        };
+        Ok(RawFields {
+            kind,
+            full: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// Fields given as their BJData.
+    pub fn from_fields(bytes: std::borrow::Cow<'a, [u8]>) -> RawFields<'a> {
+        RawFields {
+            kind: RawKind::Plain(bytes),
+            full: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The same, owning its bytes.
+    pub fn into_owned(self) -> RawFields<'static> {
+        let kind = match self.kind {
+            RawKind::Plain(b) => RawKind::Plain(std::borrow::Cow::Owned(b.into_owned())),
+            RawKind::Segmented(b, s) => RawKind::Segmented(std::borrow::Cow::Owned(b.into_owned()), s),
+        };
+        RawFields { kind, full: self.full }
+    }
+
+    /// An owned copy (for keeping beyond the read it came from).
+    pub fn clone_owned(&self) -> RawFields<'static> {
+        let kind = match &self.kind {
+            RawKind::Plain(b) => RawKind::Plain(std::borrow::Cow::Owned(b.to_vec())),
+            RawKind::Segmented(b, s) => RawKind::Segmented(
+                std::borrow::Cow::Owned(b.to_vec()),
+                Segmented {
+                    plain_len: s.plain_len,
+                    segs: s.segs.clone(),
+                    members: s.members.clone(),
+                },
+            ),
+        };
+        RawFields {
+            kind,
+            full: self.full.clone(),
+        }
+    }
+
+    /// The value at a path ([`lounge_bjdata::get_path`]), reading only the member it starts
+    /// in when the body allows.
+    pub fn get_path(
+        &self,
+        path: &[lounge_bjdata::Step<'_>],
+        o: &lounge_bjdata::ReadOptions,
+    ) -> Result<Option<JValue>, Error> {
+        let corrupt = |e: lounge_bjdata::Error| Error::Corrupt(e.to_string());
+        match (&self.kind, path.split_first()) {
+            (RawKind::Segmented(b, s), Some((lounge_bjdata::Step::Key(k), rest))) if self.full.get().is_none() => {
+                match s.member(b, k)? {
+                    None => Ok(None),
+                    Some(v) => lounge_bjdata::get_path(&v, rest, o).map_err(corrupt),
+                }
+            }
+            _ => lounge_bjdata::get_path(self.bytes()?, path, o).map_err(corrupt),
+        }
+    }
+
+    /// The fields' BJData, whole.
+    pub fn bytes(&self) -> Result<&[u8], Error> {
+        match &self.kind {
+            RawKind::Plain(b) => Ok(b),
+            RawKind::Segmented(b, s) => {
+                if self.full.get().is_none() {
+                    let plain = s.plain(b)?;
+                    let fields = StoredBody::fields_bytes(&plain)?.into_owned();
+                    let _ = self.full.set(fields);
+                }
+                Ok(self.full.get().expect("set above"))
+            }
+        }
+    }
+}
+
 /// `?DEFAULT_ATTACHMENT_CONTENT_TYPE`.
 pub const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 
@@ -344,6 +661,11 @@ impl StoredBody {
     /// body is 1 KiB or more and that saves at least a tenth.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let plain = self.encode_plain()?;
+        if plain.len() >= SEGMENTED_MIN {
+            if let Some(s) = segmented(&plain) {
+                return Ok(s);
+            }
+        }
         if plain.len() >= 1024 {
             if let Ok(z) = zstd::bulk::compress(&plain[1..], 3) {
                 if z.len() * 10 <= (plain.len() - 1) * 9 {
@@ -391,6 +713,10 @@ impl StoredBody {
     /// The BJData of the fields, when the body has no attachments (else None).
     pub fn fields_without_atts(b: &[u8]) -> Result<Option<std::borrow::Cow<'_, [u8]>>, Error> {
         use std::borrow::Cow;
+        if b.first() == Some(&6) {
+            let plain = Segmented::parse(b)?.plain(b)?;
+            return Ok(StoredBody::fields_without_atts(&plain)?.map(|c| Cow::Owned(c.into_owned())));
+        }
         let after = |b: &[u8]| -> Result<Option<std::ops::Range<usize>>, Error> {
             let mut r = ByteReader { b, at: 1 };
             let n = r.varint()? as usize;
@@ -423,6 +749,10 @@ impl StoredBody {
     pub fn fields_bytes(b: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, Error> {
         use std::borrow::Cow;
         let bad = |e: &str| Error::Corrupt(e.to_string());
+        if b.first() == Some(&6) {
+            let plain = Segmented::parse(b)?.plain(b)?;
+            return Ok(Cow::Owned(StoredBody::fields_bytes(&plain)?.into_owned()));
+        }
         match b.first() {
             Some(1) => Ok(Cow::Borrowed(&b[1..])),
             Some(2 | 4) => {
@@ -469,6 +799,11 @@ impl StoredBody {
         use std::borrow::Cow;
         let bad = |e: String| Error::Corrupt(e);
         match b.first() {
+            Some(6) => {
+                let plain = Segmented::parse(b)?.plain(b)?;
+                let (fields, atts) = StoredBody::split(&plain)?;
+                Ok((Cow::Owned(fields.into_owned()), atts))
+            }
             Some(v @ (3 | 5)) => {
                 let mut r = ByteReader { b, at: 1 };
                 let n = r.varint()? as usize;
@@ -539,6 +874,80 @@ mod tests {
 
     fn j(t: &str) -> JValue {
         serde_json::from_str::<serde_json::Value>(t).unwrap().into()
+    }
+
+    #[test]
+    fn segmented_bodies() {
+        // large members (each a segment), small ones between them
+        let mut fields = Object::new();
+        fields.insert("small".into(), j(r#"{"a": 1}"#));
+        let big: Vec<serde_json::Value> = (0..3000)
+            .map(|i| serde_json::json!({"file": format!("sub-{i:04}/anat/T1w.nii.gz"), "size": i}))
+            .collect();
+        fields.insert("files".into(), JValue::from(serde_json::Value::Array(big)));
+        fields.insert(
+            "dataset_description.json".into(),
+            j(r#"{"Name": "BART", "License": "CC0"}"#),
+        );
+        let text: String = (0..20000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        fields.insert("README".into(), JValue::Str(text.into()));
+        let b = StoredBody {
+            fields,
+            atts: vec![StoredAtt {
+                name: "a.txt".into(),
+                content_type: "text/plain".into(),
+                revpos: 1,
+                length: 5,
+                digest: [7; 16],
+                blob: BlobId([9; 32]),
+                gzip: false,
+                encoded_length: 5,
+            }],
+        };
+        let stored = b.encode().unwrap();
+        assert_eq!(stored[0], 6, "a large body is stored in segments");
+        assert!(stored.len() < b.encode_plain().unwrap().len() / 2);
+        assert_eq!(StoredBody::decode(&stored).unwrap(), b);
+        let plain_fields = StoredBody::fields_bytes(&b.encode_plain().unwrap())
+            .unwrap()
+            .into_owned();
+        assert_eq!(
+            StoredBody::fields_bytes(&stored).unwrap().as_ref(),
+            plain_fields.as_slice()
+        );
+        assert!(StoredBody::fields_without_atts(&stored).unwrap().is_none());
+        // a member read alone gives what the whole fields give
+        let raw = RawFields::from_body(&stored).unwrap();
+        let o = lounge_bjdata::ReadOptions::default();
+        use lounge_bjdata::Step::{Index, Key};
+        for path in [
+            vec![Key("dataset_description.json"), Key("License")],
+            vec![Key("files"), Index(2999), Key("file")],
+            vec![Key("small")],
+            vec![Key("missing")],
+        ] {
+            assert_eq!(
+                raw.get_path(&path, &o).unwrap(),
+                lounge_bjdata::get_path(&plain_fields, &path, &o).unwrap()
+            );
+        }
+        assert_eq!(raw.bytes().unwrap(), plain_fields.as_slice());
+        // damaged bodies are errors, not panics
+        for cut in [1, 3, stored.len() / 3, stored.len() - 1] {
+            let _ = StoredBody::decode(&stored[..cut]);
+            assert!(StoredBody::decode(&stored[..cut]).is_err() || cut == stored.len());
+            let _ = RawFields::from_body(&stored[..cut]).map(|r| r.get_path(&[Key("README")], &o));
+        }
+        // a small body keeps the whole-body form
+        let mut small = Object::new();
+        small.insert("x".into(), JValue::Str("y".repeat(2000).into()));
+        let s = StoredBody {
+            fields: small,
+            atts: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(s[0], 3);
     }
 
     #[test]

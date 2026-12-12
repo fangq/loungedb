@@ -81,7 +81,7 @@ fn scans_match_reads() {
         for stop in [usize::MAX, 0, 1, 63, 64, 65, 130] {
             let mut got = Vec::new();
             db.scan_docs_raw(None, None, descending, &mut |id, rev, fields| {
-                got.push((id, rev.to_string(), fields.to_vec()));
+                got.push((id, rev.to_string(), fields.bytes().unwrap().to_vec()));
                 got.len() <= stop
             })
             .unwrap();

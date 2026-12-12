@@ -148,7 +148,11 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
   with every revision and document that holds them; equal attachments are stored once too.
 - **Compression at rest**: document bodies of 1 KiB or more and data chunks are
   zstd-compressed when that saves a tenth or more; incompressible data is recognized from a
-  4 KiB probe and stored as it is.
+  4 KiB probe and stored as it is. Bodies of 64 KiB or more are compressed member by member
+  (a large member alone, smaller ones in chunks of about 128 KiB), so a query that reads a
+  few fields of a large document decompresses only those; compaction converts bodies stored
+  before. Over the OpenNeuro digests: a `_find`/`_aggregate` over one field of every digest
+  9× faster, `_jpath` 5×, for 26% more disk than one piece per body.
 - **Fast view builds over large documents**: map functions run on several threads (up to
   8, or `LOUNGEDB_VIEW_THREADS`, shared by all view updates at once, and fewer for small
   updates). A large document's members are parsed only when a map
@@ -502,6 +506,8 @@ CouchDB, so check optional fields first.
   fields or some, with `default_field`, `partial_filter_selector`, `index_array_lengths`)
   answer `_find` when no json index can, `$text` included: the selector becomes a Lucene
   query (`_explain` shows it) and each document found is checked against the selector.
+  JData array data (`_ArrayZipData_`, `_ArrayData_`, `_ByteStream_`: bytes, or long lists of
+  numbers) is left out of them; the arrays' annotations (`_ArrayType_`, `_ArraySize_`) stay.
 
 ```sh
 curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_index -d '{"type": "text", "index": {
