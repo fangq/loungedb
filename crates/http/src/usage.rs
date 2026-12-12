@@ -607,9 +607,15 @@ pub fn db_stats(couch: &Couch, h: &DbHandle, req: &Req) -> ApiResult {
             }
         }
         let rank = |v: &Vec<(String, u64)>| v.iter().find(|(m, _)| m == metric).map_or(0, |(_, c)| *c);
-        let mut d: Vec<_> = docs.into_iter().filter(|(_, v)| rank(v) > 0).collect();
+        // documents with readers the user is not among: left out
+        let readers = crate::access::doc_filter(h, req)?;
+        let readable = |id: &str| readers.as_ref().is_none_or(|f| f.admits_id(h, id));
+        let mut d: Vec<_> = docs.into_iter().filter(|(id, v)| rank(v) > 0 && readable(id)).collect();
         d.sort_by(|a, b| rank(&b.1).cmp(&rank(&a.1)).then(a.0.cmp(&b.0)));
-        let mut a: Vec<_> = atts.into_iter().filter(|(_, v)| rank(v) > 0).collect();
+        let mut a: Vec<_> = atts
+            .into_iter()
+            .filter(|((id, _), v)| rank(v) > 0 && readable(id))
+            .collect();
         a.sort_by(|x, y| rank(&y.1).cmp(&rank(&x.1)).then(x.0.cmp(&y.0)));
         out.push((
             "top_docs",

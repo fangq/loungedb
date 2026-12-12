@@ -320,6 +320,8 @@ pub(crate) struct TextQuery<'a> {
     pub update: bool,
     pub conflicts: bool,
     pub max_inline: Option<u64>,
+    /// Documents with readers the user is not among are left out.
+    pub filter: Option<&'a crate::access::DocFilter>,
 }
 
 /// The Lucene query and sort a text index gets (`_explain` shows them).
@@ -432,6 +434,11 @@ pub(crate) fn run(h: &DbHandle, ix: &TextIndex, q: &TextQuery<'_>) -> Result<Fou
                 if !q.selector.matches_with(&mut lookup) {
                     continue;
                 }
+                if let Some(x) = q.filter {
+                    if !x.admits_value(lookup(&[x.field().to_string()]).as_ref()) {
+                        continue;
+                    }
+                }
                 Match::Raw(hit.id.clone(), raw)
             } else {
                 let doc = match h.db.open_doc(&hit.id, &o) {
@@ -440,7 +447,11 @@ pub(crate) fn run(h: &DbHandle, ix: &TextIndex, q: &TextQuery<'_>) -> Result<Fou
                     Err(e) => return Err(e.into()),
                 };
                 found.examined += 1;
-                if !q.selector.matches(&doc) {
+                let readable = match (q.filter, &doc) {
+                    (Some(x), JValue::Object(o)) => x.admits_doc(o),
+                    _ => true,
+                };
+                if !readable || !q.selector.matches(&doc) {
                     continue;
                 }
                 Match::Doc(doc)

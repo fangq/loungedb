@@ -341,7 +341,18 @@ pub fn search_req(couch: &Couch, h: &DbHandle, ddoc: &str, name: &str, flavor: F
         Flavor::Nouveau => nouveau_request(&p)?,
     };
     let def = def_of(h, ddoc, name, flavor)?;
-    let (merged, latency) = run_search(h, &def, &r, update)?;
+    let filter = crate::access::doc_filter(h, req)?;
+    if filter.is_some() && (r.counts.is_some() || r.ranges.is_some() || r.group_field.is_some()) {
+        return Err(ApiError::new(
+            403,
+            "forbidden",
+            "counts, ranges and groups are for database admins when documents have readers (doc_readers)",
+        ));
+    }
+    let (mut merged, latency) = run_search(h, &def, &r, update)?;
+    if let Some(f) = &filter {
+        merged.hits.retain(|hit| f.admits_id(h, &hit.id));
+    }
     if deadline.is_some_and(|ms| started.elapsed().as_millis() as u64 >= ms) {
         return Err(timeout());
     }

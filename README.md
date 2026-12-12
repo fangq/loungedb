@@ -173,6 +173,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
   restarts and retrying failures ([Change hooks](#change-hooks)).
 - **Group commit**: concurrent writers share one transaction and one disk sync, as
   `couch_db_updater` gathers the updates waiting for it.
+- **Per-document readers**: documents for named users or roles only within a database
+  (embargoed datasets), hidden from everyone else in every listing
+  ([Access levels](#access-levels)).
 - **Access levels**: public read-only, listed readers, members, or admins only, set with
   `PUT /{db}/_access` or on a web page at `/_access`
   ([Access levels](#access-levels)). CouchDB has only members, who both read and write.
@@ -341,6 +344,32 @@ write gets 401 (anonymous) or 403, as a CouchDB validation function would answer
 still write `_local` documents, where replicators keep their checkpoints, so a public
 database can be replicated from by anyone. Design documents, as in CouchDB, need a database
 admin. The `_users` database keeps its own rules.
+
+**Per-document readers** (embargoed datasets): with `"doc_readers": "<field>"` in
+`_security`, a document whose field holds names (`["ann"]`) or `{"names": [...], "roles":
+[...]}` is for those users and the database's admins only; documents without the field are
+for every reader of the database.
+
+```sh
+curl -X PUT http://adm:pass@127.0.0.1:5984/openneuro/_security \
+     -d '{"readers": {"public": true}, "doc_readers": "embargo_readers"}'
+curl -X PUT http://adm:pass@127.0.0.1:5984/openneuro/ds009999 \
+     -d '{"name": "Under review", "embargo_readers": {"roles": ["reviewers"]}}'
+```
+
+- For anyone else such a document is not there (404, as one that does not exist), in every
+  form: the document, its attachments and members (`_jpath`, `_raw`, `_files`, ...), by
+  folder path, through show and update functions, and to patch (a JSON Patch `test` would
+  read it). It is left out of `_all_docs` (a `keys` row says `not_found`), `_changes`,
+  `_bulk_get`, `_find` (before `limit` counts), view rows, view `_find`, search hits,
+  folder listings, `_sizes` and usage top lists. Replicating from the database, a user gets
+  the documents they may read.
+- Only the readers field is read to decide, from the stored bytes.
+- Reductions, and search `counts`, `ranges` and groups, would count the hidden documents
+  in: they are for the database's admins (403 for others; `reduce=false` works).
+- What still shows: `total_rows` and `offset` count every document, a view page can have
+  fewer rows than `limit`, and folder names and counts include hidden documents. Writing is
+  not restricted: who may write may write any document (members, as before).
 
 ## Indexing `_DataLink_` URLs
 

@@ -70,6 +70,8 @@ struct Args {
     /// `heartbeat_seq=true`: heartbeats carry the sequence when it moved on.
     heartbeat_seq: bool,
     timeout: Duration,
+    /// Documents with readers the user is not among are left out (`doc_readers`).
+    doc_filter: Option<std::sync::Arc<crate::access::DocFilter>>,
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -194,6 +196,7 @@ fn parse_args(h: &DbHandle, req: &Req) -> Result<Args, ApiError> {
         }
     };
     Ok(Args {
+        doc_filter: crate::access::doc_filter(h, req)?.map(std::sync::Arc::new),
         feed,
         since,
         limit: req.uint("limit")?,
@@ -287,6 +290,11 @@ fn collect(h: &DbHandle, a: &Args, since: &SeqVec, limit: u64) -> Result<Batch, 
         }
         if a.folder.as_ref().is_some_and(|p| !c.id.starts_with(p.as_str())) {
             return true;
+        }
+        if let Some(f) = &a.doc_filter {
+            if !c.deleted && !f.admits_id(h, &c.id) {
+                return true;
+            }
         }
         let keep = match &a.filter {
             Filter::None => true,
@@ -541,6 +549,7 @@ pub async fn db_updates(couch: Arc<Couch>, req: Req) -> Result<Response, ApiErro
             Some(_) => int("heartbeat")?.map(|n| Duration::from_millis(n.max(1))),
         };
         let a = Args {
+            doc_filter: crate::access::doc_filter(&h, &req)?.map(std::sync::Arc::new),
             feed,
             since,
             limit: int("limit")?,

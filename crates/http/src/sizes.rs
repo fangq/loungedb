@@ -112,7 +112,11 @@ pub fn db_sizes(h: &DbHandle, req: &Req) -> ApiResult {
         None => String::new(),
         Some(f) => crate::tree::folder_prefix(f, &crate::tree::delimiter(req)?),
     };
-    let docs = h.db.largest(&prefix, n)?;
+    let mut docs = h.db.largest(&prefix, n)?;
+    // documents with readers the user is not among: left out
+    if let Some(f) = crate::access::doc_filter(h, req)? {
+        docs.retain(|d| d.get("id").and_then(JValue::as_str).is_none_or(|id| f.admits_id(h, id)));
+    }
     let mut out = Object::new();
     out.insert("db".into(), s(h.db.name()));
     if !prefix.is_empty() {

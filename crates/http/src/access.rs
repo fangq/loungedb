@@ -366,6 +366,84 @@ fn update_inner(
         .collect())
 }
 
+/// Who may read a document of a database with document readers (LoungeDB:
+/// `"doc_readers": "<field>"` in `_security`): a document whose field holds names (a list),
+/// or `{"names": [...], "roles": [...]}`, is for those users and the database's admins only;
+/// a document without the field (or with `null`) is for every reader of the database.
+#[derive(Debug)]
+pub struct DocFilter {
+    field: String,
+    user: lounge_auth::UserCtx,
+}
+
+impl DocFilter {
+    /// Whether a document's readers field lets the user in.
+    pub fn admits_value(&self, v: Option<&JValue>) -> bool {
+        let name = self.user.name.as_deref();
+        let has = |list: Option<&JValue>, want: &dyn Fn(&str) -> bool| {
+            list.and_then(JValue::as_array)
+                .is_some_and(|a| a.iter().filter_map(JValue::as_str).any(want))
+        };
+        match v {
+            None | Some(JValue::Null) => true,
+            Some(a @ JValue::Array(_)) => has(Some(a), &|n| Some(n) == name),
+            Some(o @ JValue::Object(_)) => {
+                has(o.get("names"), &|n| Some(n) == name)
+                    || has(o.get("roles"), &|r| self.user.roles.iter().any(|x| x == r))
+            }
+            // anything else restricts the document to its database's admins
+            Some(_) => false,
+        }
+    }
+
+    pub fn admits_doc(&self, doc: &Object) -> bool {
+        self.admits_value(doc.get(self.field.as_str()))
+    }
+
+    /// Whether the user may read a document, by its id (only the readers field is read);
+    /// design and local documents, and documents not there, are not restricted here.
+    pub fn admits_id(&self, h: &DbHandle, id: &str) -> bool {
+        if id.starts_with("_design/") || id.starts_with("_local/") {
+            return true;
+        }
+        match h.db.get_path(id, None, &[lounge_bjdata::Step::Key(&self.field)]) {
+            Ok(v) => self.admits_value(v.as_ref()),
+            Err(_) => true,
+        }
+    }
+
+    /// The readers field's name, for reading it from stored bytes.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+}
+
+/// The document filter of a request: none for database admins, or a database without
+/// document readers.
+pub fn doc_filter(h: &DbHandle, req: &Req) -> Result<Option<DocFilter>, ApiError> {
+    let sec = sec_json(h)?;
+    let field = match sec.get("doc_readers") {
+        Some(JValue::Str(f)) if !f.is_empty() => f.to_string(),
+        Some(JValue::Object(o)) => match o.get("field") {
+            Some(JValue::Str(f)) if !f.is_empty() => f.to_string(),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if is_db_admin(h, req)? {
+        return Ok(None);
+    }
+    Ok(Some(DocFilter {
+        field,
+        user: req.user.clone(),
+    }))
+}
+
+/// A document this request may not read, as one not there.
+pub fn hidden() -> ApiError {
+    ApiError::new(404, "not_found", "missing")
+}
+
 /// A document read from `_users`, as this request may see it.
 pub fn after_read(couch: &Couch, h: &DbHandle, req: &Req, doc: &mut Object) -> Result<(), ApiError> {
     if !couch.is_users_db(h.db.name()) {

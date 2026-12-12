@@ -186,9 +186,12 @@ pub fn show(couch: &Couch, h: &DbHandle, ddoc_id: &str, rest: &[&str], req: &Req
         .ok_or_else(|| ApiError::not_found("json_mismatch"))?
         .to_string();
     let id = (!id_parts.is_empty()).then(|| id_parts.join("/"));
+    let filter = crate::access::doc_filter(h, req)?;
     let doc = match &id {
         Some(id) => match h.db.open_doc(id, &OpenOptions::default()) {
-            // what the requester may read of it (`_users`: their own document only)
+            // what the requester may read of it (`_users`: their own document only; a
+            // document with readers the requester is not among: none)
+            Ok(_) if filter.as_ref().is_some_and(|f| !f.admits_id(h, id)) => None,
             Ok(mut d) => match crate::access::after_read(couch, h, req, &mut d) {
                 Ok(()) => Some(d),
                 Err(_) => None,

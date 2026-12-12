@@ -307,8 +307,11 @@ pub fn view_find_value(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Resul
             "a map query answered with reductions",
         ));
     };
+    // rows of documents with readers the user is not among: left out
+    let readers = crate::access::doc_filter(h, req)?;
     let mut rows: Vec<(JValue, lounge_views::Row)> = rows
         .into_iter()
+        .filter(|r| readers.as_ref().is_none_or(|f| f.admits_id(h, &r.id)))
         .map(|r| (filter.row_json(&r.id, &r.key, &r.value, r.doc.as_ref()), r))
         .collect();
     if sorted {

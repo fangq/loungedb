@@ -69,6 +69,7 @@ Handler references are to apache/couchdb `src/chttpd/src/`.
 | `/{db}/_index_info` (`type=view,search,nouveau`) | – | done | chttpd_db |
 | `PATCH /{db}/{doc}` (JSON Patch RFC 6902 with `incr`, JSON Merge Patch RFC 7386), `PUT`/`DELETE /{db}/{doc}/_jpath/{path}` (LoungeDB) | – | done | not in CouchDB |
 | Change hooks: `hooks` in design documents (URL, selector, transform, HMAC), `/{db}/_hooks`, `[hooks]` (LoungeDB) | – | done | not in CouchDB |
+| Per-document readers: `doc_readers` in `_security`, enforced on document reads, `_all_docs`, `_changes`, `_bulk_get`, `_find`, views, search, folders, show/update (LoungeDB) | – | done | not in CouchDB (like CouchDB's per-document `_access` proposal, on a field of the database's choosing) |
 | Mango `text` and `nouveau` indexes (`_index` types, `$text`, selectors as Lucene queries, sort, bookmarks, `_explain`, `use_index`) | – | done | mango_idx_text, mango_cursor_text, mango_selector_text, mango_native_proc, mango_*_nouveau; Elixir mango tests of search.elixir 46/46 |
 
 ## Known differences

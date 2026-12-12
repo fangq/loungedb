@@ -20,6 +20,46 @@ pub fn query(h: &DbHandle, ix: &ViewIndex, view: &str, q: &ViewQuery) -> Result<
     ix.query_shards(h.db.shards(), &open, view, q).map_err(view_error)
 }
 
+/// A view's result as this request may see it: rows of documents with readers the user is
+/// not among left out (`doc_readers`; the row's document, and one `include_docs` links to);
+/// reductions, which would count them in, are for the database's admins.
+pub(crate) fn readable(
+    h: &DbHandle,
+    req: &Req,
+    r: lounge_views::ViewResult,
+) -> Result<lounge_views::ViewResult, ApiError> {
+    let Some(f) = crate::access::doc_filter(h, req)? else {
+        return Ok(r);
+    };
+    match r {
+        lounge_views::ViewResult::Map {
+            total_rows,
+            offset,
+            mut rows,
+            update_seq,
+        } => {
+            rows.retain(|row| {
+                f.admits_id(h, &row.id)
+                    && match &row.doc {
+                        Some(JValue::Object(d)) => f.admits_doc(d),
+                        _ => true,
+                    }
+            });
+            Ok(lounge_views::ViewResult::Map {
+                total_rows,
+                offset,
+                rows,
+                update_seq,
+            })
+        }
+        lounge_views::ViewResult::Reduce { .. } => Err(ApiError::new(
+            403,
+            "forbidden",
+            "Reduced views are for database admins when documents have readers (doc_readers); query with reduce=false",
+        )),
+    }
+}
+
 /// The views of a design document.
 pub fn index_of(h: &DbHandle, ddoc: &str) -> Result<std::sync::Arc<ViewIndex>, ApiError> {
     h.design_read(&format!("view {ddoc}"), || {
@@ -180,7 +220,7 @@ pub fn view(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
     };
     let ix = index_of(h, ddoc)?;
     let (q, with_seq) = parse_query(req, &body)?;
-    let r = query(h, &ix, view, &q)?;
+    let r = readable(h, req, query(h, &ix, view, &q)?)?;
     if !req.wants_bjdata() {
         let seq = match &r {
             lounge_views::ViewResult::Map { update_seq, .. } | lounge_views::ViewResult::Reduce { update_seq, .. } => {
@@ -215,7 +255,7 @@ pub(crate) fn result_for(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> Res
     };
     let ix = index_of(h, ddoc)?;
     let (q, with_seq) = parse_query(req, &body)?;
-    let r = query(h, &ix, view, &q)?;
+    let r = readable(h, req, query(h, &ix, view, &q)?)?;
     let mut out = result_json(&r, with_seq);
     if with_seq {
         if let JValue::Object(o) = &mut out {
@@ -248,7 +288,7 @@ pub fn queries(h: &DbHandle, ddoc: &str, view: &str, req: &Req) -> ApiResult {
             ..req.clone()
         };
         let (q, with_seq) = parse_query(&bare, qo)?;
-        results.push(result_json(&query(h, &ix, view, &q)?, with_seq));
+        results.push(result_json(&readable(h, req, query(h, &ix, view, &q)?)?, with_seq));
     }
     Ok(req.reply(200, &obj(vec![("results", JValue::Array(results))])))
 }

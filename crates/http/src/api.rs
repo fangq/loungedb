@@ -123,6 +123,20 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
             if reading || view {
                 access::check_users_reading(couch, &h, &req, view)?;
             }
+            // a document with readers (doc_readers) the user is not among: not there, to read
+            // it in any form, or to patch it (a patch's `test` reads it)
+            if let [id, more @ ..] = rest {
+                let reads = matches!(req.method, Method::GET | Method::HEAD | Method::PATCH)
+                    || req.method.as_str() == "COPY"
+                    || more.first() == Some(&"_jpath");
+                if reads && !id.starts_with('_') {
+                    if let Some(f) = access::doc_filter(&h, &req)? {
+                        if !f.admits_id(&h, id) {
+                            return Err(access::hidden());
+                        }
+                    }
+                }
+            }
             let admin_only = matches!(
                 rest,
                 ["_compact", ..] | ["_view_cleanup"] | ["_search_cleanup"] | ["_nouveau_cleanup"] | ["_purge"]
@@ -1451,6 +1465,7 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
         ..Default::default()
     };
     let latest = req.flag_or("latest", false)?;
+    let filter = access::doc_filter(h, req)?;
     let mut results = Vec::with_capacity(docs.len());
     let mut texts: Vec<(Option<String>, Vec<Found>)> = Vec::with_capacity(docs.len());
     // the winners asked for as JSON with the common options: read together, below, in one
@@ -1489,6 +1504,14 @@ fn bulk_get(h: &DbHandle, req: &Req) -> ApiResult {
             ));
             continue;
         };
+        // a document with readers the user is not among: not there
+        if filter.as_ref().is_some_and(|f| !f.admits_id(h, id)) {
+            texts.push((
+                Some(id.to_string()),
+                vec![Found::Value(err(id, rev, "not_found", "missing"))],
+            ));
+            continue;
+        }
         // JSON: each document's text as read; BJData: the values
         let as_text = !o.binary;
         if as_text && o.atts_since.is_none() {
@@ -1737,6 +1760,58 @@ struct Listed {
 /// for [`Listed::write_json`].
 /// `max_inline`: the response budget per document ([`crate::util::max_inline`]).
 fn all_docs_listed(
+    h: &DbHandle,
+    req: &Req,
+    listing: Listing,
+    as_text: bool,
+    max_inline: Option<u64>,
+) -> Result<Listed, ApiError> {
+    let mut l = all_docs_listed_all(h, req, listing, as_text, max_inline)?;
+    // documents with readers the user is not among: not there (a `keys` row says so)
+    if let (Some(f), false) = (access::doc_filter(h, req)?, listing == Listing::Local) {
+        let keep: Vec<bool> = l
+            .res
+            .rows
+            .iter()
+            .map(|r| match &r.doc {
+                Some(d) => f.admits_doc(d),
+                None => r.rev.is_none() || r.deleted || f.admits_id(h, &r.id),
+            })
+            .collect();
+        if l.keys.is_some() {
+            for (r, k) in l.res.rows.iter_mut().zip(&keep) {
+                if !k {
+                    r.rev = None;
+                    r.doc = None;
+                    r.deleted = false;
+                }
+            }
+            if let Some(texts) = &mut l.texts {
+                for (t, k) in texts.iter_mut().zip(&keep) {
+                    if !k {
+                        *t = None;
+                    }
+                }
+            }
+        } else {
+            let mut i = 0;
+            l.res.rows.retain(|_| {
+                i += 1;
+                keep[i - 1]
+            });
+            if let Some(texts) = &mut l.texts {
+                let mut j = 0;
+                texts.retain(|_| {
+                    j += 1;
+                    keep[j - 1]
+                });
+            }
+        }
+    }
+    Ok(l)
+}
+
+fn all_docs_listed_all(
     h: &DbHandle,
     req: &Req,
     listing: Listing,

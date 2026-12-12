@@ -510,6 +510,8 @@ struct Find {
     bookmark_text: Option<String>,
     stable: bool,
     allow_fallback: bool,
+    /// Documents with readers the user is not among are left out (`doc_readers`).
+    doc_filter: Option<crate::access::DocFilter>,
 }
 
 /// LoungeDB's `"folder"` (with `"depth"` and `"delimiter"`) in a `_find` body: the selector
@@ -691,6 +693,7 @@ fn parse_find(req: &Req) -> Result<Find, ApiError> {
         bookmark_text: body.get("bookmark").and_then(JValue::as_str).map(String::from),
         stable: flag("stable", false)?,
         allow_fallback: flag("allow_fallback", true)?,
+        doc_filter: None,
     })
 }
 
@@ -1073,6 +1076,7 @@ fn text_query<'a>(f: &'a Find) -> crate::mango_text::TextQuery<'a> {
         update: f.update,
         conflicts: f.conflicts,
         max_inline: f.max_inline,
+        filter: f.doc_filter.as_ref(),
     }
 }
 
@@ -1228,7 +1232,13 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                         docs_examined += 1;
                         JValue::Object(doc)
                     };
-                    if f.selector.matches(&d) {
+                    let readable = match (&f.doc_filter, &d) {
+                        (None, _) => true,
+                        (Some(x), _) if covering => x.admits_id(h, &row.id),
+                        (Some(x), JValue::Object(o)) => x.admits_doc(o),
+                        _ => true,
+                    };
+                    if readable && f.selector.matches(&d) {
                         matched.push((JValue::Array(vec![row.key.clone(), s(&row.id)]), d));
                         if matched.len() as u64 >= want {
                             // the view fold has read the next row before it stops
@@ -1320,6 +1330,11 @@ fn run(h: &DbHandle, f: &Find, p: &Plan) -> Result<Run, ApiError> {
                     if !f.selector.matches_with(&mut lookup) {
                         return true;
                     }
+                    if let Some(x) = &f.doc_filter {
+                        if !x.admits_value(lookup(&[x.field().to_string()]).as_ref()) {
+                            return true;
+                        }
+                    }
                     if let Some(paths) = &raw_paths {
                         let mut out = Object::new();
                         let mut ok = true;
@@ -1403,7 +1418,8 @@ pub fn find(h: &DbHandle, req: &Req) -> ApiResult {
 /// `_find`'s answer.
 pub fn find_value(h: &DbHandle, req: &Req) -> Result<JValue, ApiError> {
     let t0 = Instant::now();
-    let f = parse_find(req)?;
+    let mut f = parse_find(req)?;
+    f.doc_filter = crate::access::doc_filter(h, req)?;
     let (p, warning) = plan(h, &f)?;
     let r = run(h, &f, &p)?;
     let n = r.docs.len();

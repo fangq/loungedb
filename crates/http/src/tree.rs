@@ -126,7 +126,20 @@ pub fn tree_req(couch: &Couch, h: &DbHandle, steps: &[&str], req: &Req) -> ApiRe
     let folder = steps.is_empty() || steps.last().is_some_and(|l| l.is_empty());
     let names: Vec<&str> = steps.iter().copied().filter(|x| !x.is_empty()).collect();
     if !folder {
-        return crate::api::doc_req(couch, h, &names.join(&delim), req);
+        let id = names.join(&delim);
+        // a document with readers the user is not among: not there
+        let reads = matches!(req.method, Method::GET | Method::HEAD | Method::PATCH) || req.method.as_str() == "COPY";
+        if reads {
+            if let Some(f) = crate::access::doc_filter(h, req)? {
+                if !f.admits_id(h, &id) {
+                    return Err(crate::access::hidden());
+                }
+            }
+        }
+        if req.method == Method::PATCH {
+            return crate::patch::patch_doc(couch, h, &id, req);
+        }
+        return crate::api::doc_req(couch, h, &id, req);
     }
     let prefix = folder_prefix(&names.join(&delim), &delim);
     match req.method {
@@ -153,6 +166,7 @@ fn list(h: &DbHandle, prefix: &str, delim: &str, req: &Req) -> ApiResult {
     let sizes = req.flag_or("sizes", false)?;
     let counts = req.flag_or("counts", true)?;
     let include_docs = req.flag_or("include_docs", false)?;
+    let readers = crate::access::doc_filter(h, req)?;
     let end = (!prefix.is_empty()).then(|| successor(prefix));
     let (mut cursor, mut skip) = match req.param("bookmark") {
         Some(b) if !b.is_empty() => bookmark_of(b)?,
@@ -223,6 +237,20 @@ fn list(h: &DbHandle, prefix: &str, delim: &str, req: &Req) -> ApiResult {
                     continue 'outer;
                 }
                 None => {
+                    // a document with readers the user is not among: passed over
+                    let readable = readers.as_ref().is_none_or(|f| match &row.doc {
+                        Some(doc) => f.admits_doc(doc),
+                        None => f.admits_id(h, &row.id),
+                    });
+                    if !readable {
+                        if cursor == row.id {
+                            skip += 1;
+                        } else {
+                            cursor = row.id.clone();
+                            skip = 1;
+                        }
+                        continue;
+                    }
                     let mut d = Object::new();
                     d.insert("id".into(), s(&row.id));
                     d.insert("name".into(), s(rest));
