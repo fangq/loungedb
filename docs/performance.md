@@ -433,6 +433,14 @@ license; build and size, then a query):
   which walks whole documents. Without them, an index of named fields reads only their
   top-level members.
 
+### Aggregation over the OpenNeuro digests
+
+`_aggregate` on the 1,221 digests (8 cores): datasets by license (a `$group` over every
+digest, one nested field read from each) 0.52 s, 1.47 s the first time; BIDS versions and
+authors of the 1,031 CC0 datasets (a `$match` on a text index, then a `$facet` of two
+`$sortByCount`) 0.37 s. Reading the named fields means decompressing each stored digest
+(up to 8 MB), which is most of the time.
+
 ### Reading inside encoded files
 
 A real OpenNeuro BOLD image (`ds000001`, 64×64×33×300 int16) encoded by pyjdata three ways,

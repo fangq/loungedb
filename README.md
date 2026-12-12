@@ -28,6 +28,7 @@
 - [Full-text search](#full-text-search)
 - [Writing part of a document](#writing-part-of-a-document)
 - [Change hooks](#change-hooks)
+- [Aggregation](#aggregation)
 - [Document times](#document-times)
 - [Folders](#folders)
 - [Original files](#original-files)
@@ -171,6 +172,9 @@ PouchDB's own test suites, against a running CouchDB 3, and through Fauxton (see
 - **Change hooks**: a design document's `hooks` send matching changes (a Mango selector,
   an optional JavaScript transform) to a URL as they happen, at least once, resuming after
   restarts and retrying failures ([Change hooks](#change-hooks)).
+- **Aggregation**: `POST /{db}/_aggregate` runs MongoDB's pipeline (`$match`, `$group`,
+  `$unwind`, `$project`, `$sort`, `$facet`, ...) over a database, through `_find`'s indexes,
+  reading only the fields it names ([Aggregation](#aggregation)).
 - **Group commit**: concurrent writers share one transaction and one disk sync, as
   `couch_db_updater` gathers the updates waiting for it.
 - **Per-document readers**: documents for named users or roles only within a database
@@ -581,6 +585,45 @@ Each matching change is sent, in batches, as `POST` with
 - **Watching**: `GET /{db}/_hooks` (database admins) lists each hook, where it is, how many
   changes it delivered and how many wait, and its last error; `POST
   /{db}/_hooks/{ddoc}/{name}?since=now|0` moves it.
+
+## Aggregation
+
+`POST /{db}/_aggregate` runs a MongoDB aggregation pipeline over the database's documents:
+summaries computed in the server, with nothing defined beforehand (views need a design
+document and an index build).
+
+```sh
+curl -X POST http://adm:pass@127.0.0.1:5984/openneuro/_aggregate -d '{"pipeline": [
+  {"$match": {"dataset_description\\.json.License": "CC0"}},
+  {"$facet": {
+    "bids":    [{"$sortByCount": "$dataset_description\\.json.BIDSVersion"}, {"$limit": 3}],
+    "authors": [{"$unwind": "$dataset_description\\.json.Authors"},
+                {"$sortByCount": "$dataset_description\\.json.Authors"}, {"$limit": 3}]}}],
+  "execution_stats": true}'
+```
+```json
+{"docs": [{"bids": [{"_id": "1.0.2", "count": 121}, {"_id": "1.8.0", "count": 89}, ...],
+           "authors": [{"_id": "James F Cavanagh", "count": 16}, ...]}],
+ "execution_stats": {"docs_examined": 1031, "fields_read": [...], "execution_time_ms": 372}}
+```
+
+- **Stages**: `$match` (a Mango selector; MongoDB's `{"$text": {"$search": ...}}` too),
+  `$project`, `$addFields`/`$set`, `$unset`, `$group` (`$count`, `$sum`, `$avg`, `$min`,
+  `$max`, `$first`, `$last`, `$push`, `$addToSet`), `$unwind`, `$sort`, `$skip`, `$limit`,
+  `$count`, `$sortByCount`, `$facet`.
+- **Expressions** as MongoDB's: `"$a.b"` (through arrays: `"$authors.name"` is the list of
+  names), `$$ROOT`, `$getField` for names with dots (or `\.` as in Mango), `$literal`,
+  arithmetic, strings (`$concat`, `$substr`, `$toLower`, `$split`, ...), comparisons,
+  `$cond`, `$ifNull`, `$in`, `$size`, `$arrayElemAt`, conversions.
+- **How it reads**: the leading `$match` is a `_find` (with the index `_find` would choose;
+  `use_index` passes through), over every shard, with per-document readers applied. Only
+  the fields later stages name are read, from the stored bytes, unless the output is whole
+  documents (`fields_read` says which).
+- **Limits**: values compare in CouchDB's collation (not BSON's). Stages that hold data
+  (`$group`, `$sort`, `$facet`) stop at `[aggregate] max_memory` (100 MiB). The result
+  obeys the response budget (`large=true`). Not yet: `$lookup`, `$bucket`, accumulators
+  like `$median`, `_explain`, pipelines saved in design documents. Not planned: `$out`
+  and `$merge`.
 
 ## Document times
 
@@ -1019,6 +1062,7 @@ winning), and its settings can be read and changed at runtime through
 | `[attachments]` | `compression_level`, `compressible_types` |
 | `[cluster]` | `q`, `n`, `nodes`, `secret`, `sync_interval_ms` |
 | `[smoosh]`, `[smoosh.<channel>]` | automatic compaction (below) |
+| `[aggregate]` | `max_memory` ([Aggregation](#aggregation)) |
 | `[hooks]` | change hooks: `enabled`, `allowed_hosts`, `timeout`, `secret.<name>` ([Change hooks](#change-hooks)) |
 | `[log]` | `level` |
 

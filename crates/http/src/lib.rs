@@ -5,6 +5,7 @@
 //! synchronous).
 
 mod access;
+mod aggregate;
 mod api;
 mod auth;
 mod bjfile;

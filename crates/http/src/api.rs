@@ -117,7 +117,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
             }
             let reading = matches!(
                 rest,
-                ["_design_docs" | "_local_docs" | "_find" | "_explain" | "_bulk_get" | "_index", ..]
+                ["_design_docs" | "_local_docs" | "_find" | "_aggregate" | "_explain" | "_bulk_get" | "_index", ..]
             ) || (req.method == Method::GET && req.param("open_revs").is_some());
             let view = matches!(rest, ["_design", _, "_view" | "_list" | "_search" | "_nouveau", ..]);
             if reading || view {
@@ -155,6 +155,7 @@ pub fn dispatch(couch: &Couch, req: Req) -> ApiResult {
                 ["_bulk_docs"] => only(&req, &[Method::POST], || bulk_docs(couch, &h, &req)),
                 ["_index", rest @ ..] => crate::find::index_req(couch, &h, rest, &req),
                 ["_find"] => crate::find::find(&h, &req),
+                ["_aggregate"] => crate::aggregate::aggregate(couch, &h, &req),
                 ["_explain"] => crate::find::explain(&h, &req),
                 ["_revs_diff"] => only(&req, &[Method::POST], || revs_diff(&h, &req, false)),
                 ["_missing_revs"] => only(&req, &[Method::POST], || revs_diff(&h, &req, true)),
